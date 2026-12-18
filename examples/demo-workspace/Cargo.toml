@@ -1,0 +1,9 @@
+[package]
+name = "demo-workspace"
+version = "0.1.0"
+edition = "2021"
+description = "Sample polyglot workspace used to exercise the Anuket POC."
+
+# Stand-alone workspace: this sample is deliberately NOT part of the Anuket
+# root workspace, so it never affects the main build.
+[workspace]

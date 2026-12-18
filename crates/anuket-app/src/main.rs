@@ -1,0 +1,1338 @@
+//! Anuket POC entry point.
+//!
+//! Drives the Phase 1 agentic core from the command line: open a project,
+//! build a model provider (echo/demo, local runtimes such as Ollama, or any
+//! supported hosted BYOK endpoint) **or** a subscription CLI wrapper, run a
+//! task through the multi-step tool loop with policy-gated approvals and usage
+//! guardrails, and print the persisted session view (events, messages, diffs,
+//! usage, compaction, run review and combined diff) used for restart recovery.
+//!
+//! BYOK providers (`--provider`, `[provider]`) and subscription CLIs
+//! (`--subscription`, `[subscription]`) are deliberately separate. Subscription
+//! presets require an explicit risk acknowledgement before first use.
+//!
+//! Examples:
+//!   anuket --list-providers
+//!   anuket --list-subscriptions
+//!   anuket . --provider demo --auto-approve
+//!   anuket . --provider ollama --model qwen2.5-coder:7b --prompt "summarize the repo"
+//!   anuket . --provider anthropic --prompt "summarize the repo"
+//!   anuket . --session <session-id> --provider demo --prompt "now update the README"
+//!   anuket . --subscription codex --accept-subscription-risk --prompt "summarize the repo"
+//!   anuket . --recover <session-id> --provider echo --auto-approve
+//!   anuket . --provider demo --auto-approve --ui    (needs `--features gpui-shell`)
+
+mod viewmodel;
+
+use std::path::{Path, PathBuf};
+
+use anuket_agent::AgentRun;
+use anuket_core::{AppCore, SessionView, build_provider};
+use anuket_events::{Event, EventBus, EventKind};
+use anuket_models::config::{ProviderKind, WireProtocol};
+use anuket_models::{
+    ProviderConfig, RISK_NOTICE_VERSION, RunGuardrails, SubscriptionConfig, SubscriptionKind,
+};
+use anuket_storage::Storage;
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    /// BYOK / local provider section (absent means "not configured").
+    #[serde(default)]
+    provider: Option<ProviderConfig>,
+    /// Account-tied subscription CLI section, deliberately separate from `[provider]`.
+    #[serde(default)]
+    subscription: SubscriptionConfig,
+}
+
+#[derive(Debug)]
+struct Cli {
+    root: PathBuf,
+    db: Option<PathBuf>,
+    config: Option<PathBuf>,
+    provider: Option<ProviderKind>,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_version: Option<String>,
+    api_key_env: Option<String>,
+    prompt: Option<String>,
+    title: Option<String>,
+    auto_approve: bool,
+    leave_pending: bool,
+    ui: bool,
+    ide_context: bool,
+    recover: Option<Uuid>,
+    session: Option<Uuid>,
+    list_providers: bool,
+    list_subscriptions: bool,
+    subscription: Option<SubscriptionKind>,
+    subscription_acp: bool,
+    subscription_headless: bool,
+    subscription_command: Option<String>,
+    subscription_args: Vec<String>,
+    accept_subscription_risk: bool,
+    allow_subscription_writes: bool,
+    // Usage-safety guardrail overrides (apply to whichever path is active).
+    rate_limit_rpm: Option<u32>,
+    max_model_calls: Option<u32>,
+    max_tool_calls: Option<u32>,
+    max_run_seconds: Option<u64>,
+    max_total_tokens: Option<u64>,
+    history_max_messages: Option<usize>,
+    history_max_chars: Option<usize>,
+}
+
+fn print_help() {
+    println!(
+        concat!(
+            "anuket [ROOT] [options]\n",
+            "\n",
+            "BYOK / local providers:\n",
+            "  --provider <ID>              model provider (see --list-providers; default from anuket.toml or echo)\n",
+            "  --model <MODEL>              model id / deployment override\n",
+            "  --base-url <URL>             endpoint override (required for azure_openai)\n",
+            "  --api-key-env <VAR>          environment variable holding the API key (overrides preset default)\n",
+            "  --api-version <VER>          API version override (azure_openai api-version)\n",
+            "  --list-providers             list supported BYOK/local providers and their defaults\n",
+            "\n",
+            "Subscription CLIs (account-tied, separate from BYOK; see --list-subscriptions):\n",
+            "  --subscription <ID>          wrap an official CLI: antigravity | qoder | copilot | codex\n",
+            "  --subscription-acp           force ACP (JSON-RPC stdio) mode\n",
+            "  --subscription-headless      force documented headless/print mode\n",
+            "  --subscription-command <CMD> binary override (e.g. an ACP adapter on PATH)\n",
+            "  --subscription-arg <ARG>     extra argument passed to the CLI (repeatable)\n",
+            "  --accept-subscription-risk   acknowledge the risk notice (stored per subscription kind)\n",
+            "  --allow-subscription-writes  allow write/execute permission replies (default: read-only)\n",
+            "  --list-subscriptions         list subscription presets, risk levels and notices\n",
+            "\n",
+            "Runs / sessions:\n",
+            "  --config <FILE>              TOML file with [provider] and/or [subscription] sections\n",
+            "  --prompt <TEXT>              task prompt (required with --session)\n",
+            "  --title <TEXT>               task title for a new run\n",
+            "  --session <SESSION_UUID>     continue an existing session conversation\n",
+            "  --recover <SESSION_UUID>     resume/inspect a persisted session\n",
+            "  --auto-approve               grant approval-gated tool calls (and subscription writes)\n",
+            "  --leave-pending              stop at the first approval gate and exit\n",
+            "  --ui                         open the GPUI shell with the resulting session\n",
+            "  --ide-context                inject the IDE context handoff into the prompt (uses the starter prompt when --prompt is omitted)\n",
+            "  --db <PATH>                  SQLite database path (default: temp dir)\n",
+            "\n",
+            "Usage-safety guardrails (override [provider]/[subscription] config):\n",
+            "  --rate-limit-rpm <N>         client-side model request pacing (0 disables)\n",
+            "  --max-model-calls <N>        model calls per run before auto-stop\n",
+            "  --max-tool-calls <N>         tool executions per run before auto-stop\n",
+            "  --max-run-seconds <N>        wall-clock budget per run\n",
+            "  --max-total-tokens <N>       approximate token budget per run\n",
+            "  --history-max-messages <N>   messages kept verbatim in model context\n",
+            "  --history-max-chars <N>      approximate prompt-history character budget\n",
+            "  -h, --help                   show this help"
+        )
+    );
+}
+
+fn protocol_label(protocol: WireProtocol) -> &'static str {
+    match protocol {
+        WireProtocol::Echo => "echo",
+        WireProtocol::Demo => "demo",
+        WireProtocol::OpenAi => "openai",
+        WireProtocol::Ollama => "ollama",
+        WireProtocol::Anthropic => "anthropic",
+        WireProtocol::Gemini => "gemini",
+    }
+}
+
+fn print_providers() {
+    println!("BYOK / local providers (--provider <ID>):\n");
+    for kind in ProviderKind::ALL {
+        let preset = kind.preset();
+        let endpoint = match preset.base_url {
+            Some(url) => url,
+            None if kind.uses_network() => "(required via --base-url)",
+            None => "-",
+        };
+        println!(
+            "  {:<16} {:<10} {}",
+            kind.as_str(),
+            protocol_label(preset.protocol),
+            endpoint
+        );
+        let key = match preset.api_key_env {
+            None => "none".to_string(),
+            Some(_) => {
+                let envs = preset.key_envs().collect::<Vec<_>>().join(", ");
+                if preset.requires_api_key {
+                    envs
+                } else {
+                    format!("{envs} (optional)")
+                }
+            }
+        };
+        let model = preset
+            .default_model
+            .unwrap_or("(required via --model)");
+        let mut notes: Vec<&str> = Vec::new();
+        if preset.local && kind.uses_network() {
+            notes.push("local");
+        }
+        if !preset.tool_calling {
+            notes.push("no-tools");
+        }
+        if *kind == ProviderKind::AzureOpenAi {
+            notes.push("supports --api-version");
+        }
+        let suffix = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", notes.join(", "))
+        };
+        println!("      key: {key} | model: {model}{suffix}");
+    }
+    println!(
+        concat!(
+            "\n",
+            "Credentials: the API key environment variable is checked first (first non-empty), then the OS\n",
+            "keyring (service 'anuket', account '<KIND>'); keys are never stored in TOML or SQLite.\n",
+            "Local runtimes accept an optional bearer token (e.g. a secured vLLM or proxied Ollama) but\n",
+            "require no key. Azure OpenAI takes the resource endpoint in --base-url and the deployment\n",
+            "name in --model. Use --provider openai_compat --base-url <URL> for any other\n",
+            "OpenAI-compatible Chat Completions endpoint.\n",
+            "\n",
+            "Subscription CLIs (Codex, Copilot, Antigravity, Qoder) are account-tied and kept\n",
+            "separate from BYOK: run `anuket --list-subscriptions` for their presets and risks."
+        )
+    );
+}
+
+fn print_subscriptions(storage: Option<&Storage>) {
+    println!("Subscription CLIs (--subscription <ID>):\n");
+    println!("  Account-tied CLI agents, kept separate from BYOK API providers. Anuket wraps the");
+    println!("  official CLI you installed and signed into with your own account, using only its");
+    println!("  documented ACP/headless entry points. It never reads, extracts or replays credentials,");
+    println!("  and high-risk approaches are intentionally not implemented. Terms of service vary by");
+    println!("  provider and plan: read each risk notice before running.\n");
+    for kind in SubscriptionKind::ALL {
+        let preset = kind.preset();
+        let mut modes: Vec<String> = Vec::new();
+        if preset.supports_acp {
+            modes.push(format!(
+                "acp (`{} {}`)",
+                preset.commands[0],
+                preset.acp_args.join(" ")
+            ));
+        }
+        if preset.supports_headless {
+            modes.push(format!(
+                "headless (`{} {}`)",
+                preset.commands[0],
+                preset.headless_args.join(" ")
+            ));
+        }
+        let ack = match storage {
+            Some(storage) => match storage.load_subscription_ack(kind.ack_key()) {
+                Ok(Some(version)) if version >= RISK_NOTICE_VERSION => format!("accepted (v{version})"),
+                Ok(Some(version)) => format!("stale (v{version}; current v{RISK_NOTICE_VERSION})"),
+                Ok(None) => "not accepted".to_string(),
+                Err(_) => "unknown".to_string(),
+            },
+            None => "unknown (no database yet)".to_string(),
+        };
+        println!(
+            "  {:<12} {:<12} {} | risk ack: {}",
+            kind.as_str(),
+            preset.risk.label(),
+            preset.label,
+            ack
+        );
+        println!("      commands: {}", preset.commands.join(", "));
+        println!(
+            "      modes:    {}",
+            if modes.is_empty() {
+                "(none)".to_string()
+            } else {
+                modes.join(" or ")
+            }
+        );
+        println!("      install:  {}", preset.install_hint);
+        println!("      auth:     {}", preset.auth_hint);
+        println!("      risk:     {}", preset.risk_notice);
+    }
+    println!("\nRun: anuket . --subscription <ID> --accept-subscription-risk --prompt \"...\"");
+    println!("Config lives in the separate [subscription] section of anuket.toml (never [provider]).");
+    println!("ACP permission replies are read-only unless --allow-subscription-writes or --auto-approve is passed.");
+}
+
+/// Collapse whitespace and bound the length of reasoning/summary text for
+/// minimized display.
+fn minimized(text: &str, limit: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= limit {
+        flat
+    } else {
+        let mut short: String = flat.chars().take(limit.saturating_sub(3)).collect();
+        short.push_str("...");
+        short
+    }
+}
+
+fn parse_cli() -> Result<Option<Cli>> {
+    let mut args = std::env::args().skip(1);
+    let mut root: Option<PathBuf> = None;
+    let mut cli = Cli {
+        root: PathBuf::from("."),
+        db: None,
+        config: None,
+        provider: None,
+        model: None,
+        base_url: None,
+        api_version: None,
+        api_key_env: None,
+        prompt: None,
+        title: None,
+        auto_approve: false,
+        leave_pending: false,
+        ui: false,
+        ide_context: false,
+        recover: None,
+        session: None,
+        list_providers: false,
+        list_subscriptions: false,
+        subscription: None,
+        subscription_acp: false,
+        subscription_headless: false,
+        subscription_command: None,
+        subscription_args: Vec::new(),
+        accept_subscription_risk: false,
+        allow_subscription_writes: false,
+        rate_limit_rpm: None,
+        max_model_calls: None,
+        max_tool_calls: None,
+        max_run_seconds: None,
+        max_total_tokens: None,
+        history_max_messages: None,
+        history_max_chars: None,
+    };
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(None);
+            }
+            "--provider" => {
+                let value = args.next().context("--provider requires a value")?;
+                cli.provider = Some(ProviderKind::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown provider '{value}' (run `anuket --list-providers` to see supported providers)"
+                    )
+                })?);
+            }
+            "--model" => cli.model = Some(args.next().context("--model requires a value")?),
+            "--base-url" => {
+                cli.base_url = Some(args.next().context("--base-url requires a value")?)
+            }
+            "--api-key-env" => {
+                cli.api_key_env = Some(args.next().context("--api-key-env requires a value")?)
+            }
+            "--api-version" => {
+                cli.api_version = Some(args.next().context("--api-version requires a value")?)
+            }
+            "--list-providers" => cli.list_providers = true,
+            "--list-subscriptions" => cli.list_subscriptions = true,
+            "--config" => {
+                cli.config = Some(PathBuf::from(args.next().context("--config requires a value")?))
+            }
+            "--prompt" => cli.prompt = Some(args.next().context("--prompt requires a value")?),
+            "--title" => cli.title = Some(args.next().context("--title requires a value")?),
+            "--auto-approve" => cli.auto_approve = true,
+            "--leave-pending" => cli.leave_pending = true,
+            "--ui" => cli.ui = true,
+            "--ide-context" => cli.ide_context = true,
+            "--db" => cli.db = Some(PathBuf::from(args.next().context("--db requires a value")?)),
+            "--recover" => {
+                let value = args.next().context("--recover requires a session UUID")?;
+                cli.recover = Some(Uuid::parse_str(&value).context("invalid session UUID")?);
+            }
+            "--session" => {
+                let value = args.next().context("--session requires a session UUID")?;
+                cli.session = Some(Uuid::parse_str(&value).context("invalid session UUID")?);
+            }
+            "--subscription" => {
+                let value = args.next().context("--subscription requires a value")?;
+                cli.subscription = Some(SubscriptionKind::parse(&value).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown subscription '{value}' (run `anuket --list-subscriptions` to see supported subscriptions)"
+                    )
+                })?);
+            }
+            "--subscription-acp" => cli.subscription_acp = true,
+            "--subscription-headless" => cli.subscription_headless = true,
+            "--subscription-command" => {
+                cli.subscription_command = Some(
+                    args.next()
+                        .context("--subscription-command requires a value")?,
+                )
+            }
+            "--subscription-arg" => cli.subscription_args.push(
+                args.next()
+                    .context("--subscription-arg requires a value")?,
+            ),
+            "--accept-subscription-risk" => cli.accept_subscription_risk = true,
+            "--allow-subscription-writes" => cli.allow_subscription_writes = true,
+            "--rate-limit-rpm" => {
+                cli.rate_limit_rpm = Some(
+                    args.next()
+                        .context("--rate-limit-rpm requires a number")?
+                        .parse()
+                        .context("invalid --rate-limit-rpm")?,
+                )
+            }
+            "--max-model-calls" => {
+                cli.max_model_calls = Some(
+                    args.next()
+                        .context("--max-model-calls requires a number")?
+                        .parse()
+                        .context("invalid --max-model-calls")?,
+                )
+            }
+            "--max-tool-calls" => {
+                cli.max_tool_calls = Some(
+                    args.next()
+                        .context("--max-tool-calls requires a number")?
+                        .parse()
+                        .context("invalid --max-tool-calls")?,
+                )
+            }
+            "--max-run-seconds" => {
+                cli.max_run_seconds = Some(
+                    args.next()
+                        .context("--max-run-seconds requires a number")?
+                        .parse()
+                        .context("invalid --max-run-seconds")?,
+                )
+            }
+            "--max-total-tokens" => {
+                cli.max_total_tokens = Some(
+                    args.next()
+                        .context("--max-total-tokens requires a number")?
+                        .parse()
+                        .context("invalid --max-total-tokens")?,
+                )
+            }
+            "--history-max-messages" => {
+                cli.history_max_messages = Some(
+                    args.next()
+                        .context("--history-max-messages requires a number")?
+                        .parse()
+                        .context("invalid --history-max-messages")?,
+                )
+            }
+            "--history-max-chars" => {
+                cli.history_max_chars = Some(
+                    args.next()
+                        .context("--history-max-chars requires a number")?
+                        .parse()
+                        .context("invalid --history-max-chars")?,
+                )
+            }
+            other if other.starts_with('-') => anyhow::bail!("unknown option '{other}'"),
+            other => root = Some(PathBuf::from(other)),
+        }
+    }
+    cli.root = root.unwrap_or(cli.root);
+    Ok(Some(cli))
+}
+
+struct LoadedConfig {
+    provider: ProviderConfig,
+    subscription: SubscriptionConfig,
+    /// `Some(kind)` selects the separate subscription-CLI path instead of BYOK.
+    subscription_kind: Option<SubscriptionKind>,
+}
+
+fn resolve_db_path(cli: &Cli) -> PathBuf {
+    cli.db
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("anuket-poc.db"))
+}
+
+fn load_config(cli: &Cli) -> Result<LoadedConfig> {
+    let config_path = match &cli.config {
+        Some(path) => Some(path.clone()),
+        None => {
+            let candidate = cli.root.join("anuket.toml");
+            candidate.is_file().then_some(candidate)
+        }
+    };
+    let (file, provider_section_present) = match config_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("read config {}", path.display()))?;
+            let file: FileConfig = toml::from_str(&text)
+                .with_context(|| format!("parse config {}", path.display()))?;
+            let present = file.provider.is_some();
+            (file, present)
+        }
+        None => (FileConfig::default(), false),
+    };
+    let mut provider = file.provider.unwrap_or_default();
+    let mut subscription = file.subscription;
+
+    if let Some(kind) = cli.provider {
+        provider.kind = kind;
+    }
+    if let Some(model) = &cli.model {
+        provider.model = Some(model.clone());
+    }
+    if let Some(base_url) = &cli.base_url {
+        provider.base_url = Some(base_url.clone());
+    }
+    if let Some(api_key_env) = &cli.api_key_env {
+        provider.api_key_env = Some(api_key_env.clone());
+    }
+    if let Some(api_version) = &cli.api_version {
+        provider.api_version = Some(api_version.clone());
+    }
+    // Guardrail flags override both sections so the same safety knobs apply
+    // to BYOK providers and subscription CLIs.
+    if let Some(v) = cli.rate_limit_rpm {
+        provider.rate_limit_rpm = Some(v);
+        subscription.guardrails.rate_limit_rpm = Some(v);
+    }
+    if let Some(v) = cli.max_model_calls {
+        provider.max_model_calls = Some(v);
+        subscription.guardrails.max_model_calls = Some(v);
+    }
+    if let Some(v) = cli.max_tool_calls {
+        provider.max_tool_calls = Some(v);
+        subscription.guardrails.max_tool_calls = Some(v);
+    }
+    if let Some(v) = cli.max_run_seconds {
+        provider.max_run_seconds = Some(v);
+        subscription.guardrails.max_run_seconds = Some(v);
+    }
+    if let Some(v) = cli.max_total_tokens {
+        provider.max_total_tokens = Some(v);
+        subscription.guardrails.max_total_tokens = Some(v);
+    }
+    if let Some(v) = cli.history_max_messages {
+        provider.history_max_messages = Some(v);
+        subscription.guardrails.history_max_messages = Some(v);
+    }
+    if let Some(v) = cli.history_max_chars {
+        provider.history_max_chars = Some(v);
+        subscription.guardrails.history_max_chars = Some(v);
+    }
+
+    if cli.subscription_acp && cli.subscription_headless {
+        anyhow::bail!("--subscription-acp and --subscription-headless cannot be combined");
+    }
+    if cli.subscription_acp {
+        subscription.use_acp = Some(true);
+    }
+    if cli.subscription_headless {
+        subscription.use_acp = Some(false);
+    }
+    if let Some(command) = &cli.subscription_command {
+        subscription.command = Some(command.clone());
+    }
+    subscription.extra_args.extend(cli.subscription_args.iter().cloned());
+
+    let subscription_kind = if let Some(kind) = cli.subscription {
+        if cli.provider.is_some() {
+            anyhow::bail!(
+                "--provider selects a BYOK provider while --subscription selects an account-tied CLI; use one or the other"
+            );
+        }
+        Some(kind)
+    } else if cli.provider.is_none() && !provider_section_present {
+        // No BYOK provider was selected: fall back to `[subscription].kind`
+        // only when the config explicitly declares one.
+        subscription.kind
+    } else {
+        None
+    };
+
+    Ok(LoadedConfig {
+        provider,
+        subscription,
+        subscription_kind,
+    })
+}
+
+fn print_guardrails(guardrails: &RunGuardrails) {
+    let pacing = if guardrails.rate_limit_rpm == 0 {
+        "off".to_string()
+    } else {
+        format!("{} rpm", guardrails.rate_limit_rpm)
+    };
+    println!(
+        "  guardrails: model_calls={} tool_calls={} run_seconds={} tokens={} history={} msgs / {} chars pacing={pacing}",
+        guardrails.max_model_calls,
+        guardrails.max_tool_calls,
+        guardrails.max_run_seconds,
+        guardrails.max_total_tokens,
+        guardrails.history_max_messages,
+        guardrails.history_max_chars,
+    );
+}
+
+/// Show the subscription's risk notice and require (or record) an explicit
+/// acknowledgement before the CLI is ever executed.
+fn acknowledge_subscription_risk(
+    storage: &Storage,
+    kind: SubscriptionKind,
+    accept_flag: bool,
+) -> Result<()> {
+    let preset = kind.preset();
+    let accepted = storage
+        .load_subscription_ack(kind.ack_key())?
+        .map(|version| version >= RISK_NOTICE_VERSION)
+        .unwrap_or(false);
+    if accepted {
+        return Ok(());
+    }
+    println!(
+        "\n=== SUBSCRIPTION RISK NOTICE: {} [{}] ===",
+        preset.label,
+        preset.risk.label()
+    );
+    println!("{}", preset.risk_notice);
+    println!("  install: {}", preset.install_hint);
+    println!("  auth:    {}", preset.auth_hint);
+    println!(
+        "  Anuket only uses the CLI's documented ACP/headless entry points and never reads or replays your credentials."
+    );
+    if accept_flag {
+        storage.record_subscription_ack(kind.ack_key(), RISK_NOTICE_VERSION)?;
+        println!(
+            "  Risk acknowledged (notice version {RISK_NOTICE_VERSION}); recorded in the local database."
+        );
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "subscription '{}' requires risk acknowledgement: review the notice above, then re-run with --accept-subscription-risk",
+            kind.as_str()
+        )
+    }
+}
+
+fn spawn_live_event_logger(events: &EventBus) -> tokio::task::JoinHandle<()> {
+    let mut rx = events.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => log_live_event(&event),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+fn log_live_event(event: &Event) {
+    match &event.kind {
+        EventKind::ToolCallRequested { tool, summary, .. } => {
+            println!("  [tool] {tool}: {summary}");
+        }
+        EventKind::ModelReasoning {
+            model,
+            text,
+            truncated,
+            ..
+        } => {
+            let chars = text.chars().count();
+            let suffix = if *truncated { " [truncated]" } else { "" };
+            println!(
+                "  [reasoning:{model}] {} ... ({chars} chars){suffix}",
+                minimized(text, 160)
+            );
+        }
+        EventKind::HistoryCompacted {
+            messages_before,
+            messages_after,
+            summary_chars,
+            ..
+        } => {
+            println!(
+                "  [history] compacted {messages_before} -> {messages_after} messages (summary {summary_chars} chars)"
+            );
+        }
+        EventKind::GuardrailTriggered {
+            level,
+            kind,
+            message,
+            ..
+        } => {
+            eprintln!("  [guardrail:{level}] {kind}: {message}");
+        }
+        EventKind::AgentStopped { reason, .. } => {
+            eprintln!("  [stopped] {reason}");
+        }
+        EventKind::ReviewCompleted {
+            passed, summary, ..
+        } => {
+            println!(
+                "  [review] {}: {summary}",
+                if *passed { "passed" } else { "needs attention" }
+            );
+        }
+        EventKind::UsageRecorded {
+            model,
+            total_tokens,
+            estimated,
+            ..
+        } => {
+            let tokens = total_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let note = if *estimated { " (estimated)" } else { "" };
+            println!("  [usage:{model}] {tokens} tokens{note}");
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subscription_cli(
+    core: &AppCore,
+    cli: &Cli,
+    kind: SubscriptionKind,
+    config: &SubscriptionConfig,
+    title: &str,
+    prompt: &str,
+    task_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    cancel: &CancellationToken,
+) -> Result<anuket_agent::SubscriptionRunOutcome> {
+    acknowledge_subscription_risk(&core.storage, kind, cli.accept_subscription_risk)?;
+    let preset = kind.preset();
+    let allow_writes = cli.auto_approve || cli.allow_subscription_writes;
+    println!(
+        "\nSubscription: {} [{}] mode={} (not a BYOK provider)",
+        preset.label,
+        preset.risk.label(),
+        config.mode(preset).as_str()
+    );
+    print_guardrails(&config.guardrails());
+    println!(
+        "  tool writes: {}",
+        if allow_writes {
+            "allowed (--auto-approve / --allow-subscription-writes)"
+        } else {
+            "read-only (write/execute permissions are rejected)"
+        }
+    );
+    core.run_subscription(
+        config,
+        kind,
+        title,
+        prompt,
+        allow_writes,
+        task_id,
+        session_id,
+        cancel.clone(),
+    )
+    .await
+}
+
+fn run_session_id(run: &AgentRun) -> Option<Uuid> {
+    match run {
+        AgentRun::Completed { session_id, .. }
+        | AgentRun::AwaitingApproval { session_id, .. }
+        | AgentRun::Cancelled { session_id }
+        | AgentRun::Stopped { session_id, .. }
+        | AgentRun::Failed { session_id, .. } => Some(*session_id),
+    }
+}
+
+async fn settle_approvals(
+    agent: &mut anuket_agent::Agent,
+    mut run: AgentRun,
+    auto_approve: bool,
+    leave_pending: bool,
+    cancel: &CancellationToken,
+) -> Result<AgentRun> {
+    loop {
+        let (call_id, tool, call, reason) = match &run {
+            AgentRun::AwaitingApproval {
+                call_id,
+                tool,
+                call,
+                reason,
+                ..
+            } => (*call_id, tool.clone(), call.clone(), reason.clone()),
+            AgentRun::Completed { .. }
+            | AgentRun::Cancelled { .. }
+            | AgentRun::Stopped { .. }
+            | AgentRun::Failed { .. } => return Ok(run),
+        };
+        println!("\nApproval required: {tool}");
+        println!("  reason: {reason}");
+        println!("  call:   {}", serde_json::to_string(&call)?);
+        if leave_pending {
+            println!("  decision: left pending (--leave-pending)");
+            return Ok(run);
+        }
+        if auto_approve {
+            println!("  decision: approved (--auto-approve)");
+            run = agent.approve(call_id, cancel.clone()).await?;
+        } else {
+            println!("  decision: denied (pass --auto-approve to grant)");
+            run = agent
+                .deny(call_id, Some("non-interactive run"), cancel.clone())
+                .await?;
+        }
+    }
+}
+
+fn print_run(run: &AgentRun) {
+    match run {
+        AgentRun::Completed {
+            task_id,
+            session_id,
+            text,
+        } => println!("\nCompleted task {task_id} (session {session_id})\n{text}"),
+        AgentRun::Failed { session_id, error } => {
+            println!("\nFailed session {session_id}: {error}")
+        }
+        AgentRun::Cancelled { session_id } => println!("\nCancelled session {session_id}"),
+        AgentRun::Stopped { session_id, reason, .. } => {
+            println!("\nStopped session {session_id} by guardrail: {reason}")
+        }
+        AgentRun::AwaitingApproval { .. } => println!("\nStill awaiting approval"),
+    }
+}
+
+fn print_session_view(view: &SessionView) {
+    let status = view
+        .session
+        .as_ref()
+        .map(|s| s.status.as_str())
+        .unwrap_or("<none>");
+    println!("\nPersisted session view (status={status}):");
+    println!("  events: {}", view.events.len());
+    for event in &view.events {
+        let payload = serde_json::to_string(&event.kind).unwrap_or_default();
+        let payload = if payload.chars().count() > 160 {
+            let mut short: String = payload.chars().take(157).collect();
+            short.push_str("...");
+            short
+        } else {
+            payload
+        };
+        println!("    {:<20} {}", event.kind.type_name(), payload);
+    }
+    let usage = &view.usage;
+    println!(
+        "  usage: {} requests ({} estimated) | input {} | output {} | total {} tokens",
+        usage.requests,
+        usage.estimated_requests,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens
+    );
+    println!("  messages: {}", view.messages.len());
+    let reasoning: Vec<&str> = view
+        .messages
+        .iter()
+        .filter_map(|message| message.reasoning.as_deref())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    if !reasoning.is_empty() {
+        println!("  reasoning turns: {} (minimized)", reasoning.len());
+        for text in reasoning.iter().take(8) {
+            println!(
+                "    [minimized] {} ... ({} chars)",
+                minimized(text, 140),
+                text.chars().count()
+            );
+        }
+        if reasoning.len() > 8 {
+            println!("    ... ({} more turns)", reasoning.len() - 8);
+        }
+    }
+    if !view.compactions.is_empty() {
+        println!("  history compactions: {}", view.compactions.len());
+        for row in &view.compactions {
+            println!(
+                "    {} -> {} messages (summary {} chars)",
+                row.messages_before,
+                row.messages_after,
+                row.summary.chars().count()
+            );
+        }
+    }
+    if let Some(pending) = &view.pending_approval {
+        println!(
+            "  pending approval: {} ({})",
+            pending.tool, pending.call_id
+        );
+    }
+    println!("  tool executions: {}", view.tool_executions.len());
+    for exec in &view.tool_executions {
+        let files = if exec.files.is_empty() {
+            String::new()
+        } else {
+            format!(" files=[{}]", exec.files.join(", "))
+        };
+        println!("    {} ok={}{}", exec.tool, exec.ok, files);
+        if let Some(diff) = exec.diff.as_deref() {
+            let total = diff.lines().count();
+            for line in diff.lines().take(30) {
+                println!("      {line}");
+            }
+            if total > 30 {
+                println!("      ... ({total} diff lines total)");
+            }
+        }
+    }
+    if let Some(review) = &view.run_review {
+        println!(
+            "  run review: {} (outcome={}, {} files, {} tools ok / {} failed, {} denied approvals, {} model calls, {} tokens)",
+            if review.passed { "PASSED" } else { "NEEDS ATTENTION" },
+            review.outcome,
+            review.files_changed,
+            review.tools_ok,
+            review.tools_failed,
+            review.approvals_denied,
+            review.model_calls,
+            review.total_tokens
+        );
+        println!("    summary: {}", review.summary);
+        for note in &review.guardrails {
+            println!("    guardrail: {note}");
+        }
+    }
+    if !view.combined_diff.trim().is_empty() {
+        let total = view.combined_diff.lines().count();
+        println!("  combined diff ({total} lines):");
+        for line in view.combined_diff.lines().take(200) {
+            println!("    {line}");
+        }
+        if total > 200 {
+            println!("    ... ({total} lines total)");
+        }
+    }
+    println!("  workspace changes: {}", view.workspace_changes.len());
+    for change in &view.workspace_changes {
+        println!("    {} [{}]", change.path, change.status);
+        if let Some(diff) = &change.diff {
+            let total = diff.lines().count();
+            for line in diff.lines().take(40) {
+                println!("      {line}");
+            }
+            if total > 40 {
+                println!("      ... ({total} diff lines total)");
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .init();
+
+    let Some(cli) = parse_cli()? else {
+        return Ok(());
+    };
+
+    if cli.list_providers {
+        print_providers();
+        if !cli.list_subscriptions {
+            return Ok(());
+        }
+        println!();
+    }
+
+    if cli.list_subscriptions {
+        // Read persisted acknowledgements only when a database already exists.
+        let db_path = resolve_db_path(&cli);
+        let storage = db_path
+            .is_file()
+            .then(|| Storage::open(&db_path).ok())
+            .flatten();
+        print_subscriptions(storage.as_ref());
+        return Ok(());
+    }
+
+    if cli.recover.is_some() && cli.session.is_some() {
+        anyhow::bail!(
+            "--recover and --session cannot be combined (use --session to continue a conversation, --recover to inspect/resume a session)"
+        );
+    }
+    if cli.session.is_some()
+        && cli
+            .prompt
+            .as_deref()
+            .map(|prompt| prompt.trim().is_empty())
+            .unwrap_or(true)
+    {
+        anyhow::bail!("--session requires --prompt \"<follow-up message>\"");
+    }
+    if cli.provider.is_some() && cli.subscription.is_some() {
+        anyhow::bail!(
+            "--provider selects a BYOK provider while --subscription selects an account-tied CLI; use one or the other"
+        );
+    }
+
+    let sandbox = anuket_platform::detect();
+    tracing::info!(os = %sandbox.os, wasm = sandbox.wasm, "anuket POC");
+
+    let db_path = resolve_db_path(&cli);
+    let storage = Storage::open(&db_path)?;
+    let events = EventBus::new(256);
+    let mut core = AppCore::new(storage, events);
+    core.open_project(Path::new(&cli.root))?;
+    println!(
+        "Opened project {:?} at {}",
+        core.project.as_ref().map(|p| p.name.clone()),
+        core.project
+            .as_ref()
+            .map(|p| p.root.display().to_string())
+            .unwrap_or_default()
+    );
+    let live_logger = spawn_live_event_logger(&core.events);
+    let cancel = CancellationToken::new();
+
+    let LoadedConfig {
+        provider: provider_config,
+        subscription: subscription_config,
+        subscription_kind,
+    } = load_config(&cli)?;
+
+    // ---- Subscription CLI path (account-tied, separate from BYOK) ----
+    if let Some(kind) = subscription_kind {
+        let preset = kind.preset();
+        let title = cli
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("{} task", preset.label));
+        let raw_prompt = resolve_task_prompt(&cli, &cli.root);
+        let prompt = apply_ide_context(&cli, &cli.root, &raw_prompt);
+
+        if let Some(session_id) = cli.recover {
+            // Subscription runs are one-shot; rehydrating an agent would not
+            // continue the CLI conversation, so show the persisted history.
+            let view = core.recover_session(session_id)?;
+            println!(
+                "\nRecovered subscription session {session_id} (persisted history; subscription runs are one-shot)"
+            );
+            print_session_view(&view);
+            if cli.ui {
+                launch_ui(
+                    &core,
+                    &view,
+                    &format!("subscription:{}", kind.as_str()),
+                    preset.label,
+                    true,
+                );
+            }
+            return Ok(());
+        }
+
+        let (task_id, session_id) = match cli.session {
+            Some(session_id) => {
+                let session = core
+                    .storage
+                    .load_session(session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
+                (session.task_id, Some(session_id))
+            }
+            None => (None, None),
+        };
+        let outcome = run_subscription_cli(
+            &core,
+            &cli,
+            kind,
+            &subscription_config,
+            &title,
+            &prompt,
+            task_id,
+            session_id,
+            &cancel,
+        )
+        .await?;
+        print_run(&outcome.run);
+        let session_id = run_session_id(&outcome.run)
+            .context("subscription run did not produce a session")?;
+        let view = core.recover_session(session_id)?;
+        sync_handoff_after_run(
+            &cli.root,
+            &view,
+            &format!("subscription:{}", kind.as_str()),
+            preset.label,
+            &raw_prompt,
+        );
+        print_session_view(&view);
+        println!("\nSession id: {session_id}");
+        println!("Database:   {}", db_path.display());
+        if cli.ui {
+            launch_ui(
+                &core,
+                &view,
+                &format!("subscription:{}", kind.as_str()),
+                preset.label,
+                false,
+            );
+        }
+        return Ok(());
+    }
+
+    // ---- BYOK / local provider path ----
+    println!(
+        "Provider: {} (model={})",
+        provider_config.kind.as_str(),
+        provider_config.effective_model()
+    );
+    let guardrails = provider_config.guardrails();
+    print_guardrails(&guardrails);
+    let provider = build_provider(&provider_config)?;
+
+    // Restart recovery path: rehydrate an existing session from SQLite.
+    if let Some(session_id) = cli.recover {
+        let before = core.recover_session(session_id)?;
+        println!(
+            "\nRecovering session {session_id}: status={:?} messages={} pending={}",
+            before.session.as_ref().map(|s| s.status.clone()),
+            before.messages.len(),
+            before.pending_approval.is_some()
+        );
+        if before.pending_approval.is_some() {
+            let mut agent =
+                core.restore_agent_with_guardrails(session_id, provider, guardrails)?;
+            let run = AgentRun::AwaitingApproval {
+                task_id: agent.task_id,
+                session_id,
+                call_id: agent.pending().map(|p| p.call_id).expect("pending checked"),
+                tool: agent
+                    .pending()
+                    .map(|p| p.tool_name.clone())
+                    .unwrap_or_default(),
+                call: agent
+                    .pending()
+                    .map(|p| p.call.clone())
+                    .expect("pending checked"),
+                reason: agent
+                    .pending()
+                    .map(|p| p.reason.clone())
+                    .unwrap_or_default(),
+            };
+            let run = settle_approvals(
+                &mut agent,
+                run,
+                cli.auto_approve,
+                cli.leave_pending,
+                &cancel,
+            )
+            .await?;
+            print_run(&run);
+        }
+        let after = core.recover_session(session_id)?;
+        sync_handoff_after_run(
+            &cli.root,
+            &after,
+            provider_config.kind.as_str(),
+            &provider_config.effective_model(),
+            "",
+        );
+        print_session_view(&after);
+        if cli.ui {
+            launch_ui(
+                &core,
+                &after,
+                provider_config.kind.as_str(),
+                &provider_config.effective_model(),
+                true,
+            );
+        }
+        return Ok(());
+    }
+
+    let title = cli
+        .title
+        .clone()
+        .unwrap_or_else(|| "POC agent task".to_string());
+    let raw_prompt = resolve_task_prompt(&cli, &cli.root);
+    let prompt = apply_ide_context(&cli, &cli.root, &raw_prompt);
+
+    let (mut agent, session_id, run) = if let Some(session_id) = cli.session {
+        let mut agent = core.restore_agent_with_guardrails(session_id, provider, guardrails)?;
+        let run = agent.continue_with(&prompt, cancel.clone()).await?;
+        (agent, session_id, run)
+    } else {
+        let mut agent = core.new_agent_with_guardrails(provider, guardrails)?;
+        let session_id = agent.session_id;
+        let run = agent.run_task(&title, &prompt, cancel.clone()).await?;
+        (agent, session_id, run)
+    };
+    let run = settle_approvals(
+        &mut agent,
+        run,
+        cli.auto_approve,
+        cli.leave_pending,
+        &cancel,
+    )
+    .await?;
+    print_run(&run);
+
+    let view = core.recover_session(session_id)?;
+    sync_handoff_after_run(
+        &cli.root,
+        &view,
+        provider_config.kind.as_str(),
+        &provider_config.effective_model(),
+        &raw_prompt,
+    );
+    print_session_view(&view);
+    println!("\nSession id: {session_id}");
+    println!("Database:   {}", db_path.display());
+    if cli.ui {
+        launch_ui(
+            &core,
+            &view,
+            provider_config.kind.as_str(),
+            &provider_config.effective_model(),
+            false,
+        );
+    }
+    drop(live_logger);
+    Ok(())
+}
+
+fn handoff_has_context(handoff: &anuket_ide::ContextHandoff) -> bool {
+    handoff.editor.active_path.is_some()
+        || !handoff.editor.open_files.is_empty()
+        || !handoff.pins.is_empty()
+        || !handoff.diagnostics.is_empty()
+        || handoff.branch.is_some()
+        || handoff.agent.last_task.is_some()
+        || !handoff.agent.changed_files.is_empty()
+        || !handoff.ide_changed_files.is_empty()
+}
+
+/// Prepend the bounded IDE context handoff block to an agent prompt.
+fn compose_ide_prompt(root: &Path, prompt: &str) -> String {
+    let handoff = anuket_ide::ContextHandoff::load(root);
+    if !handoff_has_context(&handoff) {
+        return prompt.to_string();
+    }
+    format!("{}\n## Task\n{}", handoff.agent_prompt_context(4000), prompt)
+}
+
+fn resolve_task_prompt(cli: &Cli, root: &Path) -> String {
+    match &cli.prompt {
+        Some(prompt) => prompt.clone(),
+        None if cli.ide_context => {
+            let handoff = anuket_ide::ContextHandoff::load(root);
+            if handoff_has_context(&handoff) {
+                handoff.starter_prompt()
+            } else {
+                "Inspect the workspace and describe what you find.".to_string()
+            }
+        }
+        None => "Inspect the workspace and describe what you find.".to_string(),
+    }
+}
+
+fn apply_ide_context(cli: &Cli, root: &Path, prompt: &str) -> String {
+    if cli.ide_context {
+        compose_ide_prompt(root, prompt)
+    } else {
+        prompt.to_string()
+    }
+}
+
+/// Fold a finished/continued agent run back into the shared context handoff so
+/// the IDE opens the agent's changed files and pending approvals.
+fn sync_handoff_after_run(
+    root: &Path,
+    view: &SessionView,
+    provider_label: &str,
+    model_label: &str,
+    task_prompt: &str,
+) {
+    let mut handoff = anuket_ide::ContextHandoff::load(root);
+    handoff.set_surface("agent");
+    if let Some(session) = &view.session {
+        handoff.set_agent_session(&session.id.to_string(), Some(provider_label), Some(model_label));
+    }
+    let last_assistant = view
+        .messages
+        .iter()
+        .rev()
+        .find(|message| format!("{:?}", message.role) == "Assistant" && !message.content.trim().is_empty())
+        .map(|message| message.content.clone());
+    let mut changed_files: Vec<String> = view
+        .workspace_changes
+        .iter()
+        .map(|change| change.path.replace('\\', "/"))
+        .collect();
+    changed_files.sort();
+    changed_files.dedup();
+    let task = if task_prompt.trim().is_empty() {
+        handoff.agent.last_task.clone().unwrap_or_default()
+    } else {
+        task_prompt.trim().to_string()
+    };
+    if !task.is_empty() || !changed_files.is_empty() || last_assistant.is_some() {
+        handoff.record_agent_turn(&task, last_assistant.as_deref(), changed_files);
+    }
+    let running = view
+        .session
+        .as_ref()
+        .map(|session| session.status.eq_ignore_ascii_case("running"))
+        .unwrap_or(false);
+    handoff.set_agent_running(running);
+    handoff.set_pending_approval(
+        view.pending_approval
+            .as_ref()
+            .map(|pending| format!("{} — {}", pending.tool, pending.reason)),
+    );
+    let git = anuket_git::GitService::open(root);
+    if git.is_repo() {
+        if let Ok(status) = git.status() {
+            let branch = if status.detached {
+                "HEAD (detached)".to_string()
+            } else {
+                status.branch.clone().unwrap_or_else(|| "main".to_string())
+            };
+            handoff.set_git(Some(branch), Some(status.summary()));
+        }
+    }
+    let _ = handoff.save(root);
+}
+
+fn launch_ui(
+    core: &AppCore,
+    view: &SessionView,
+    provider_label: &str,
+    model_label: &str,
+    recovered: bool,
+) {
+    let prompt = view
+        .messages
+        .iter()
+        .find(|message| format!("{:?}", message.role) == "User")
+        .map(|message| message.content.clone())
+        .unwrap_or_else(|| "Inspect the workspace.".to_string());
+    let model = viewmodel::build_ui_model(
+        core,
+        view,
+        provider_label,
+        model_label,
+        &prompt,
+        recovered,
+    );
+    if let Err(error) = anuket_ui::run_shell(model) {
+        eprintln!("UI shell unavailable: {error:#}");
+    }
+}

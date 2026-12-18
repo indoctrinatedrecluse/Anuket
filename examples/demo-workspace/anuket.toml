@@ -1,0 +1,87 @@
+# Provider configuration for the Anuket demo workspace.
+# Loaded automatically because this file lives at the workspace root;
+# override any field with --provider / --model / --base-url / --api-key-env /
+# --api-version, or load another file with --config. Run
+# `anuket --list-providers` to see every supported provider preset.
+#
+# API keys are never written here: set the provider's environment variable
+# (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY) or store the key
+# in the OS keyring under service "anuket", account "<kind>".
+
+[provider]
+# "demo" is a deterministic, offline scripted provider that exercises the
+# full agent loop: list -> write (diff) -> approval-gated command -> summary.
+kind = "demo"
+model = "demo"
+request_timeout_secs = 60
+
+# Optional per-provider usage guardrails (LLM usage safety). Every field is
+# optional; values below are the built-in defaults for remote BYOK providers
+# (local runtimes default to rate_limit_rpm = 0, meaning no request pacing):
+# rate_limit_rpm = 120          # max model requests per minute (0 = off)
+# max_model_calls = 24          # stop the run after this many model calls
+# max_tool_calls = 60           # stop the run after this many tool calls
+# max_run_seconds = 600         # stop the run after this many seconds
+# max_total_tokens = 200000     # stop once cumulative tokens exceed this
+# history_max_messages = 48     # compact history beyond this message count
+# history_max_chars = 120000    # compact history beyond this character count
+
+# Swap the section above for a local Ollama server (no API key required):
+# [provider]
+# kind = "ollama"
+# model = "qwen2.5-coder:7b"
+# base_url = "http://localhost:11434"
+#
+# Other local presets (no API key required, model required):
+#   kind = "llama_cpp"   # http://localhost:8080/v1, model defaults to "LLaMA_CPP"
+#   kind = "lm_studio"   # http://localhost:1234/v1
+#   kind = "vllm"        # http://localhost:8000/v1
+#   kind = "jan"         # http://localhost:1337/v1
+#   kind = "local_ai"    # http://localhost:8080/v1
+#
+# Hosted BYOK presets: openai, azure_openai, anthropic, gemini, deepseek,
+# openrouter, groq, mistral, xai, together, perplexity, moonshot, zai,
+# minimax, xiaomi_mimo, cohere, huggingface, hyperbolic, venice, doubleword,
+# fireworks, cerebras, sambanova, nebius, deepinfra, novita, siliconflow,
+# dashscope, github_models, openai_compat.
+#
+# Example (Anthropic uses ANTHROPIC_API_KEY and defaults to claude-sonnet-5-5):
+# [provider]
+# kind = "anthropic"
+#
+# Azure OpenAI: the resource endpoint is the base URL and the deployment name
+# is the model; api_version is optional (rig defaults to 2024-10-21).
+# [provider]
+# kind = "azure_openai"
+# base_url = "https://<resource>.openai.azure.com"
+# model = "<deployment-name>"
+# api_version = "2024-10-21"
+#
+# Any other OpenAI-compatible Chat Completions endpoint:
+# [provider]
+# kind = "openai_compat"
+# base_url = "https://my-gateway.example.com/v1"
+# model = "my-model"
+# api_key_env = "MY_GATEWAY_API_KEY"
+
+# ---------------------------------------------------------------------------
+# SUBSCRIPTIONS (separate from BYOK providers)
+# ---------------------------------------------------------------------------
+# Account-tied CLIs you installed and signed into yourself. Anuket only wraps
+# their documented ACP/headless entry points; it never reads credentials.
+# Terms and rate limits vary by provider and plan, and the first run requires
+# acknowledging the risk notice (`anuket --subscription <id> --accept-subscription-risk`).
+# Run `anuket --list-subscriptions` for presets, risk levels, binaries and hints.
+#
+# [subscription]
+# kind = "codex"               # codex | copilot | qoder | antigravity
+# command = "codex"            # optional binary override (name or path)
+# extra_args = []              # extra args appended after the preset args
+# use_acp = true               # true = ACP, false = headless/print, omit for preset default
+# rate_limit_rpm = 60
+# max_model_calls = 24
+# max_tool_calls = 60
+# max_run_seconds = 600
+# max_total_tokens = 200000
+# history_max_messages = 48
+# history_max_chars = 120000

@@ -1,0 +1,23 @@
+[package]
+name = "anuket-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anuket-events.workspace = true
+anuket-models.workspace = true
+anyhow.workspace = true
+refinery.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+# Enabled by the credential-store spike; off by default for a lean check.
+keyring = { workspace = true, optional = true }
+
+[features]
+default = []
+keyring-store = ["dep:keyring"]

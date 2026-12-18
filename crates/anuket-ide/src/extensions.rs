@@ -1,0 +1,1416 @@
+//! Extension catalog, manager and parser-conflict resolution engine.
+//!
+//! Extensions are declarative: they contribute file patterns, language ids,
+//! framework overlays, capabilities and required tools. The built-in catalog is
+//! derived from the language/framework registries plus tooling and linter
+//! extensions. User state (disabled ids, custom extensions, explicit file
+//! overrides) is persisted in `<workspace>/.anuket/extensions.json`.
+//!
+//! Overlapping patterns (for example `.h` shared by C and C++, or `.m` shared
+//! by Objective-C and MATLAB) are resolved by a deterministic, content-aware
+//! conflict engine: explicit user override > content heuristics > extension
+//! priority > pattern specificity > built-in language fallback.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::languages::{LANGUAGES, detect_language, language_by_id};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtensionKind {
+    Language,
+    Framework,
+    Tooling,
+    Linter,
+    Theme,
+    Keymap,
+}
+
+impl ExtensionKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ExtensionKind::Language => "Language",
+            ExtensionKind::Framework => "Framework",
+            ExtensionKind::Tooling => "Tooling",
+            ExtensionKind::Linter => "Linter",
+            ExtensionKind::Theme => "Theme",
+            ExtensionKind::Keymap => "Keymap",
+        }
+    }
+
+    pub fn glyph(&self) -> &'static str {
+        match self {
+            ExtensionKind::Language => "LANG",
+            ExtensionKind::Framework => "FRMW",
+            ExtensionKind::Tooling => "TOOL",
+            ExtensionKind::Linter => "LINT",
+            ExtensionKind::Theme => "THEME",
+            ExtensionKind::Keymap => "KEYS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionDef {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub publisher: String,
+    pub kind: ExtensionKind,
+    /// Languages supported or contributed by this extension.
+    pub languages: Vec<String>,
+    /// File globs owned by this extension (e.g. `*.rs`, `*.blade.php`).
+    pub patterns: Vec<String>,
+    /// Framework overlays activated when a matching file is opened.
+    pub frameworks: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub requires_tools: Vec<String>,
+    /// Resolution priority; higher wins unless content heuristics override it.
+    pub priority: i32,
+    /// Grammar/parser owner for embedded or overlapping syntaxes.
+    pub parser_owner: Option<String>,
+    pub builtin: bool,
+    pub enabled_by_default: bool,
+}
+
+impl ExtensionDef {
+    fn caps(caps: &[&str]) -> Vec<String> {
+        caps.iter().map(|s| s.to_string()).collect()
+    }
+}
+
+fn language_extension(lang_id: &str) -> Option<ExtensionDef> {
+    let lang = language_by_id(lang_id)?;
+    let mut patterns = Vec::new();
+    for file in lang.filenames {
+        patterns.push((*file).to_string());
+    }
+    for ext in lang.extensions {
+        patterns.push(format!("*.{ext}"));
+    }
+    if lang.id == "typescript" {
+        patterns.push("*.d.ts".to_string());
+        patterns.push("*.d.mts".to_string());
+        patterns.push("*.d.cts".to_string());
+    }
+    if lang.id == "php" {
+        patterns.push("*.blade.php".to_string());
+        patterns.push("*.phtml".to_string());
+    }
+    if lang.id == "dockerfile" {
+        patterns.push("Dockerfile*".to_string());
+        patterns.push("*.dockerfile".to_string());
+    }
+    let mut capabilities = ExtensionDef::caps(&[
+        "syntax-highlighting",
+        "snippets",
+        "completion",
+        "diagnostics",
+        "bracket-matching",
+        "outline",
+    ]);
+    if lang.lsp.is_some() {
+        capabilities.push("language-server".to_string());
+    }
+    Some(ExtensionDef {
+        id: format!("anuket.lang.{}", lang.id),
+        name: format!("{} Language Support", lang.name),
+        description: format!(
+            "{} language support: syntax highlighting, snippets, completions, diagnostics and outline.",
+            lang.name
+        ),
+        publisher: "Anuket".to_string(),
+        kind: ExtensionKind::Language,
+        languages: vec![lang.id.to_string()],
+        patterns,
+        frameworks: Vec::new(),
+        capabilities,
+        requires_tools: lang.compiler.map(|c| vec![c.to_string()]).unwrap_or_default(),
+        priority: 100,
+        parser_owner: Some(lang.id.to_string()),
+        builtin: true,
+        enabled_by_default: true,
+    })
+}
+
+fn framework_extension(
+    suffix: &str,
+    name: &str,
+    description: &str,
+    languages: &[&str],
+    patterns: &[&str],
+    frameworks: &[&str],
+    parser_owner: Option<&str>,
+    priority: i32,
+    requires_tools: &[&str],
+) -> ExtensionDef {
+    ExtensionDef {
+        id: format!("anuket.framework.{suffix}"),
+        name: name.to_string(),
+        description: description.to_string(),
+        publisher: "Anuket".to_string(),
+        kind: ExtensionKind::Framework,
+        languages: languages.iter().map(|s| s.to_string()).collect(),
+        patterns: patterns.iter().map(|s| s.to_string()).collect(),
+        frameworks: frameworks.iter().map(|s| s.to_string()).collect(),
+        capabilities: ExtensionDef::caps(&[
+            "framework-overlay",
+            "snippets",
+            "components",
+            "framework-intellisense",
+        ]),
+        requires_tools: requires_tools.iter().map(|s| s.to_string()).collect(),
+        priority,
+        parser_owner: parser_owner.map(|s| s.to_string()),
+        builtin: true,
+        enabled_by_default: true,
+    }
+}
+
+fn tooling_extension(
+    suffix: &str,
+    name: &str,
+    description: &str,
+    kind: ExtensionKind,
+    languages: &[&str],
+    patterns: &[&str],
+    capabilities: &[&str],
+    requires_tools: &[&str],
+) -> ExtensionDef {
+    ExtensionDef {
+        id: format!("anuket.tooling.{suffix}"),
+        name: name.to_string(),
+        description: description.to_string(),
+        publisher: "Anuket".to_string(),
+        kind,
+        languages: languages.iter().map(|s| s.to_string()).collect(),
+        patterns: patterns.iter().map(|s| s.to_string()).collect(),
+        frameworks: Vec::new(),
+        capabilities: ExtensionDef::caps(capabilities),
+        requires_tools: requires_tools.iter().map(|s| s.to_string()).collect(),
+        priority: 300,
+        parser_owner: None,
+        builtin: true,
+        enabled_by_default: true,
+    }
+}
+
+fn framework_extensions() -> Vec<ExtensionDef> {
+    vec![
+        framework_extension(
+            "svelte",
+            "Svelte Language & Components",
+            "Svelte components, reactive statements, stores and SvelteKit helpers.",
+            &["svelte"],
+            &["*.svelte"],
+            &["svelte"],
+            Some("svelte"),
+            260,
+            &["node"],
+        ),
+        framework_extension(
+            "vue",
+            "Vue Language & Components",
+            "Vue single-file components, `<script setup>`, templates and Pinia helpers.",
+            &["vue"],
+            &["*.vue"],
+            &["vue", "nuxt"],
+            Some("vue"),
+            260,
+            &["node"],
+        ),
+        framework_extension(
+            "astro",
+            "Astro Components",
+            "Astro islands, frontmatter scripts and component templates.",
+            &["astro"],
+            &["*.astro"],
+            &["astro"],
+            Some("astro"),
+            260,
+            &["node"],
+        ),
+        framework_extension(
+            "react",
+            "React & JSX Support",
+            "JSX/TSX highlighting, component snippets, hooks and prop completion.",
+            &["javascript", "typescript"],
+            &["*.jsx", "*.tsx"],
+            &["react", "nextjs", "remix", "react_native", "expo"],
+            None,
+            240,
+            &["node"],
+        ),
+        framework_extension(
+            "nextjs",
+            "Next.js App Router Support",
+            "Server/client components, route handlers and metadata snippets.",
+            &["javascript", "typescript"],
+            &["*.config.ts", "*.config.mjs", "app/**/*.tsx", "pages/**/*.tsx"],
+            &["nextjs"],
+            None,
+            235,
+            &["node"],
+        ),
+        framework_extension(
+            "solid",
+            "SolidJS Support",
+            "Fine-grained reactive components, signals and stores.",
+            &["javascript", "typescript"],
+            &["*.solid.tsx", "*.solid.jsx"],
+            &["solid"],
+            None,
+            245,
+            &["node"],
+        ),
+        framework_extension(
+            "angular",
+            "Angular Framework Support",
+            "Components, modules, services, guards and Angular template bindings.",
+            &["typescript", "html"],
+            &[
+                "*.component.ts",
+                "*.component.html",
+                "*.module.ts",
+                "*.service.ts",
+                "*.directive.ts",
+                "*.pipe.ts",
+                "*.component.spec.ts",
+            ],
+            &["angular"],
+            None,
+            250,
+            &["node"],
+        ),
+        framework_extension(
+            "vite",
+            "Vite Build Support",
+            "Vite config, plugins, env vars and import.meta helpers.",
+            &["javascript", "typescript"],
+            &["vite.config.*"],
+            &["vite"],
+            None,
+            230,
+            &["node"],
+        ),
+        framework_extension(
+            "tauri",
+            "Tauri Desktop Support",
+            "Tauri commands, IPC, capabilities and config schema completion.",
+            &["rust", "typescript", "json"],
+            &["tauri.conf.json", "src-tauri/**/*.rs", "capabilities/*.json"],
+            &["tauri"],
+            Some("rust"),
+            240,
+            &["cargo"],
+        ),
+        framework_extension(
+            "electron",
+            "Electron Support",
+            "Main/preload/renderer process snippets and IPC patterns.",
+            &["javascript", "typescript"],
+            &["main.js", "preload.js", "electron/**/*.js"],
+            &["electron"],
+            None,
+            225,
+            &["node"],
+        ),
+        framework_extension(
+            "flutter",
+            "Flutter Support",
+            "Widget snippets, state management patterns and pubspec dependency checks.",
+            &["dart"],
+            &["pubspec.yaml", "lib/**/*.dart"],
+            &["flutter"],
+            Some("dart"),
+            230,
+            &["dart", "flutter"],
+        ),
+        framework_extension(
+            "django",
+            "Django Template Support",
+            "Template tags, filters and URL/view snippets.",
+            &["html", "python"],
+            &["**/templates/**/*.html", "manage.py"],
+            &["django"],
+            Some("html"),
+            245,
+            &["python"],
+        ),
+        framework_extension(
+            "laravel",
+            "Laravel Blade Support",
+            "Blade directives, components and Artisan helpers.",
+            &["php", "html"],
+            &["*.blade.php", "resources/views/**/*.php"],
+            &["laravel"],
+            Some("blade"),
+            255,
+            &["php"],
+        ),
+        framework_extension(
+            "rails",
+            "Rails Views Support",
+            "ERB templates, Rails helpers and controller snippets.",
+            &["html", "ruby"],
+            &["*.erb", "*.html.erb", "app/views/**/*.erb"],
+            &["rails"],
+            Some("erb"),
+            245,
+            &["ruby"],
+        ),
+        framework_extension(
+            "blazor",
+            "Blazor & Razor Support",
+            "Razor components, directives and C# interop snippets.",
+            &["csharp", "html"],
+            &["*.razor", "*.cshtml"],
+            &["blazor", "aspnet"],
+            Some("razor"),
+            250,
+            &["dotnet"],
+        ),
+        framework_extension(
+            "fastapi",
+            "FastAPI Support",
+            "Route decorators, Pydantic models and dependency injection snippets.",
+            &["python"],
+            &["main.py", "app.py", "**/main.py"],
+            &["fastapi"],
+            None,
+            210,
+            &["python"],
+        ),
+        framework_extension(
+            "flask",
+            "Flask Support",
+            "Blueprints, routes, templates and app factory snippets.",
+            &["python"],
+            &["app.py", "wsgi.py"],
+            &["flask"],
+            None,
+            205,
+            &["python"],
+        ),
+        framework_extension(
+            "express",
+            "Express Support",
+            "Routing, middleware, error handlers and REST snippets.",
+            &["javascript", "typescript"],
+            &["**/routes/**/*.js", "**/routes/**/*.ts", "server.js", "app.js"],
+            &["express", "fastify", "koa", "hono", "elysia"],
+            None,
+            210,
+            &["node"],
+        ),
+        framework_extension(
+            "spring",
+            "Spring & JVM Frameworks",
+            "Spring Boot annotations, controllers, JPA entities and config snippets.",
+            &["java", "kotlin"],
+            &["application.properties", "application.yml"],
+            &["spring_boot", "spring", "quarkus", "micronaut"],
+            None,
+            210,
+            &["java"],
+        ),
+        framework_extension(
+            "axum",
+            "Rust Web Frameworks",
+            "Axum/Actix/Rocket handlers, extractors and tower middleware snippets.",
+            &["rust"],
+            &["src/routes/**/*.rs", "src/handlers/**/*.rs"],
+            &["axum", "actix_web", "rocket"],
+            None,
+            210,
+            &["cargo"],
+        ),
+        framework_extension(
+            "gin",
+            "Go Web Frameworks",
+            "Gin/Echo/Fiber/Chi handlers, middleware and router snippets.",
+            &["go"],
+            &["**/handlers/**/*.go", "**/routes/**/*.go"],
+            &["gin", "echo", "fiber", "chi"],
+            None,
+            210,
+            &["go"],
+        ),
+        framework_extension(
+            "cmake",
+            "CMake Project Support",
+            "CMakeLists.txt, targets and toolchain snippets.",
+            &["c", "cpp", "text"],
+            &["CMakeLists.txt", "*.cmake"],
+            &["cmake", "vcpkg"],
+            Some("cmake"),
+            240,
+            &["cmake"],
+        ),
+    ]
+}
+
+fn tooling_extensions() -> Vec<ExtensionDef> {
+    vec![
+        tooling_extension(
+            "git-studio",
+            "Git Studio",
+            "Visual staging, commit graph, branch management, diffs and workflow runs.",
+            ExtensionKind::Tooling,
+            &[],
+            &[],
+            &["git-studio", "staging", "commit-graph", "workflows"],
+            &["git"],
+        ),
+        tooling_extension(
+            "api-client",
+            "API Client",
+            "Postman-style HTTP request workspace with collections, environments and history.",
+            ExtensionKind::Tooling,
+            &[],
+            &[],
+            &["api-client", "http", "collections"],
+            &[],
+        ),
+        tooling_extension(
+            "sdk-detector",
+            "SDK & Compiler Detection",
+            "Detects installed toolchains, manifests and framework requirements.",
+            ExtensionKind::Tooling,
+            &[],
+            &[],
+            &["sdk-detector", "toolchains", "recommendations"],
+            &[],
+        ),
+        tooling_extension(
+            "diagnostics-engine",
+            "Built-in Diagnostics",
+            "Lexical, structural and configuration diagnostics with quick fixes.",
+            ExtensionKind::Tooling,
+            &[],
+            &[],
+            &["diagnostics", "quick-fixes"],
+            &[],
+        ),
+        tooling_extension(
+            "github-actions",
+            "GitHub Actions",
+            "Workflow inspection, run history and dispatch integration.",
+            ExtensionKind::Tooling,
+            &["yaml"],
+            &[".github/workflows/*.yml", ".github/workflows/*.yaml"],
+            &["workflows", "workflow-runs"],
+            &["gh"],
+        ),
+        tooling_extension(
+            "docker",
+            "Docker Support",
+            "Dockerfile and Compose snippets, linting hints and build commands.",
+            ExtensionKind::Tooling,
+            &["dockerfile", "yaml"],
+            &["Dockerfile*", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"],
+            &["docker", "snippets"],
+            &["docker"],
+        ),
+        tooling_extension(
+            "eslint",
+            "ESLint",
+            "Real ESLint JSON diagnostics when ESLint is installed in the project or PATH.",
+            ExtensionKind::Linter,
+            &["javascript", "typescript"],
+            &["*.js", "*.mjs", "*.cjs", "*.jsx", "*.ts", "*.tsx"],
+            &["linting", "quick-fixes"],
+            &["eslint"],
+        ),
+        tooling_extension(
+            "ruff",
+            "Ruff",
+            "Fast Python linting via the Ruff CLI with JSON diagnostics.",
+            ExtensionKind::Linter,
+            &["python"],
+            &["*.py", "*.pyi"],
+            &["linting", "quick-fixes"],
+            &["ruff"],
+        ),
+        tooling_extension(
+            "shellcheck",
+            "ShellCheck",
+            "Shell script analysis via ShellCheck JSON output.",
+            ExtensionKind::Linter,
+            &["shell"],
+            &["*.sh", "*.bash", "*.zsh"],
+            &["linting"],
+            &["shellcheck"],
+        ),
+        tooling_extension(
+            "cargo-check",
+            "Cargo Check",
+            "Rust compiler diagnostics via `cargo check --message-format=json`.",
+            ExtensionKind::Linter,
+            &["rust"],
+            &["*.rs"],
+            &["linting", "project-check"],
+            &["cargo"],
+        ),
+        tooling_extension(
+            "go-vet",
+            "Go Vet",
+            "Go static analysis via `go vet`.",
+            ExtensionKind::Linter,
+            &["go"],
+            &["*.go"],
+            &["linting", "project-check"],
+            &["go"],
+        ),
+        tooling_extension(
+            "typescript-check",
+            "TypeScript Checker",
+            "TypeScript compiler diagnostics via `tsc --noEmit`.",
+            ExtensionKind::Linter,
+            &["typescript"],
+            &["*.ts", "*.tsx"],
+            &["linting", "project-check"],
+            &["tsc"],
+        ),
+    ]
+}
+
+fn builtin_extensions() -> Vec<ExtensionDef> {
+    let mut out = Vec::new();
+    for language in LANGUAGES {
+        if language.id == "text" {
+            continue;
+        }
+        if let Some(ext) = language_extension(language.id) {
+            out.push(ext);
+        }
+    }
+    out.extend(framework_extensions());
+    out.extend(tooling_extensions());
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictNote {
+    pub extension_id: String,
+    pub name: String,
+    pub language: String,
+    pub score: i32,
+    pub chosen: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileResolution {
+    pub path: String,
+    pub language_id: String,
+    pub language_name: String,
+    pub extension_id: String,
+    pub overlay_extension: Option<String>,
+    pub framework_ids: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub parser: String,
+    /// How the resolution was decided: `override`, `content`, `priority` or `fallback`.
+    pub resolved_by: String,
+    pub conflicts: Vec<ConflictNote>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedExtensions {
+    #[serde(default)]
+    disabled: Vec<String>,
+    #[serde(default)]
+    custom: Vec<ExtensionDef>,
+    #[serde(default)]
+    overrides: BTreeMap<String, String>,
+}
+
+/// Owns the extension catalog and per-workspace enable/override state.
+#[derive(Debug, Clone)]
+pub struct ExtensionManager {
+    state_path: PathBuf,
+    defs: Vec<ExtensionDef>,
+    disabled: HashSet<String>,
+    overrides: BTreeMap<String, String>,
+}
+
+impl Default for ExtensionManager {
+    fn default() -> Self {
+        Self {
+            state_path: PathBuf::from(".anuket").join("extensions.json"),
+            defs: builtin_extensions(),
+            disabled: HashSet::new(),
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl ExtensionManager {
+    /// Load manager state from `<root>/.anuket/extensions.json`.
+    pub fn load(root: &Path) -> Self {
+        let state_path = root.join(".anuket").join("extensions.json");
+        let persisted: PersistedExtensions = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let mut defs = builtin_extensions();
+        for mut custom in persisted.custom {
+            custom.builtin = false;
+            if let Some(existing) = defs.iter_mut().find(|d| d.id == custom.id && !d.builtin) {
+                *existing = custom;
+            } else if !defs.iter().any(|d| d.id == custom.id) {
+                defs.push(custom);
+            }
+        }
+        let disabled: HashSet<String> = persisted.disabled.into_iter().collect();
+        Self {
+            state_path,
+            defs,
+            disabled,
+            overrides: persisted.overrides,
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        if let Some(parent) = self.state_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut disabled: Vec<String> = self.disabled.iter().cloned().collect();
+        disabled.sort();
+        let persisted = PersistedExtensions {
+            disabled,
+            custom: self.defs.iter().filter(|d| !d.builtin).cloned().collect(),
+            overrides: self.overrides.clone(),
+        };
+        fs::write(&self.state_path, serde_json::to_string_pretty(&persisted)?)?;
+        Ok(())
+    }
+
+    pub fn catalog(&self) -> &[ExtensionDef] {
+        &self.defs
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ExtensionDef> {
+        self.defs.iter().find(|d| d.id == id)
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        self.enabled(id)
+    }
+
+    /// Enabled state: built-ins are enabled unless disabled; custom extensions
+    /// are enabled unless disabled.
+    pub fn enabled(&self, id: &str) -> bool {
+        match self.get(id) {
+            Some(def) => def.enabled_by_default && !self.disabled.contains(id) || (!def.builtin && !self.disabled.contains(id)),
+            None => false,
+        }
+    }
+
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(def) = self.get(id).cloned() else {
+            return false;
+        };
+        if enabled {
+            self.disabled.remove(id);
+            if !def.enabled_by_default && def.builtin {
+                // Nothing else to do: absence from `disabled` means enabled.
+            }
+        } else {
+            self.disabled.insert(id.to_string());
+        }
+        true
+    }
+
+    pub fn install_custom(&mut self, mut def: ExtensionDef) -> anyhow::Result<()> {
+        if def.id.trim().is_empty() {
+            anyhow::bail!("extension id must not be empty");
+        }
+        if def.name.trim().is_empty() {
+            anyhow::bail!("extension name must not be empty");
+        }
+        if def.patterns.is_empty() && def.languages.is_empty() && def.frameworks.is_empty() {
+            anyhow::bail!("extension must declare patterns, languages or frameworks");
+        }
+        def.builtin = false;
+        if let Some(existing) = self.defs.iter_mut().find(|d| d.id == def.id) {
+            if existing.builtin {
+                anyhow::bail!("cannot replace built-in extension `{}`", def.id);
+            }
+            *existing = def;
+        } else {
+            self.defs.push(def);
+        }
+        Ok(())
+    }
+
+    pub fn uninstall(&mut self, id: &str) -> bool {
+        let Some(index) = self.defs.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        if self.defs[index].builtin {
+            return false;
+        }
+        self.defs.remove(index);
+        self.disabled.remove(id);
+        self.overrides.retain(|_, value| value != id);
+        true
+    }
+
+    pub fn overrides(&self) -> &BTreeMap<String, String> {
+        &self.overrides
+    }
+
+    pub fn set_override(&mut self, pattern: &str, extension_id: &str) -> bool {
+        if self.get(extension_id).is_none() {
+            return false;
+        }
+        self.overrides.insert(pattern.to_string(), extension_id.to_string());
+        true
+    }
+
+    pub fn clear_override(&mut self, pattern: &str) -> bool {
+        self.overrides.remove(pattern).is_some()
+    }
+
+    fn is_active(&self, def: &ExtensionDef) -> bool {
+        self.enabled(&def.id)
+    }
+
+    /// Resolve a file path (with optional content) to its owning language
+    /// extension and framework overlays, resolving parsing overlaps.
+    pub fn resolve_file(&self, path: &str, content: Option<&str>) -> FileResolution {
+        let normalized = path.replace('\\', "/");
+        let file_name = normalized.rsplit('/').next().unwrap_or(&normalized).to_string();
+
+        // 1. Explicit per-path overrides always win.
+        let mut forced_language: Option<String> = None;
+        let mut forced_frameworks: Vec<String> = Vec::new();
+        let mut forced_owner: Option<String> = None;
+        for (pattern, ext_id) in &self.overrides {
+            if !(pattern == &normalized || pattern == &file_name || glob_matches(pattern, &normalized) || glob_matches(pattern, &file_name)) {
+                continue;
+            }
+            let Some(def) = self.get(ext_id) else {
+                continue;
+            };
+            if !self.is_active(def) {
+                continue;
+            }
+            match def.kind {
+                ExtensionKind::Language => {
+                    forced_language = def.languages.first().cloned();
+                    forced_owner = Some(def.id.clone());
+                }
+                ExtensionKind::Framework => {
+                    forced_owner = Some(def.id.clone());
+                    forced_frameworks.extend(def.frameworks.iter().cloned());
+                    if let Some(lang) = def.languages.first() {
+                        if language_by_id(lang).is_some() {
+                            forced_language.get_or_insert_with(|| lang.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if forced_language.is_some() || !forced_frameworks.is_empty() {
+                break;
+            }
+        }
+
+        // 2. Collect matching language owners.
+        struct Candidate<'a> {
+            def: &'a ExtensionDef,
+            specificity: usize,
+            priority: i32,
+            base_score: i32,
+            matched_pattern: String,
+        }
+        let mut language_candidates: Vec<Candidate> = Vec::new();
+        let mut framework_overlays: Vec<Candidate> = Vec::new();
+        for def in &self.defs {
+            if !self.is_active(def) {
+                continue;
+            }
+            let mut best: Option<(usize, &str)> = None;
+            for pattern in &def.patterns {
+                if pattern_matches(pattern, &normalized, &file_name) {
+                    let spec = pattern_specificity(pattern);
+                    if best.map(|(s, _)| spec > s).unwrap_or(true) {
+                        best = Some((spec, pattern.as_str()));
+                    }
+                }
+            }
+            let Some((specificity, matched_pattern)) = best else {
+                continue;
+            };
+            let candidate = Candidate {
+                def,
+                specificity,
+                priority: def.priority,
+                base_score: 0,
+                matched_pattern: matched_pattern.to_string(),
+            };
+            match def.kind {
+                ExtensionKind::Language => language_candidates.push(candidate),
+                ExtensionKind::Framework => framework_overlays.push(candidate),
+                _ => {}
+            }
+        }
+
+        // Content-aware bias for overlapping languages.
+        let content_ref = content.unwrap_or("");
+        for candidate in &mut language_candidates {
+            let bias = content_bias(&candidate.def.id, &candidate.def.languages, content_ref, content.is_some());
+            candidate.base_score = candidate.priority * 10
+                + (candidate.specificity.min(60) as i32) * 2
+                + bias;
+        }
+        for candidate in &mut framework_overlays {
+            let bias = content_bias(&candidate.def.id, &candidate.def.languages, content_ref, content.is_some());
+            candidate.base_score = candidate.priority * 10
+                + (candidate.specificity.min(60) as i32) * 2
+                + bias;
+        }
+
+        language_candidates.sort_by(|a, b| {
+            b.base_score
+                .cmp(&a.base_score)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| b.specificity.cmp(&a.specificity))
+                .then_with(|| a.def.id.cmp(&b.def.id))
+        });
+        framework_overlays.sort_by(|a, b| {
+            b.base_score
+                .cmp(&a.base_score)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.def.id.cmp(&b.def.id))
+        });
+
+        // 3. Determine the language.
+        let mut conflicts = Vec::new();
+        let fallback = detect_language(&normalized, content);
+        let mut language_id = forced_language
+            .clone()
+            .unwrap_or_else(|| fallback.id.to_string());
+        let mut extension_id = format!("anuket.lang.{}", language_id);
+        let mut resolved_by = if forced_language.is_some() {
+            "override".to_string()
+        } else if language_candidates.is_empty() {
+            "fallback".to_string()
+        } else {
+            "priority".to_string()
+        };
+        let mut parser = language_id.clone();
+
+        if let Some(winner) = language_candidates.first() {
+            let winner_language = winner
+                .def
+                .languages
+                .first()
+                .cloned()
+                .unwrap_or_else(|| fallback.id.to_string());
+            if forced_language.is_none() {
+                language_id = winner_language;
+                extension_id = winner.def.id.clone();
+                parser = winner
+                    .def
+                    .parser_owner
+                    .clone()
+                    .unwrap_or_else(|| language_id.clone());
+                if winner.base_score >= winner.priority * 10 + 60 || winner.def.priority >= 240 {
+                    resolved_by = if content.is_some()
+                        && content_bias(&winner.def.id, &winner.def.languages, content_ref, true) > 0
+                    {
+                        "content".to_string()
+                    } else {
+                        "priority".to_string()
+                    };
+                }
+            }
+            let chosen_id = winner.def.id.clone();
+            let chosen_score = winner.base_score;
+            for candidate in &language_candidates {
+                let chosen = candidate.def.id == chosen_id;
+                let reason = if chosen {
+                    format!(
+                        "selected via {} (score {}, pattern `{}`)",
+                        resolved_by, chosen_score, candidate.matched_pattern
+                    )
+                } else {
+                    let delta = chosen_score - candidate.base_score;
+                    format!(
+                        "lost to `{}` by {delta} points (pattern `{}` overlaps; override with extensions.json if undesired)",
+                        chosen_id, candidate.matched_pattern
+                    )
+                };
+                conflicts.push(ConflictNote {
+                    extension_id: candidate.def.id.clone(),
+                    name: candidate.def.name.clone(),
+                    language: candidate.def.languages.first().cloned().unwrap_or_default(),
+                    score: candidate.base_score,
+                    chosen,
+                    reason,
+                });
+            }
+        }
+
+        // 4. Framework overlays.
+        let mut framework_ids = forced_frameworks;
+        let mut overlay_extension = if forced_owner.is_some() && !framework_ids.is_empty() {
+            forced_owner.clone()
+        } else {
+            None
+        };
+        for overlay in &framework_overlays {
+            if overlay_extension.is_none() {
+                overlay_extension = Some(overlay.def.id.clone());
+            }
+            for fw in &overlay.def.frameworks {
+                if !framework_ids.contains(fw) {
+                    framework_ids.push(fw.clone());
+                }
+            }
+        }
+        if language_by_id(&language_id).is_none() {
+            // Forced override points to an unknown language; fall back safely.
+            language_id = fallback.id.to_string();
+            extension_id = format!("anuket.lang.{}", language_id);
+            parser = language_id.clone();
+        }
+        let language_name = language_by_id(&language_id)
+            .map(|l| l.name.to_string())
+            .unwrap_or_else(|| language_id.clone());
+
+        // 5. Capabilities union of active owners.
+        let mut capabilities: Vec<String> = Vec::new();
+        let mut push_caps = |def: &ExtensionDef| {
+            for cap in &def.capabilities {
+                if !capabilities.contains(cap) {
+                    capabilities.push(cap.clone());
+                }
+            }
+        };
+        if let Some(def) = self.get(&extension_id) {
+            push_caps(def);
+        }
+        if let Some(id) = &overlay_extension {
+            if let Some(def) = self.get(id) {
+                push_caps(def);
+            }
+        }
+        if let Some(def) = self.defs.iter().find(|d| {
+            d.kind == ExtensionKind::Linter
+                && self.is_active(d)
+                && d.patterns.iter().any(|p| pattern_matches(p, &normalized, &file_name))
+        }) {
+            push_caps(def);
+        }
+
+        FileResolution {
+            path: normalized,
+            language_id,
+            language_name,
+            extension_id,
+            overlay_extension,
+            framework_ids,
+            capabilities,
+            parser,
+            resolved_by,
+            conflicts,
+        }
+    }
+
+    /// Active linter extensions that match a file path.
+    pub fn linters_for(&self, path: &str) -> Vec<&ExtensionDef> {
+        let normalized = path.replace('\\', "/");
+        let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+        self.defs
+            .iter()
+            .filter(|def| {
+                def.kind == ExtensionKind::Linter
+                    && self.is_active(def)
+                    && (def.patterns.is_empty()
+                        || def.patterns.iter().any(|p| pattern_matches(p, &normalized, file_name)))
+            })
+            .collect()
+    }
+
+    /// Whether a capability (e.g. `git-studio`, `api-client`) is currently enabled.
+    pub fn capability_enabled(&self, capability: &str) -> bool {
+        self.defs
+            .iter()
+            .filter(|def| def.capabilities.iter().any(|c| c == capability))
+            .any(|def| self.is_active(def))
+    }
+}
+
+/// Content heuristics that disambiguate overlapping extensions.
+fn content_bias(ext_id: &str, _languages: &[String], content: &str, has_content: bool) -> i32 {
+    match ext_id {
+        "anuket.lang.cpp" => {
+            if looks_like_cpp(content) {
+                400
+            } else {
+                0
+            }
+        }
+        "anuket.lang.c" => {
+            if looks_like_cpp(content) {
+                -60
+            } else if has_content {
+                30
+            } else {
+                20
+            }
+        }
+        "anuket.lang.objectivec" => {
+            if looks_like_objc(content) {
+                400
+            } else if looks_like_matlab(content) {
+                -80
+            } else if has_content {
+                12
+            } else {
+                10
+            }
+        }
+        "anuket.lang.matlab" => {
+            if looks_like_matlab(content) {
+                400
+            } else if looks_like_objc(content) {
+                -60
+            } else {
+                0
+            }
+        }
+        "anuket.lang.perl" => {
+            if content.contains("use strict") || content.contains("#!/usr/bin/perl") || content.contains("my $") {
+                200
+            } else {
+                5
+            }
+        }
+        "anuket.lang.csharp" => {
+            if content.contains("using System") || content.contains("namespace ") || content.contains("@page") || content.contains("@inject") {
+                120
+            } else {
+                10
+            }
+        }
+        "anuket.lang.html" => {
+            if content.trim_start().starts_with("<!DOCTYPE") || content.contains("<html") || content.contains("<template") {
+                120
+            } else {
+                10
+            }
+        }
+        "anuket.lang.typescript" => {
+            if content.contains(": ") && (content.contains("interface ") || content.contains("type ") || content.contains(": string") || content.contains(": number") || content.contains("import type")) {
+                60
+            } else {
+                10
+            }
+        }
+        "anuket.lang.javascript" => {
+            if content.contains(": string") || content.contains("import type") || content.contains("interface ") {
+                -40
+            } else {
+                10
+            }
+        }
+        "anuket.lang.markdown" => {
+            if content.contains("```") || content.lines().any(|l| l.trim_start().starts_with('#')) {
+                120
+            } else {
+                10
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn looks_like_cpp(content: &str) -> bool {
+    if content.is_empty() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "template<",
+        "template <",
+        "namespace ",
+        "class ",
+        "std::",
+        "public:",
+        "private:",
+        "protected:",
+        "#include <iostream>",
+        "#include <string>",
+        "#include <vector>",
+        "#include <memory>",
+        "constexpr ",
+        "nullptr",
+        "using namespace",
+        "virtual ",
+        "operator<<",
+        "::",
+    ];
+    MARKERS.iter().any(|marker| content.contains(marker))
+}
+
+fn looks_like_objc(content: &str) -> bool {
+    if content.is_empty() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "@interface",
+        "@implementation",
+        "@end",
+        "@property",
+        "@protocol",
+        "#import",
+        "NSString",
+        "NSObject",
+        "alloc]",
+        "init]",
+    ];
+    MARKERS.iter().any(|marker| content.contains(marker))
+}
+
+fn looks_like_matlab(content: &str) -> bool {
+    if content.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let first_function = lines
+        .iter()
+        .take(20)
+        .any(|line| line.trim_start().starts_with("function "));
+    let percent_comments = lines
+        .iter()
+        .take(40)
+        .any(|line| line.trim_start().starts_with('%'));
+    let matrix_ops = content.contains(".*") || content.contains(".^") || content.contains("end\n");
+    first_function || (percent_comments && matrix_ops)
+}
+
+/// Match a file path against a glob pattern.
+///
+/// Patterns without `/` match the file name; patterns with `/` match the full
+/// normalized path. `*` matches within a path segment, `**` spans segments and
+/// `?` matches one non-separator character. Matching is ASCII case-insensitive.
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    if pattern.contains('/') {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = normalized.chars().collect();
+        let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+        glob_match_chars(&p, 0, &t, 0, &mut memo)
+    } else {
+        let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = file_name.chars().collect();
+        let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+        glob_match_chars(&p, 0, &t, 0, &mut memo)
+    }
+}
+
+fn pattern_matches(pattern: &str, normalized_path: &str, file_name: &str) -> bool {
+    if pattern.contains('/') {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = normalized_path.chars().collect();
+        let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+        if glob_match_chars(&p, 0, &t, 0, &mut memo) {
+            return true;
+        }
+        // Also allow leading `**/` to match the file name directly.
+        if let Some(rest) = pattern.strip_prefix("**/") {
+            let p2: Vec<char> = rest.chars().collect();
+            let t2: Vec<char> = normalized_path.chars().collect();
+            let mut memo2 = vec![vec![None; t2.len() + 1]; p2.len() + 1];
+            return glob_match_chars(&p2, 0, &t2, 0, &mut memo2);
+        }
+        false
+    } else {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = file_name.chars().collect();
+        let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+        glob_match_chars(&p, 0, &t, 0, &mut memo)
+    }
+}
+
+fn glob_match_chars(
+    p: &[char],
+    pi: usize,
+    t: &[char],
+    ti: usize,
+    memo: &mut [Vec<Option<bool>>],
+) -> bool {
+    if let Some(cached) = memo[pi][ti] {
+        return cached;
+    }
+    let result = if pi == p.len() {
+        ti == t.len()
+    } else if p[pi] == '*' {
+        if pi + 1 < p.len() && p[pi + 1] == '*' {
+            // `**/` may match zero directories.
+            if pi + 2 < p.len() && p[pi + 2] == '/' && glob_match_chars(p, pi + 3, t, ti, memo) {
+                true
+            } else if glob_match_chars(p, pi + 2, t, ti, memo) {
+                true
+            } else {
+                ti < t.len() && glob_match_chars(p, pi, t, ti + 1, memo)
+            }
+        } else if glob_match_chars(p, pi + 1, t, ti, memo) {
+            true
+        } else {
+            ti < t.len() && t[ti] != '/' && glob_match_chars(p, pi, t, ti + 1, memo)
+        }
+    } else if ti < t.len()
+        && ((p[pi] == '?' && t[ti] != '/') || p[pi].eq_ignore_ascii_case(&t[ti]))
+    {
+        glob_match_chars(p, pi + 1, t, ti + 1, memo)
+    } else {
+        false
+    };
+    memo[pi][ti] = Some(result);
+    result
+}
+
+fn pattern_specificity(pattern: &str) -> usize {
+    let literal: usize = pattern
+        .chars()
+        .filter(|ch| !matches!(ch, '*' | '?'))
+        .count();
+    let bonus = pattern.matches('/').count() * 2;
+    literal + bonus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("anuket-ext-{tag}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join(".anuket")).unwrap();
+        root
+    }
+
+    #[test]
+    fn glob_matches_segments_and_double_star() {
+        assert!(glob_matches("*.rs", "src/main.rs"));
+        assert!(!glob_matches("*.rs", "src/main.py"));
+        assert!(glob_matches("*.blade.php", "resources/views/home.blade.php"));
+        assert!(glob_matches("src/**/*.test.ts", "src/a/b/util.test.ts"));
+        assert!(glob_matches("**/*.test.ts", "util.test.ts"));
+        assert!(glob_matches(".github/workflows/*.yml", ".github/workflows/ci.yml"));
+        assert!(!glob_matches(".github/workflows/*.yml", ".github/workflows/nested/ci.yml"));
+        assert!(glob_matches("*.d.ts", "types.d.ts"));
+    }
+
+    #[test]
+    fn resolves_common_files_to_language_extensions() {
+        let root = temp_root("resolve");
+        let manager = ExtensionManager::load(&root);
+        let rs = manager.resolve_file("crates/app/src/main.rs", Some("fn main() {}"));
+        assert_eq!(rs.language_id, "rust");
+        assert_eq!(rs.extension_id, "anuket.lang.rust");
+
+        let tsx = manager.resolve_file("web/src/App.tsx", Some("export const App = () => <div/>;"));
+        assert_eq!(tsx.language_id, "typescript");
+        assert!(tsx.framework_ids.contains(&"react".to_string()), "{tsx:?}");
+
+        let blade = manager.resolve_file("resources/views/home.blade.php", Some("<h1>{{ $title }}</h1>"));
+        assert_eq!(blade.language_id, "php");
+        assert!(blade.framework_ids.contains(&"laravel".to_string()), "{blade:?}");
+
+        let svelte = manager.resolve_file("src/App.svelte", Some("<script>let n = 1;</script>"));
+        assert_eq!(svelte.language_id, "svelte");
+        assert!(svelte.framework_ids.contains(&"svelte".to_string()), "{svelte:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_c_vs_cpp_header_conflict_by_content_and_override() {
+        let root = temp_root("header");
+        let mut manager = ExtensionManager::load(&root);
+
+        let c_header = manager.resolve_file("include/util.h", Some("#include <stdint.h>\nuint8_t f(void);"));
+        assert_eq!(c_header.language_id, "c", "{c_header:?}");
+        assert!(c_header.conflicts.len() >= 2, "{c_header:?}");
+
+        let cpp_header = manager.resolve_file(
+            "include/widget.h",
+            Some("#pragma once\n#include <vector>\nnamespace ui { class Widget { public: void draw(); }; }"),
+        );
+        assert_eq!(cpp_header.language_id, "cpp", "{cpp_header:?}");
+
+        assert!(manager.set_override("include/util.h", "anuket.lang.cpp"));
+        let forced = manager.resolve_file("include/util.h", Some("int x;"));
+        assert_eq!(forced.language_id, "cpp");
+        assert_eq!(forced.resolved_by, "override");
+
+        manager.save().unwrap();
+        let reloaded = ExtensionManager::load(&root);
+        let again = reloaded.resolve_file("include/util.h", Some("int x;"));
+        assert_eq!(again.language_id, "cpp");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_objective_c_vs_matlab_conflict() {
+        let root = temp_root("objc");
+        let manager = ExtensionManager::load(&root);
+        let objc = manager.resolve_file(
+            "ios/AppDelegate.m",
+            Some("#import <UIKit/UIKit.h>\n@implementation AppDelegate\n@end"),
+        );
+        assert_eq!(objc.language_id, "objectivec", "{objc:?}");
+        let matlab = manager.resolve_file(
+            "analysis/solve.m",
+            Some("function y = solve(x)\n% solve linear system\ny = x.*2;\nend\n"),
+        );
+        assert_eq!(matlab.language_id, "matlab", "{matlab:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enable_disable_and_custom_extensions_persist() {
+        let root = temp_root("state");
+        let mut manager = ExtensionManager::load(&root);
+        assert!(manager.set_enabled("anuket.lang.python", false));
+        assert!(!manager.enabled("anuket.lang.python"));
+        assert!(manager.set_enabled("anuket.lang.python", true));
+        assert!(manager.enabled("anuket.lang.python"));
+
+        let custom = ExtensionDef {
+            id: "acme.lang.toy".into(),
+            name: "Toy Language".into(),
+            description: "Custom test extension".into(),
+            publisher: "Acme".into(),
+            kind: ExtensionKind::Language,
+            languages: vec!["toy".into()],
+            patterns: vec!["*.toy".into()],
+            frameworks: vec![],
+            capabilities: vec!["syntax-highlighting".into()],
+            requires_tools: vec![],
+            priority: 400,
+            parser_owner: Some("plain".into()),
+            builtin: false,
+            enabled_by_default: true,
+        };
+        manager.install_custom(custom).unwrap();
+        manager.save().unwrap();
+
+        let reloaded = ExtensionManager::load(&root);
+        assert!(reloaded.get("acme.lang.toy").is_some());
+        assert!(reloaded.capability_enabled("git-studio"));
+
+        let mut reloaded = reloaded;
+        assert!(reloaded.uninstall("acme.lang.toy"));
+        assert!(!reloaded.uninstall("anuket.lang.rust"));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

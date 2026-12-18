@@ -1,0 +1,22 @@
+[package]
+name = "anuket-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anuket-workspace.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+
+# Spike #1: enable to back the document with cosmic-text/tree-sitter.
+cosmic-text = { workspace = true, optional = true }
+tree-sitter = { workspace = true, optional = true }
+
+[dev-dependencies]
+anuket-policy.workspace = true
+
+[features]
+default = []
+native-editor = ["dep:cosmic-text", "dep:tree-sitter"]

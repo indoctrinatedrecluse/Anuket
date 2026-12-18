@@ -1,0 +1,26 @@
+[package]
+name = "anuket-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anuket-editor.workspace = true
+anuket-events.workspace = true
+anuket-git.workspace = true
+anuket-ide.workspace = true
+anuket-terminal = { workspace = true, features = ["pty"] }
+anyhow.workspace = true
+serde.workspace = true
+
+# Spike #1: enable to render the real GPUI shell (primary, §19.3).
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
+
+[features]
+default = []
+gpui-shell = ["dep:gpui", "dep:gpui_platform"]
+
+[dev-dependencies]
+uuid.workspace = true

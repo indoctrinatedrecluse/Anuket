@@ -1,0 +1,75 @@
+/* Styling for the demo journal viewer (web/app.ts). */
+
+:root {
+  --bg: #0f1216;
+  --panel: #171d24;
+  --border: #26313c;
+  --text: #e5edf4;
+  --muted: #8b98a5;
+  --ok: #3ddc97;
+  --warn: #f5b942;
+  --danger: #ff5c5c;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+.viewer {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+.viewer header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 12px;
+}
+
+.entries {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.entry {
+  display: flex;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.entry .kind {
+  min-width: 72px;
+  color: var(--muted);
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+}
+
+.entry-tool .kind {
+  color: var(--ok);
+}
+
+.entry-denied .kind {
+  color: var(--warn);
+}
+
+.entry-summary .kind {
+  color: var(--ok);
+}
+
+.empty {
+  margin-top: 24px;
+  color: var(--muted);
+}

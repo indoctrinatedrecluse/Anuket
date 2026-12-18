@@ -1,0 +1,843 @@
+//! Native UI shell (§19.3 / design reference brief).
+//!
+//! The crate exposes a GPUI-independent view model (`UiModel`) that the
+//! application layer populates from persisted sessions, workspace scans and
+//! the event bus. Enabling the `gpui-shell` feature wires the real GPUI
+//! renderer over the four surfaces plus the persistent activity panel:
+//!
+//! 1. Development (Oboro-style workspace / explorer / preview / CLI cards)
+//! 2. Agent Command Center (multi-agent overview + logs)
+//! 3. Project Intelligence (health, stats, dependency graph, blast radius)
+//! 4. Task Review (task list, plan/checklist thread, side-by-side diff)
+
+use anuket_events::{Event, EventKind};
+use anuket_ide::{
+    ActionKind, ContextHandoff, ExtensionManager, IdeFocusPlan, NotificationCenter,
+    NotificationCategory, NotificationDraft, NotificationLevel, SdkSnapshot,
+};
+use serde::{Deserialize, Serialize};
+
+pub mod intelligence;
+pub mod theme;
+
+#[cfg(feature = "gpui-shell")]
+mod shell;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Surface {
+    Development,
+    AgentCommandCenter,
+    ProjectIntelligence,
+    TaskReview,
+    Ide,
+    GitStudio,
+    ApiClient,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Surface::Development
+    }
+}
+
+impl Surface {
+    pub const ALL: [Surface; 7] = [
+        Surface::Development,
+        Surface::AgentCommandCenter,
+        Surface::ProjectIntelligence,
+        Surface::TaskReview,
+        Surface::Ide,
+        Surface::GitStudio,
+        Surface::ApiClient,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Surface::Development => "Development",
+            Surface::AgentCommandCenter => "Command Center",
+            Surface::ProjectIntelligence => "Intelligence",
+            Surface::TaskReview => "Task Review",
+            Surface::Ide => "IDE",
+            Surface::GitStudio => "Git Studio",
+            Surface::ApiClient => "API Client",
+        }
+    }
+
+    /// Stable identifier persisted in the agent <-> IDE context handoff.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Surface::Development => "development",
+            Surface::AgentCommandCenter => "agent",
+            Surface::ProjectIntelligence => "intelligence",
+            Surface::TaskReview => "review",
+            Surface::Ide => "ide",
+            Surface::GitStudio => "git",
+            Surface::ApiClient => "api",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "development" => Some(Surface::Development),
+            "agent" | "command" | "command_center" => Some(Surface::AgentCommandCenter),
+            "intelligence" => Some(Surface::ProjectIntelligence),
+            "review" | "task_review" => Some(Surface::TaskReview),
+            "ide" | "editor" => Some(Surface::Ide),
+            "git" | "git_studio" | "studio" => Some(Surface::GitStudio),
+            "api" | "api_client" | "http" => Some(Surface::ApiClient),
+            _ => None,
+        }
+    }
+}
+
+/// Semantic accent for activity items and badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tone {
+    #[default]
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    Info,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExplorerEntry {
+    pub name: String,
+    pub relative: String,
+    pub depth: usize,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenDocument {
+    /// Relative path shown in the preview header.
+    pub path: String,
+    pub language: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewFile {
+    pub path: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActivityItem {
+    pub time: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub tone: Tone,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MessageView {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolRun {
+    pub call_id: String,
+    pub tool: String,
+    pub summary: String,
+    /// `None` while a tool call is still awaiting approval or running.
+    pub ok: Option<bool>,
+    pub output: String,
+    /// Unified diff produced by a write-style tool, when any.
+    pub diff: Option<String>,
+    /// Workspace-relative files touched by this tool call.
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChecklistItem {
+    pub title: String,
+    /// Underlying tool name (empty for synthesized summary rows).
+    pub tool: String,
+    /// Call id linking this step back to its recorded tool run.
+    pub call_id: String,
+    pub detail: String,
+    pub done: bool,
+    pub failed: bool,
+    pub files: Vec<ChangedFile>,
+    /// Per-write unified diff produced by this exact tool call.
+    pub diff: Option<String>,
+}
+
+/// One model reasoning turn surfaced in minimized form.
+#[derive(Debug, Clone, Default)]
+pub struct ReasoningTurn {
+    pub model: String,
+    /// Whitespace-collapsed, length-bounded preview.
+    pub preview: String,
+    /// Full character count before minimization.
+    pub chars: usize,
+    pub truncated: bool,
+}
+
+/// A usage-safety guardrail warning or stop notice.
+#[derive(Debug, Clone, Default)]
+pub struct GuardrailNotice {
+    /// `warning` for approaching a limit, `limit` for an auto-stop.
+    pub level: String,
+    pub kind: String,
+    pub message: String,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UsageView {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_requests: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunReviewView {
+    pub passed: bool,
+    pub outcome: String,
+    pub summary: String,
+    pub files_changed: usize,
+    pub tools_ok: usize,
+    pub tools_failed: usize,
+    pub approvals_denied: usize,
+    pub model_calls: usize,
+    pub total_tokens: u64,
+    pub duration_ms: u64,
+    pub guardrails: Vec<String>,
+}
+
+/// One BYOK / local provider shown in the Models panel.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderOption {
+    pub id: String,
+    pub label: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub default_model: String,
+    pub local: bool,
+    pub requires_key: bool,
+    pub tool_calling: bool,
+    pub active: bool,
+}
+
+/// One account-tied subscription CLI shown in the separate Subscriptions
+/// section of the Models panel.
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionOption {
+    pub id: String,
+    pub label: String,
+    pub risk_level: String,
+    pub risk_label: String,
+    pub risk_notice: String,
+    pub install_hint: String,
+    pub auth_hint: String,
+    pub commands: String,
+    pub mode: String,
+    pub ack_status: String,
+    pub ack_accepted: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentSummary {
+    pub name: String,
+    pub role: String,
+    pub status: String,
+    pub progress: u8,
+    pub task: String,
+    pub log: String,
+    pub query: String,
+    pub suggestion: String,
+    pub changed_files: Vec<ChangedFile>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskSummary {
+    pub title: String,
+    pub state: String,
+    pub detail: String,
+    pub current: bool,
+    pub session_label: String,
+    pub session_status: String,
+    pub prompt: String,
+    pub assistant_summary: String,
+    pub checklist: Vec<ChecklistItem>,
+    pub review_files: Vec<ReviewFile>,
+    pub changed_files: Vec<ChangedFile>,
+    pub activity_items: Vec<ActivityItem>,
+    pub tool_runs: Vec<ToolRun>,
+    pub duration: String,
+    /// Reasoning turns exposed by the model, minimized for display.
+    pub reasoning_turns: Vec<ReasoningTurn>,
+    /// Guardrail warnings/stops recorded for this task.
+    pub guardrails: Vec<GuardrailNotice>,
+    pub usage: UsageView,
+    /// Human-readable history compaction records.
+    pub compactions: Vec<String>,
+    /// End-of-run review for this task, when recorded.
+    pub run_review: Option<RunReviewView>,
+    /// Combined unified diff of every write in this task's session.
+    pub combined_diff: String,
+    /// Conversation transcript projected from persisted messages.
+    pub transcript: Vec<MessageView>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PendingApprovalView {
+    pub tool: String,
+    pub reason: String,
+    pub call_preview: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LanguageStat {
+    pub name: String,
+    pub files: usize,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GraphNode {
+    pub id: usize,
+    pub label: String,
+    pub file: String,
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub cluster: usize,
+    pub core: bool,
+    pub loc: usize,
+    pub language: String,
+    pub incoming: usize,
+    pub outgoing: usize,
+    pub affected_nodes: Vec<usize>,
+    pub blast_depth: usize,
+    pub unused: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GraphEdge {
+    pub from: usize,
+    pub to: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClusterHull {
+    pub label: String,
+    pub cluster: usize,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FunctionInfo {
+    pub name: String,
+    pub line: usize,
+    pub complexity: u32,
+}
+
+/// Deterministic, real-data scan of the workspace used by the Project
+/// Intelligence surface (health score, stats, dependency graph, functions).
+#[derive(Debug, Clone, Default)]
+pub struct ProjectScan {
+    pub root: String,
+    pub health_score: u8,
+    pub total_files: usize,
+    pub total_loc: usize,
+    pub functions: usize,
+    pub links: usize,
+    pub unused: usize,
+    pub affected: usize,
+    pub languages: Vec<LanguageStat>,
+    pub explorer: Vec<ExplorerEntry>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub clusters: Vec<ClusterHull>,
+    pub selected_file: Option<String>,
+    pub selected_functions: Vec<FunctionInfo>,
+}
+
+/// State the shell projects to the screen. The screen is a projection of this
+/// state, never the authoritative document itself (§19.3).
+#[derive(Debug, Clone, Default)]
+pub struct UiModel {
+    pub active: Surface,
+    pub project_name: String,
+    pub project_root: String,
+    pub branch: String,
+    pub provider: String,
+    pub model: String,
+    pub session_label: String,
+    pub session_status: String,
+    pub user_prompt: String,
+    pub assistant_summary: String,
+    /// Persistent activity panel feed (one shared event-bus subscription).
+    pub activity_feed: Vec<Event>,
+    pub activity_items: Vec<ActivityItem>,
+    pub explorer: Vec<ExplorerEntry>,
+    pub open_document: Option<OpenDocument>,
+    pub agents: Vec<AgentSummary>,
+    pub tasks: Vec<TaskSummary>,
+    pub review_files: Vec<ReviewFile>,
+    pub checklist: Vec<ChecklistItem>,
+    pub pending_approval: Option<PendingApprovalView>,
+    pub changed_files: Vec<ChangedFile>,
+    pub scan: ProjectScan,
+    /// True when the shell was launched from `--recover`.
+    pub recovered: bool,
+    /// Elapsed wall-clock span of the current session's event stream.
+    pub duration: String,
+    /// Tool invocations recorded for the current session.
+    pub tool_runs: Vec<ToolRun>,
+    /// Reasoning turns for the current session (minimized).
+    pub reasoning_turns: Vec<ReasoningTurn>,
+    /// Guardrail notices for the current session.
+    pub guardrails: Vec<GuardrailNotice>,
+    /// Single-line banner for the most recent guardrail warning/stop.
+    pub guardrail_banner: Option<String>,
+    pub usage: UsageView,
+    pub compactions: Vec<String>,
+    pub run_review: Option<RunReviewView>,
+    pub combined_diff: String,
+    pub transcript: Vec<MessageView>,
+    /// BYOK / local provider catalog (separate from subscriptions).
+    pub byok_providers: Vec<ProviderOption>,
+    /// Account-tied subscription CLI catalog with risk disclosures.
+    pub subscriptions: Vec<SubscriptionOption>,
+    /// Shared agentic <-> IDE context handoff snapshot.
+    pub ide_handoff: ContextHandoff,
+    /// Shared notification center rendered by the bell on every surface.
+    pub notifications: NotificationCenter,
+    /// Extension catalog + per-workspace enable/override state.
+    pub extensions: ExtensionManager,
+    /// Compiler/SDK detection snapshot for the workspace.
+    pub sdk: SdkSnapshot,
+    /// Focus plan produced when switching from the Agent surface into the IDE.
+    pub ide_focus: IdeFocusPlan,
+}
+
+impl UiModel {
+    pub fn switch(&mut self, surface: Surface) {
+        self.active = surface;
+        self.ide_handoff.set_surface(surface.slug());
+        self.persist_handoff();
+    }
+
+    /// Persist the context handoff to `<project_root>/.anuket/context.json`.
+    pub fn persist_handoff(&self) {
+        let root = self.project_root.trim();
+        if !root.is_empty() {
+            let _ = self.ide_handoff.save(std::path::Path::new(root));
+        }
+    }
+
+    pub fn push_event(&mut self, event: Event) {
+        if let Some(draft) = notification_for_event(&event) {
+            self.notifications.push(draft);
+        }
+        self.activity_items.push(activity_from_event(&event));
+        self.activity_feed.push(event);
+    }
+
+    pub fn push_notification(&mut self, draft: NotificationDraft) -> String {
+        self.notifications.push(draft)
+    }
+
+    pub fn unread_notifications(&self) -> usize {
+        self.notifications.unread_count()
+    }
+
+    pub fn changed_file(&self, path: &str) -> Option<&ReviewFile> {
+        self.review_files.iter().find(|file| file.path == path)
+    }
+}
+
+/// Translate important agent/run events into notification drafts so both the
+/// agentic surfaces and the IDE receive the same bell notifications.
+pub fn notification_for_event(event: &Event) -> Option<NotificationDraft> {
+    match &event.kind {
+        EventKind::ApprovalRequired { tool, reason, .. } => {
+            let action = if tool.trim().is_empty() {
+                "tool call"
+            } else {
+                tool.as_str()
+            };
+            Some(
+                NotificationDraft::approval_needed(action, reason)
+                    .link("anuket://agent/approval"),
+            )
+        }
+        EventKind::AgentFailed { session_id, error } => Some(
+            NotificationDraft::new(
+                NotificationLevel::Critical,
+                NotificationCategory::Agent,
+                "Agent run failed",
+            )
+            .body(error.clone())
+            .source("agent")
+            .dedupe(&format!("agent-failed-{session_id}"))
+            .link(&format!("anuket://session/{session_id}"))
+            .action(ActionKind::OpenSurface, "Open Task Review", "review")
+            .action(ActionKind::OpenSurface, "Open Terminal", "terminal"),
+        ),
+        EventKind::AgentStopped { session_id, reason } => Some(
+            NotificationDraft::new(
+                NotificationLevel::Warning,
+                NotificationCategory::Agent,
+                "Agent stopped by guardrail",
+            )
+            .body(reason.clone())
+            .source("guardrails")
+            .dedupe(&format!("agent-stopped-{session_id}"))
+            .link(&format!("anuket://session/{session_id}"))
+            .action(ActionKind::OpenSurface, "Open Task Review", "review"),
+        ),
+        EventKind::GuardrailTriggered { level, kind, message, .. }
+            if level.eq_ignore_ascii_case("limit") =>
+        {
+            Some(
+                NotificationDraft::new(
+                    NotificationLevel::Warning,
+                    NotificationCategory::Agent,
+                    &format!("Guardrail limit hit: {kind}"),
+                )
+                .body(message.clone())
+                .source("guardrails")
+                .dedupe(&format!("guardrail-limit-{kind}"))
+                .action(ActionKind::OpenSurface, "Open Task Review", "review"),
+            )
+        }
+        EventKind::ReviewCompleted {
+            passed, summary, ..
+        } => {
+            let (level, title) = if *passed {
+                (NotificationLevel::Success, "Review passed")
+            } else {
+                (NotificationLevel::Warning, "Changes requested")
+            };
+            let body = if summary.trim().is_empty() {
+                "Run review completed.".to_string()
+            } else {
+                summary.clone()
+            };
+            Some(
+                NotificationDraft::new(level, NotificationCategory::Agent, title)
+                    .body(body)
+                    .source("review")
+                    .action(ActionKind::OpenSurface, "Open Task Review", "review"),
+            )
+        }
+        EventKind::AgentTaskCompleted { task_id } => Some(
+            NotificationDraft::new(
+                NotificationLevel::Success,
+                NotificationCategory::Agent,
+                "Task completed",
+            )
+            .source("agent")
+            .dedupe(&format!("task-completed-{task_id}"))
+            .action(ActionKind::OpenSurface, "Open Task Review", "review"),
+        ),
+        _ => None,
+    }
+}
+
+/// Map a durable event onto an activity-panel row (tone/title/detail).
+pub fn activity_from_event(event: &Event) -> ActivityItem {
+    let time = format_clock(event.ts_ms);
+    let kind = event.kind.type_name().to_string();
+    let (tone, title, detail) = match &event.kind {
+        EventKind::ProjectOpened { root } => {
+            (Tone::Accent, "Project opened".to_string(), root.clone())
+        }
+        EventKind::WorkspaceCreated { workspace_id } => (
+            Tone::Neutral,
+            "Workspace created".to_string(),
+            workspace_id.to_string(),
+        ),
+        EventKind::TaskCreated { title, .. } => {
+            (Tone::Info, "Task created".to_string(), title.clone())
+        }
+        EventKind::AgentStarted { session_id, .. } => (
+            Tone::Accent,
+            "Agent started".to_string(),
+            format!("session {session_id}"),
+        ),
+        EventKind::UserMessageAdded { text, .. } => {
+            (Tone::Info, "User message".to_string(), text.clone())
+        }
+        EventKind::ModelResponded {
+            model,
+            text,
+            tool_calls,
+            ..
+        } => (
+            Tone::Success,
+            format!("Model responded ({tool_calls} tool calls)"),
+            if text.trim().is_empty() {
+                model.clone()
+            } else {
+                text.clone()
+            },
+        ),
+        EventKind::ModelReasoning {
+            model,
+            text,
+            truncated,
+            ..
+        } => {
+            let chars = text.chars().count();
+            let suffix = if *truncated { " [truncated]" } else { "" };
+            (
+                Tone::Neutral,
+                "Model reasoning".to_string(),
+                format!(
+                    "[{model}] {} ({chars} chars){suffix}",
+                    minimized(text, 120)
+                ),
+            )
+        }
+        EventKind::UsageRecorded {
+            model,
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            estimated,
+            ..
+        } => {
+            let total = total_tokens
+                .or_else(|| Some(input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0)))
+                .unwrap_or(0);
+            let mut detail = format!("{model}: {total} tokens");
+            if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
+                detail.push_str(&format!(" (in {input} / out {output})"));
+            }
+            if *estimated {
+                detail.push_str(" · estimated");
+            }
+            (Tone::Neutral, "Usage recorded".to_string(), detail)
+        }
+        EventKind::HistoryCompacted {
+            messages_before,
+            messages_after,
+            summary_chars,
+            ..
+        } => (
+            Tone::Info,
+            "History compacted".to_string(),
+            format!(
+                "{messages_before} -> {messages_after} messages (summary {summary_chars} chars)"
+            ),
+        ),
+        EventKind::GuardrailTriggered {
+            level,
+            kind,
+            message,
+            ..
+        } => {
+            let is_limit = level.eq_ignore_ascii_case("limit");
+            (
+                if is_limit {
+                    Tone::Danger
+                } else {
+                    Tone::Warning
+                },
+                format!("Guardrail {level}: {kind}"),
+                message.clone(),
+            )
+        }
+        EventKind::AgentStopped { reason, .. } => (
+            Tone::Danger,
+            "Agent stopped by guardrail".to_string(),
+            reason.clone(),
+        ),
+        EventKind::AgentCancelled { .. } => (
+            Tone::Warning,
+            "Agent cancelled".to_string(),
+            "run cancelled by user".to_string(),
+        ),
+        EventKind::ToolCallRequested { tool, summary, .. } => (
+            Tone::Accent,
+            format!("Tool requested: {tool}"),
+            summary.clone(),
+        ),
+        EventKind::ApprovalRequired { tool, reason, .. } => (
+            Tone::Warning,
+            format!("Approval required: {tool}"),
+            reason.clone(),
+        ),
+        EventKind::ApprovalGranted { call_id } => (
+            Tone::Success,
+            "Approval granted".to_string(),
+            call_id.to_string(),
+        ),
+        EventKind::ApprovalDenied { call_id } => (
+            Tone::Danger,
+            "Approval denied".to_string(),
+            call_id.to_string(),
+        ),
+        EventKind::ToolCallCompleted { ok, call_id } => (
+            if *ok { Tone::Success } else { Tone::Danger },
+            format!("Tool completed: {}", if *ok { "ok" } else { "failed" }),
+            call_id.to_string(),
+        ),
+        EventKind::FileChanged { path, diff } => (
+            Tone::Warning,
+            format!("File changed: {path}"),
+            diff.as_ref()
+                .map(|diff| format!("{} diff lines", diff.lines().count()))
+                .unwrap_or_else(|| "no diff captured".to_string()),
+        ),
+        EventKind::ReviewCompleted {
+            passed, summary, ..
+        } => (
+            if *passed { Tone::Success } else { Tone::Warning },
+            "Review completed".to_string(),
+            if !summary.trim().is_empty() {
+                summary.clone()
+            } else if *passed {
+                "passed".to_string()
+            } else {
+                "changes requested".to_string()
+            },
+        ),
+        EventKind::TaskIntegrated { task_id } => (
+            Tone::Success,
+            "Task integrated".to_string(),
+            task_id.to_string(),
+        ),
+        EventKind::AgentTaskCompleted { task_id } => (
+            Tone::Success,
+            "Task completed".to_string(),
+            task_id.to_string(),
+        ),
+        EventKind::AgentFailed { error, .. } => {
+            (Tone::Danger, "Agent failed".to_string(), error.clone())
+        }
+    };
+    ActivityItem {
+        time,
+        kind,
+        title,
+        detail,
+        tone,
+    }
+}
+
+fn format_clock(ts_ms: i64) -> String {
+    let total_secs = ts_ms.div_euclid(1000);
+    let secs = total_secs.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// Collapse whitespace and bound length for minimized reasoning display.
+pub fn minimized(text: &str, limit: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= limit {
+        flat
+    } else {
+        let mut short: String = flat.chars().take(limit.saturating_sub(3)).collect();
+        short.push_str("...");
+        short
+    }
+}
+
+/// Entry point for the native shell. With `gpui-shell` enabled this opens the
+/// GPUI application; otherwise it returns an explanatory error.
+#[cfg(feature = "gpui-shell")]
+pub fn run_shell(model: UiModel) -> anyhow::Result<()> {
+    shell::run(model)
+}
+
+#[cfg(not(feature = "gpui-shell"))]
+pub fn run_shell(model: UiModel) -> anyhow::Result<()> {
+    let _ = model;
+    anyhow::bail!(
+        "anuket-ui was built without the gpui-shell feature; rebuild with `--features gpui-shell`"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn surface_slugs_roundtrip() {
+        for surface in Surface::ALL {
+            assert_eq!(Surface::from_slug(surface.slug()), Some(surface));
+        }
+        assert_eq!(Surface::from_slug("unknown"), None);
+    }
+
+    #[test]
+    fn important_events_create_notifications() {
+        let session_id = Uuid::new_v4();
+        let failed = Event::now(EventKind::AgentFailed {
+            session_id,
+            error: "rate limited".into(),
+        });
+        let draft = notification_for_event(&failed).expect("failure notification");
+        assert_eq!(draft.level, NotificationLevel::Critical);
+        assert_eq!(draft.category, NotificationCategory::Agent);
+        assert!(
+            draft
+                .dedupe_key
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&session_id.to_string())
+        );
+
+        let approval = Event::now(EventKind::ApprovalRequired {
+            call_id: Uuid::new_v4(),
+            reason: "write outside workspace".into(),
+            tool: "write_file".into(),
+            arguments: None,
+        });
+        let draft = notification_for_event(&approval).unwrap();
+        assert_eq!(draft.category, NotificationCategory::Approval);
+        assert!(draft.title.contains("write_file"));
+
+        let benign = Event::now(EventKind::FileChanged {
+            path: "src/lib.rs".into(),
+            diff: None,
+        });
+        assert!(notification_for_event(&benign).is_none());
+    }
+
+    #[test]
+    fn push_event_and_switch_update_shared_state() {
+        let mut model = UiModel::default();
+        let approval = Event::now(EventKind::ApprovalRequired {
+            call_id: Uuid::new_v4(),
+            reason: "needs review".into(),
+            tool: "run_command".into(),
+            arguments: None,
+        });
+        model.push_event(approval);
+        assert_eq!(model.notifications.active_count(), 1);
+        assert_eq!(model.unread_notifications(), 1);
+        assert_eq!(model.notifications.unread_by_category()[0].0, NotificationCategory::Approval);
+        model.switch(Surface::TaskReview);
+        assert_eq!(model.ide_handoff.active_surface, "review");
+        // Empty project root means persistence is skipped.
+        assert!(model.ide_handoff.updated_at_ms > 0);
+    }
+}

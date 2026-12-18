@@ -1,0 +1,20 @@
+[package]
+name = "anuket-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+# Feature-gated interactive terminal (deferred to a later spike).
+portable-pty = { workspace = true, optional = true }
+alacritty_terminal = { workspace = true, optional = true }
+
+[features]
+default = []
+pty = ["dep:portable-pty"]

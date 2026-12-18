@@ -1,0 +1,61 @@
+# Anuket — Local-First Unified Agentic IDE (POC workspace)
+# Finalized stack reference: local_first_agentic_ide_architecture.md §19.
+# POC cut (build-now vs defer): §19.19.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.100"
+
+[workspace.dependencies]
+# --- internal workspace crates (POC spine) ---
+anuket-events = { path = "crates/anuket-events" }
+anuket-policy = { path = "crates/anuket-policy" }
+anuket-storage = { path = "crates/anuket-storage" }
+anuket-workspace = { path = "crates/anuket-workspace" }
+anuket-project = { path = "crates/anuket-project" }
+anuket-editor = { path = "crates/anuket-editor" }
+anuket-terminal = { path = "crates/anuket-terminal" }
+anuket-git = { path = "crates/anuket-git" }
+anuket-models = { path = "crates/anuket-models" }
+anuket-tools = { path = "crates/anuket-tools" }
+anuket-agent = { path = "crates/anuket-agent" }
+anuket-core = { path = "crates/anuket-core" }
+anuket-platform = { path = "crates/anuket-platform" }
+anuket-ide = { path = "crates/anuket-ide" }
+anuket-ui = { path = "crates/anuket-ui" }
+
+# --- third-party: POC spine (always compiled) ---
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+async-trait = "0.1"
+futures = "0.3"
+similar = "3"
+toml = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+refinery = { version = "0.10", features = ["rusqlite"] }
+
+# --- third-party: POC stack crates wired behind feature flags ---
+# Declared now so versions are pinned; enabled by the relevant spike feature
+# (see §19.18) so the default `cargo check` stays lean.
+gpui = "0.3"
+gpui_platform = "0.3"
+cosmic-text = "0.19"
+tree-sitter = "0.27"
+portable-pty = "0.9"
+alacritty_terminal = "0.26"
+git2 = "0.21"
+keyring = "4"
+rig-core = { version = "0.48.0-rc.2", features = ["reqwest"] }

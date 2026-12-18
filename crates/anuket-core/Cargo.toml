@@ -1,0 +1,29 @@
+[package]
+name = "anuket-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anuket-agent.workspace = true
+anuket-editor.workspace = true
+anuket-events.workspace = true
+anuket-git.workspace = true
+anuket-models.workspace = true
+anuket-policy.workspace = true
+anuket-project.workspace = true
+anuket-storage.workspace = true
+anuket-tools.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[features]
+default = []
+rig = ["anuket-models/rig"]
+
+[dev-dependencies]
+tokio.workspace = true

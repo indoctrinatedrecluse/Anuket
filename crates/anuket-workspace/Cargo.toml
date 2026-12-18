@@ -1,0 +1,10 @@
+[package]
+name = "anuket-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anuket-policy.workspace = true
+uuid.workspace = true
