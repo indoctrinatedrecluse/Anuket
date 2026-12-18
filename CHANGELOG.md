@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to Anuket are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-19
+
+First public release of Anuket — a local-first, unified agentic IDE written in Rust (GPUI desktop shell, first-party agent runtime, local SQLite event log).
+
+### Added
+
+**Desktop shell (`anuket-ui` · GPUI 0.3 `gpui-shell` feature)**
+- Native GPU-rendered shell with the dark *Oboro* theme (violet, cyan, orange accents) and seven integrated surfaces: Development, Agent Command Center, Project Intelligence, Task Review, IDE, Git Studio and API Client.
+- Custom app-drawn titlebar with the embedded Anuket icon, window title, drag region and native minimise / maximise / close hit-test controls, plus the icon in the top-bar brand.
+- Persistent Activity panel rebuilt from the event stream, Models panel for provider inspection, and a categorized notification drawer with actions that jump to the relevant surface.
+- Unified command palette (`Ctrl+Shift+P`) with context-ranked fuzzy search over files, commands, surfaces, Git commits/tabs, API requests/environments, extensions, SDK toolchains and notifications.
+- Embedded asset source (`AssetSource`) shipping the Anuket mark inside the binary.
+
+**Agent runtime (`anuket-agent`, `anuket-tools`, `anuket-policy`, `anuket-models`)**
+- First-party plan/act agent loop with typed tool dispatch, approval gate, cancellation, step/task tracking and end-of-run review persisted to SQLite.
+- Supervised-by-default policy engine: read-only calls execute immediately; workspace-mutating and command calls require approval unless `--auto-approve` is passed (or stop at the gate with `--leave-pending`).
+- Deterministic `demo` (scripted list → write → gated `run_command` → summary) and `echo` providers for offline use and tests.
+- Provider-neutral model gateway with ~40 presets: hosted BYOK (OpenAI, Azure OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Groq, Mistral, xAI, Together, Perplexity, Moonshot, Z.ai, MiniMax, Cohere, Hugging Face, Fireworks, Cerebras, SambaNova, Nebius, DeepInfra, Novita, SiliconFlow, DashScope, GitHub Models, generic OpenAI-compatible endpoints, …) and local runtimes (Ollama, llama.cpp, LM Studio, vLLM, Jan, LocalAI).
+- Account-tied subscription CLI adapters (Codex, GitHub Copilot, Qoder, Antigravity) using documented ACP/headless entry points with per-kind risk notices and explicit acknowledgement.
+- Usage-safety guardrails: request pacing (`rate_limit_rpm`), max model/tool calls, wall-clock and token budgets, and history compaction limits.
+- API keys resolved from environment variables or the OS keyring (`anuket` service), never stored in TOML or SQLite.
+
+**Persistence & workspace (`anuket-storage`, `anuket-core`, `anuket-workspace`, `anuket-events`, `anuket-project`, `anuket-platform`, `anuket-editor`, `anuket-terminal`, `anuket-git`)**
+- Append-only event vocabulary and SQLite storage (WAL) with `refinery` migrations (`V1__init`, `V2__agent_hardening`, `V3__runtime_safety`) for sessions, tasks, steps, approvals, tool runs, diffs, notifications and API records.
+- Workspace path resolution rejecting traversal outside the project root; shared `Document` model for editor-facing edits.
+- PTY-backed integrated terminal (`portable-pty`) with multiple shell tabs; Git service over the native `git` CLI with optional in-process `libgit2` backend and `similar` unified diffs.
+
+**Surfaces**
+- **Development**: workspace explorer and file preview, live CLI session and runtime cards, event timeline.
+- **Agent Command Center**: parallel agent overview (Alpha, Beta, Gamma, Zeta), proposed diffs, execution graph, tool-call logs and queued agents.
+- **Project Intelligence**: health score, language/churn breakdown, dependency graph clusters, connections and per-file blast-radius analysis, function inventory.
+- **Task Review**: session and task lists, step checklists, end-of-run review verdict and unified/side-by-side diff views.
+- **IDE**: explorer, editor tabs with syntax highlighting, undo/redo, find/search, problems, completions and snippets, external compiler/linter checks, agent context handoff with pinned selections, extensions registry with active-file resolution and parser-conflict handling, SDK toolchain detection, integrated terminal, notifications.
+- **Git Studio**: changes view with commit composer, staging/unstaging/discard, unified diff pane; history with commit graph, per-file stats, full commit diffs and “View tree”; branches, stashes, tags, repository tree and workflow runs (`gh`).
+- **API Client**: collections, requests, environments and variables with `{{variable}}` substitution, request history, JSON response viewer, copy as cURL, and failure notifications.
+
+**CLI (`anuket-app`)**
+- `anuket [ROOT]` session runner with `--provider`, `--model`, `--base-url`, `--api-key-env`, `--api-version`, `--config`, `--prompt`, `--title`, `--session`, `--recover`, `--auto-approve`, `--leave-pending`, `--ui`, `--ide-context`, `--db`, provider/subscription guardrail overrides, `--list-providers` and `--list-subscriptions`.
+
+**Branding, packaging & release**
+- Anuket application icon (line-art Nubian goddess of the Nile with sun disk, feather crown and circuit-fed waves) generated in `assets/icons/` (source, 1024px PNG master, multi-size `.ico` 16–256px).
+- Windows executable resource (`app.rc` + `build.rs`) embedding the icon (resource ID 1) and `VERSIONINFO` metadata; the same icon is shipped in the UI titlebar, top bar and portable bundle.
+- Portable Windows build script (`scripts/build-portable.ps1`) producing a self-contained folder and zip with the executable, icon assets, demo workspace, docs, license and `SHA256SUMS.txt`.
+- GitHub Actions release workflow (`.github/workflows/release.yml`) triggered on `v*` tags: builds the portable package on `windows-latest` and publishes it with checksums to the GitHub release.
+- Bundled `examples/demo-workspace` with a deterministic demo agent, demo API server (`scripts/demo-api-server.py`) and reproducible screenshot capture pipeline (`scripts/capture-screenshots.ps1`).
+- Documentation: stylized `README.md` with real screenshots, stack table and architecture diagrams; `LICENSE` (LGPL-3.0-only) with `LICENSE.GPL-3.0` supplement.
+
+### Changed
+
+- Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
+
+[1.0.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.0.0

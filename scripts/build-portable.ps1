@@ -1,0 +1,200 @@
+<#
+.SYNOPSIS
+    Builds the Anuket portable Windows package (exe + icon + docs + checksums).
+
+.DESCRIPTION
+    Produces a self-contained, no-installer folder and zip under dist/:
+
+      dist/anuket-v<version>-windows-x64-portable/
+        anuket.exe                  release binary (icon + version info embedded)
+        assets/icons/anuket.ico     multi-size application icon
+        assets/icons/anuket.png     1024px master mark
+        examples/demo-workspace/    scripted demo project for `--provider demo`
+        README.md, CHANGELOG.md, LICENSE, LICENSE.GPL-3.0
+        SHA256SUMS.txt              checksums of every packaged file
+      dist/anuket-v<version>-windows-x64-portable.zip
+      dist/SHA256SUMS.txt           checksum of the zip (for the release page)
+
+    The script compiles `anuket-app` with the `gpui-shell` feature, verifies
+    that the Anuket icon resource is embedded in the executable, then stages
+    and archives the package. It is used by .github/workflows/release.yml on
+    tag pushes and can be run locally.
+
+.PARAMETER Version
+    Override the package version. Defaults to `[workspace.package] version`
+    from Cargo.toml. When running in GitHub Actions for a `v*` tag the tag
+    must match the Cargo version.
+
+.PARAMETER Offline
+    Pass `--offline` to cargo (useful on machines without crates.io access).
+
+.PARAMETER SkipBuild
+    Reuse an existing release executable instead of running cargo.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -Offline
+#>
+param(
+    [string]$Version = "",
+    [string]$OutDir = "dist",
+    [string]$Target = "",
+    [switch]$Offline,
+    [switch]$SkipBuild
+)
+
+$ErrorActionPreference = "Stop"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $repoRoot
+
+# ---------------------------------------------------------------------------
+# Version
+# ---------------------------------------------------------------------------
+
+if (-not $Version)
+{
+    $cargoToml = Get-Content (Join-Path $repoRoot "Cargo.toml") -Raw
+    if ($cargoToml -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
+    {
+        $Version = $Matches[1]
+    }
+    else
+    {
+        throw "could not read [workspace.package] version from Cargo.toml"
+    }
+}
+$Version = $Version.TrimStart("v")
+
+if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME -match '^v(.+)$')
+{
+    $tagVersion = $Matches[1]
+    if ($tagVersion -ne $Version)
+    {
+        throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $Version"
+    }
+}
+
+$arch = if ($Target -match 'aarch64') { "arm64" } else { "x64" }
+$stageName = "anuket-v$Version-windows-$arch-portable"
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+
+$exeRel = if ($Target) { "target\$Target\release\anuket.exe" } else { "target\release\anuket.exe" }
+$exePath = Join-Path $repoRoot $exeRel
+
+if (-not $SkipBuild)
+{
+    Write-Host "==> cargo build --release -p anuket-app --features gpui-shell"
+    $cargoArgs = @("build", "--release", "-p", "anuket-app", "--features", "gpui-shell", "--locked")
+    if ($Target) { $cargoArgs += @("--target", $Target) }
+    if ($Offline) { $cargoArgs += "--offline" }
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+}
+
+if (-not (Test-Path $exePath))
+{
+    throw "release executable not found: $exePath"
+}
+
+# The .ico is compiled into an RC resource (ID 1) so Explorer, the taskbar and
+# the GPUI window all pick it up from the binary itself. Verify it is there.
+Add-Type -AssemblyName System.Drawing
+$icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exePath)
+if ($null -eq $icon)
+{
+    throw "no icon resource embedded in $exePath"
+}
+$iconSize = "{0}x{1}" -f $icon.Width, $icon.Height
+$icon.Dispose()
+Write-Host "   executable: $exeRel (embedded icon $iconSize)"
+
+# ---------------------------------------------------------------------------
+# Stage
+# ---------------------------------------------------------------------------
+
+$distDir = Join-Path $repoRoot $OutDir
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+$stageDir = Join-Path $distDir $stageName
+if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+function Copy-Packaged([string]$Relative)
+{
+    $src = Join-Path $repoRoot $Relative
+    if (-not (Test-Path $src)) { throw "missing packaged file: $Relative" }
+    $dst = Join-Path $stageDir $Relative
+    $parent = Split-Path -Parent $dst
+    if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    Copy-Item -Path $src -Destination $dst -Force
+}
+
+Write-Host "==> staging $stageName"
+# Executable
+$exeDst = Join-Path $stageDir "anuket.exe"
+Copy-Item -Path $exePath -Destination $exeDst -Force
+
+# Icon assets (also embedded in the exe; shipped alongside for shortcuts,
+# Explorer associations and documentation).
+Copy-Packaged "assets\icons\anuket.ico"
+Copy-Packaged "assets\icons\anuket.png"
+
+# Legal + docs
+Copy-Packaged "LICENSE"
+Copy-Packaged "LICENSE.GPL-3.0"
+Copy-Packaged "README.md"
+if (Test-Path (Join-Path $repoRoot "CHANGELOG.md")) { Copy-Packaged "CHANGELOG.md" }
+
+# Demo workspace so the portable build can be tried without any setup:
+#   anuket.exe examples\demo-workspace --provider demo --prompt "..." --ui
+$demoSrc = Join-Path $repoRoot "examples\demo-workspace"
+if (Test-Path $demoSrc)
+{
+    $demoDst = Join-Path $stageDir "examples\demo-workspace"
+    New-Item -ItemType Directory -Force -Path $demoDst | Out-Null
+    Get-ChildItem -Path $demoSrc -Force | Where-Object { $_.Name -notin @(".git", ".anuket", "anuket-demo") } |
+        ForEach-Object { Copy-Item -Path $_.FullName -Destination $demoDst -Recurse -Force }
+    foreach ($stale in @("docs\health-check.md", "docs\api-notes.md"))
+    {
+        $stalePath = Join-Path $demoDst $stale
+        if (Test-Path $stalePath) { Remove-Item -Force $stalePath }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Checksums + archive
+# ---------------------------------------------------------------------------
+
+$sumsPath = Join-Path $stageDir "SHA256SUMS.txt"
+$sumLines = Get-ChildItem -Path $stageDir -Recurse -File |
+    Where-Object { $_.FullName -ne $sumsPath } |
+    Sort-Object FullName |
+    ForEach-Object {
+        $rel = $_.FullName.Substring($stageDir.Length + 1).Replace('\', '/')
+        $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $rel"
+    }
+[System.IO.File]::WriteAllLines($sumsPath, [string[]]$sumLines, (New-Object System.Text.UTF8Encoding($false)))
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipPath = Join-Path $distDir ($stageName + ".zip")
+if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $stageDir,
+    $zipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $true)
+
+$zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$zipName = Split-Path -Leaf $zipPath
+[System.IO.File]::WriteAllText(
+    (Join-Path $distDir "SHA256SUMS.txt"),
+    ("{0}  {1}`n" -f $zipHash, $zipName),
+    (New-Object System.Text.UTF8Encoding($false)))
+
+$zipSize = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+Write-Host "==> portable package ready"
+Write-Host "   folder: $stageDir"
+Write-Host "   zip:    $zipPath ($zipSize MB)"
+Write-Host "   sha256: $zipHash"

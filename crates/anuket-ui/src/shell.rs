@@ -29,8 +29,9 @@ use std::path::{Path, PathBuf};
 use anuket_ide::NotificationCategory;
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Render, Styled, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, rgb, size,
+    IntoElement, KeyBinding, ParentElement, Render, Stateful, Styled, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowOptions, actions, div, img, point, prelude::*, px, rgb,
+    size,
 };
 
 use crate::theme;
@@ -367,19 +368,7 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded_md()
-                    .bg(rgb(accent))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(0x0b0f12))
-                    .font_weight(FontWeight::BOLD)
-                    .child("A"),
-            )
+            .child(img("icons/anuket.png").w(px(24.)).h(px(24.)))
             .child(
                 div()
                     .text_sm()
@@ -630,6 +619,89 @@ impl Shell {
             .child(right)
     }
 
+    /// App-drawn titlebar shown in place of the native caption. It carries the
+    /// Anuket mark, the window title and native drag / minimize / maximize /
+    /// close hit-test regions (handled by the platform window).
+    fn render_titlebar(&self, window: &Window) -> Div {
+        let maximized = window.is_maximized();
+        let drag = div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pl_3()
+            .window_control_area(WindowControlArea::Drag)
+            .child(img("icons/anuket.png").w(px(18.)).h(px(18.)))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_SOFT))
+                    .child("Anuket"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("·  local-first unified agentic IDE"),
+            );
+        let control = |id: &'static str,
+                       glyph: &'static str,
+                       area: WindowControlArea,
+                       close: bool|
+         -> Stateful<Div> {
+            let button = div()
+                .id(id)
+                .w(px(46.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .window_control_area(area);
+            let button = if close {
+                button.hover(|style| style.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)))
+            } else {
+                button.hover(|style| {
+                    style
+                        .bg(rgb(theme::BG_CARD_HOVER))
+                        .text_color(rgb(theme::TEXT))
+                })
+            };
+            button.child(glyph)
+        };
+        div()
+            .h(px(32.))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .bg(rgb(0x080b0e))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .child(drag)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .flex_none()
+                    .child(control("titlebar-min", "─", WindowControlArea::Min, false))
+                    .child(control(
+                        "titlebar-max",
+                        if maximized { "❐" } else { "□" },
+                        WindowControlArea::Max,
+                        false,
+                    ))
+                    .child(control("titlebar-close", "✕", WindowControlArea::Close, true)),
+            )
+    }
+
     fn render_status_bar(&self) -> Div {
         let accent = theme::surface_accent(self.model.active);
         let scan = &self.model.scan;
@@ -788,7 +860,7 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = self.surface_bg();
         let text = self.surface_text();
         let main = match self.model.active {
@@ -940,6 +1012,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &PrevSurface, _window, cx| {
                 this.cycle_surface(-1, cx);
             }))
+            .child(self.render_titlebar(window))
             .child(self.render_top_bar(cx))
             .when_some(self.render_guardrail_banner(), |el, banner| {
                 el.child(banner)
@@ -977,8 +1050,29 @@ impl Render for Shell {
     }
 }
 
+/// UI assets embedded into the binary (currently the Anuket mark shown in the
+/// titlebar and top-bar brand).
+struct AnuketAssets;
+
+impl gpui::AssetSource for AnuketAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        Ok(match path {
+            "icons/anuket.png" => Some(std::borrow::Cow::Borrowed(
+                include_bytes!("../../../assets/icons/anuket.png") as &'static [u8],
+            )),
+            _ => None,
+        })
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
 pub fn run(model: UiModel) -> anyhow::Result<()> {
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(AnuketAssets)
+        .run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("ctrl-1", SurfaceDevelopment, None),
             KeyBinding::new("ctrl-2", SurfaceCommandCenter, None),
@@ -1015,6 +1109,7 @@ pub fn run(model: UiModel) -> anyhow::Result<()> {
                 window_min_size: Some(size(px(1180.0), px(720.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Anuket".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 ..Default::default()
