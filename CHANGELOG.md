@@ -22,6 +22,7 @@ Cross-platform release hotfix: Anuket now ships portable builds for Linux and ma
 - macOS Seatbelt: the deny-by-default profile now grants the platform services macOS processes need at startup (including `file-map-executable` for system frameworks and libraries, same-sandbox process info/signals, POSIX shared memory/semaphores, `sysctl-read`, device files, `/dev/fd` and pseudo-terminals) and canonicalizes policy roots so confined commands run instead of being killed by the kernel; CI collects Seatbelt denials if a sandbox test fails.
 - `anuket-workspace::Workspace::resolve` rejects Windows drive-letter and UNC paths on every host, so a Windows-style absolute path can no longer be treated as a relative path on Linux or macOS.
 - `anuket-platform/tests/sandbox.rs` no longer imports `SandboxPlan` on non-Windows targets, removing a compiler warning.
+- SDK toolchain detection is no longer a bottleneck: `anuket-ide::sdk::detect` probes version strings on a bounded worker pool (8 threads) instead of sequentially, and the shell caches the resulting `SdkSnapshot` per project root (`viewmodel::cached_sdk`, 30 s TTL). Previously every view-model refresh re-probed dozens of tools with a 1.8 s timeout each, stalling the controller worker for 20–30 s on Windows and making the controller tests flaky; the explicit IDE "redetect SDK" action still performs a fresh scan.
 
 ### Changed
 
