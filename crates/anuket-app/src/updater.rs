@@ -1,13 +1,14 @@
 //! In-app updater transport (Phase 10, §19.15).
 //!
-//! Checks GitHub Releases for a newer Anuket build and downloads the portable
-//! package for the current platform, verifying it against the published
-//! `SHA256SUMS.txt` asset. Pure parsing and comparison live in
-//! `anuket_platform::update`.
+//! Checks GitHub Releases for a newer Anuket build and downloads the Windows
+//! installer (when the release publishes one) or the portable package for the
+//! current platform, verifying it against the published `SHA256SUMS.txt`
+//! asset. Pure parsing and comparison live in `anuket_platform::update`.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use anuket_platform::update::{self, ReleaseAsset, UpdateCheck};
@@ -73,7 +74,25 @@ pub fn check_for_update(api_url: &str) -> Result<UpdateCheck> {
     ))
 }
 
-/// Result of a verified portable package download.
+/// Which package the updater downloaded (and how it should be installed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePackageKind {
+    /// Windows setup executable built with Inno Setup.
+    Installer,
+    /// Portable archive (zip on Windows, tarball elsewhere).
+    Portable,
+}
+
+impl UpdatePackageKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdatePackageKind::Installer => "Windows installer",
+            UpdatePackageKind::Portable => "portable package",
+        }
+    }
+}
+
+/// Result of a verified update package download.
 #[derive(Debug, Clone)]
 pub struct DownloadedUpdate {
     pub path: PathBuf,
@@ -81,6 +100,19 @@ pub struct DownloadedUpdate {
     pub sha256: String,
     pub expected_sha256: String,
     pub verified: bool,
+    pub kind: UpdatePackageKind,
+}
+
+/// Pick the asset the updater should download: the Windows installer when the
+/// release publishes one for this platform, otherwise the portable package.
+pub fn package_asset(check: &UpdateCheck) -> Option<(&ReleaseAsset, UpdatePackageKind)> {
+    if let Some(installer) = check.installer.as_ref() {
+        return Some((installer, UpdatePackageKind::Installer));
+    }
+    check
+        .asset
+        .as_ref()
+        .map(|asset| (asset, UpdatePackageKind::Portable))
 }
 
 fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<String> {
@@ -99,6 +131,7 @@ fn download_to_file(
     client: &reqwest::blocking::Client,
     asset: &ReleaseAsset,
     path: &Path,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(u64, String)> {
     let mut response = client
         .get(&asset.browser_download_url)
@@ -112,11 +145,13 @@ fn download_to_file(
             status.as_u16()
         );
     }
+    let total_size = asset.size.max(response.content_length().unwrap_or(0));
     let mut file =
         File::create(path).with_context(|| format!("create {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut total: u64 = 0;
+    progress(0, total_size);
     loop {
         let read = response
             .read(&mut buffer)
@@ -128,18 +163,27 @@ fn download_to_file(
         file.write_all(&buffer[..read])
             .with_context(|| format!("write {}", path.display()))?;
         total += read as u64;
+        progress(total, total_size.max(total));
     }
     file.flush()
         .with_context(|| format!("flush {}", path.display()))?;
     Ok((total, update::hex_encode(&hasher.finalize())))
 }
 
-/// Download the portable package matching this platform into `dest_dir`,
-/// verifying it against the release's `SHA256SUMS.txt` asset. The archive is
-/// staged as `<name>.part` and only renamed into place after verification.
-pub fn download_update(check: &UpdateCheck, dest_dir: &Path) -> Result<DownloadedUpdate> {
-    let asset = check.asset.as_ref().context(
-        "the latest release has no portable package matching this platform",
+/// Download the installer or portable package matching this platform into
+/// `dest_dir`, verifying it against the release's `SHA256SUMS.txt` asset. The
+/// package is staged as `<name>.part` and only renamed into place after
+/// verification. `progress(downloaded, total)` is called while streaming.
+pub fn download_update_with_progress<F>(
+    check: &UpdateCheck,
+    dest_dir: &Path,
+    mut progress: F,
+) -> Result<DownloadedUpdate>
+where
+    F: FnMut(u64, u64),
+{
+    let (asset, kind) = package_asset(check).context(
+        "the latest release has no installer or portable package matching this platform",
     )?;
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("create download directory {}", dest_dir.display()))?;
@@ -159,7 +203,7 @@ pub fn download_update(check: &UpdateCheck, dest_dir: &Path) -> Result<Downloade
 
     let target = dest_dir.join(&asset.name);
     let staging = dest_dir.join(format!("{}.part", asset.name));
-    let (bytes, sha256) = match download_to_file(&client, asset, &staging) {
+    let (bytes, sha256) = match download_to_file(&client, asset, &staging, &mut progress) {
         Ok(result) => result,
         Err(error) => {
             let _ = fs::remove_file(&staging);
@@ -185,7 +229,92 @@ pub fn download_update(check: &UpdateCheck, dest_dir: &Path) -> Result<Downloade
         sha256,
         expected_sha256: expected,
         verified: true,
+        kind,
     })
+}
+
+/// Download the update package for this platform, verifying it against the
+/// release's `SHA256SUMS.txt` asset.
+pub fn download_update(check: &UpdateCheck, dest_dir: &Path) -> Result<DownloadedUpdate> {
+    download_update_with_progress(check, dest_dir, |_, _| {})
+}
+
+/// True when `dir` looks like a Windows setup install directory: the Inno
+/// Setup uninstaller lives next to the executable there.
+pub fn is_install_dir(dir: &Path) -> bool {
+    ["unins000.exe", "unins001.exe"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
+/// Directory of the running executable when Anuket was installed by the
+/// Windows setup (as opposed to running the portable zip or a dev build).
+pub fn installed_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    is_install_dir(&dir).then_some(dir)
+}
+
+/// Directory where the in-app updater downloads and verifies packages before
+/// installing them.
+pub fn default_update_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("anuket").join("updates");
+    }
+    std::env::temp_dir().join("anuket-updates")
+}
+
+/// Launch a downloaded Windows setup unattended, updating the existing
+/// install in place. Inno Setup closes the running app (via
+/// `/CLOSEAPPLICATIONS`), upgrades the files and relaunches Anuket because
+/// `/UPDATE=1` marks an update pass.
+pub fn spawn_silent_installer(setup: &Path, install_dir: &Path) -> Result<()> {
+    let mut command = Command::new(setup);
+    for arg in update::installer_silent_args(Some(install_dir)) {
+        #[cfg(target_os = "windows")]
+        if let Some(dir) = arg.strip_prefix("/DIR=") {
+            use std::os::windows::process::CommandExt;
+            // Inno Setup wants the value quoted when it contains spaces; pass
+            // it raw so the standard argument escaping leaves the quotes alone.
+            command.raw_arg(format!("/DIR=\"{dir}\""));
+            continue;
+        }
+        command.arg(arg);
+    }
+    command
+        .spawn()
+        .with_context(|| format!("launch installer {}", setup.display()))?;
+    Ok(())
+}
+
+/// Launch a downloaded Windows setup interactively so the user can install
+/// Anuket or update a portable copy through the wizard.
+pub fn spawn_interactive_installer(setup: &Path) -> Result<()> {
+    Command::new(setup)
+        .spawn()
+        .with_context(|| format!("launch installer {}", setup.display()))?;
+    Ok(())
+}
+
+/// Reveal a downloaded file in the OS file manager.
+pub fn reveal_in_explorer(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,13 +436,22 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let downloaded = download_update(&check, &dir).unwrap();
+        let mut progress_calls = 0usize;
+        let mut last_progress = (0u64, 0u64);
+        let downloaded = download_update_with_progress(&check, &dir, |done, total| {
+            progress_calls += 1;
+            last_progress = (done, total);
+        })
+        .unwrap();
         assert!(downloaded.verified);
+        assert_eq!(downloaded.kind, UpdatePackageKind::Portable);
         assert_eq!(downloaded.sha256, hash);
         assert_eq!(downloaded.expected_sha256, hash);
         assert_eq!(downloaded.bytes as usize, payload.len());
         assert_eq!(fs::read(&downloaded.path).unwrap(), payload);
         assert!(!dir.join(format!("{package}.part")).exists());
+        assert!(progress_calls >= 2, "progress callbacks: {progress_calls}");
+        assert_eq!(last_progress, (payload.len() as u64, payload.len() as u64));
         let _ = fs::remove_dir_all(&dir);
         server.finish();
     }
@@ -356,6 +494,7 @@ mod tests {
                 size: 80,
                 content_type: String::new(),
             }),
+            installer: None,
         };
         let dir = std::env::temp_dir().join(format!(
             "anuket-updater-mismatch-{}",
@@ -370,5 +509,51 @@ mod tests {
         assert!(!dir.join(format!("{package}.part")).exists());
         let _ = fs::remove_dir_all(&dir);
         server.finish();
+    }
+
+    #[test]
+    fn prefers_installer_and_detects_install_dirs() {
+        let make = |name: &str| ReleaseAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.test/{name}"),
+            size: 10,
+            content_type: String::new(),
+        };
+        let check = UpdateCheck {
+            current: "1.0.0".to_string(),
+            latest: "v2.0.0".to_string(),
+            platform: "windows x86_64".to_string(),
+            update_available: true,
+            release_url: None,
+            published_at: None,
+            notes: None,
+            asset: Some(make("anuket-v2.0.0-windows-x64-portable.zip")),
+            installer: Some(make("anuket-v2.0.0-windows-x64-setup.exe")),
+            checksums_asset: None,
+        };
+        let (asset, kind) = package_asset(&check).unwrap();
+        assert_eq!(kind, UpdatePackageKind::Installer);
+        assert_eq!(asset.name, "anuket-v2.0.0-windows-x64-setup.exe");
+
+        let portable_only = UpdateCheck {
+            installer: None,
+            ..check.clone()
+        };
+        let (asset, kind) = package_asset(&portable_only).unwrap();
+        assert_eq!(kind, UpdatePackageKind::Portable);
+        assert_eq!(asset.name, "anuket-v2.0.0-windows-x64-portable.zip");
+
+        let dir = std::env::temp_dir().join(format!(
+            "anuket-install-dir-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!is_install_dir(&dir));
+        fs::write(dir.join("unins000.exe"), b"stub").unwrap();
+        assert!(is_install_dir(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

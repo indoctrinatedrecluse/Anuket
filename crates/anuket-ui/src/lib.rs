@@ -792,20 +792,156 @@ pub trait ShellController: Send + Sync {
     fn drain_updates(&self) -> Vec<ShellUpdate>;
 }
 
+/// Lifecycle phase of the in-app auto-updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePhase {
+    /// No check has run yet.
+    Idle,
+    /// Querying the release API.
+    Checking,
+    /// Running build is the latest release.
+    UpToDate,
+    /// A newer release is available and can be downloaded.
+    Available,
+    /// Downloading and verifying the update package.
+    Downloading,
+    /// Silent installer launched; the shell is about to quit so setup can
+    /// replace the files and relaunch the new build.
+    Installing,
+    /// Interactive installer launched (portable copy of the app).
+    LaunchedInstaller,
+    /// Portable package downloaded and verified (no installer in the release).
+    DownloadedPortable,
+    /// The last operation failed.
+    Error,
+}
+
+/// Snapshot of the auto-updater state rendered by the shell (titlebar
+/// indicator, updater panel and status-bar version chip).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateState {
+    pub phase: UpdatePhase,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    pub published_at: Option<String>,
+    pub notes: Option<String>,
+    pub asset_name: Option<String>,
+    /// `"installer"` or `"portable"` once a package has been chosen.
+    pub asset_kind: Option<String>,
+    pub asset_size: u64,
+    pub downloaded_bytes: u64,
+    pub install_dir: Option<String>,
+    pub installed: bool,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            latest_version: None,
+            release_url: None,
+            published_at: None,
+            notes: None,
+            asset_name: None,
+            asset_kind: None,
+            asset_size: 0,
+            downloaded_bytes: 0,
+            install_dir: None,
+            installed: false,
+            message: None,
+            error: None,
+        }
+    }
+}
+
+impl UpdateState {
+    /// Download progress percentage (0 when the total size is unknown).
+    pub fn download_percent(&self) -> u8 {
+        if self.asset_size == 0 {
+            return 0;
+        }
+        ((self.downloaded_bytes.saturating_mul(100)) / self.asset_size).min(100) as u8
+    }
+
+    /// True when the titlebar indicator should visually call for attention.
+    pub fn needs_attention(&self) -> bool {
+        matches!(
+            self.phase,
+            UpdatePhase::Available
+                | UpdatePhase::LaunchedInstaller
+                | UpdatePhase::DownloadedPortable
+        )
+    }
+
+    /// True while the worker is busy with a network/install operation.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing
+        )
+    }
+
+    /// Compact label shown on the titlebar updater pill.
+    pub fn headline(&self) -> String {
+        match self.phase {
+            UpdatePhase::Idle => "Updates".to_string(),
+            UpdatePhase::Checking => "Checking…".to_string(),
+            UpdatePhase::UpToDate => "Up to date".to_string(),
+            UpdatePhase::Available => match &self.latest_version {
+                Some(latest) => format!("Update {latest}"),
+                None => "Update available".to_string(),
+            },
+            UpdatePhase::Downloading => format!("Updating {}%", self.download_percent()),
+            UpdatePhase::Installing => "Installing…".to_string(),
+            UpdatePhase::LaunchedInstaller => "Installer open".to_string(),
+            UpdatePhase::DownloadedPortable => "Update downloaded".to_string(),
+            UpdatePhase::Error => "Update error".to_string(),
+        }
+    }
+}
+
+/// Commands the shell sends to the auto-updater worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCommand {
+    /// Re-query the release API.
+    CheckNow,
+    /// Download the update package, verify it and install it.
+    DownloadAndInstall,
+    /// Open the release page in the browser.
+    OpenReleasePage,
+    /// Reveal the downloaded package in the file manager.
+    OpenDownloadFolder,
+}
+
+/// Bridge between the GPUI shell and the auto-updater worker. Implemented in
+/// the application crate so the UI crate stays independent of networking.
+pub trait UpdateController: Send + Sync {
+    /// Queue a command for the updater worker.
+    fn dispatch(&self, command: UpdateCommand);
+    /// Non-blocking drain of updater state snapshots.
+    fn drain_updates(&self) -> Vec<UpdateState>;
+}
+
 /// Entry point for the native shell. With `gpui-shell` enabled this opens the
 /// GPUI application; otherwise it returns an explanatory error.
 #[cfg(feature = "gpui-shell")]
 pub fn run_shell(model: UiModel) -> anyhow::Result<()> {
-    shell::run(model, None)
+    shell::run(model, None, None)
 }
 
-/// Entry point for the native shell with a live agent controller attached.
+/// Entry point for the native shell with a live agent controller and optional
+/// auto-updater attached.
 #[cfg(feature = "gpui-shell")]
 pub fn run_shell_with(
     model: UiModel,
     controller: Option<Arc<dyn ShellController>>,
+    updater: Option<Arc<dyn UpdateController>>,
 ) -> anyhow::Result<()> {
-    shell::run(model, controller)
+    shell::run(model, controller, updater)
 }
 
 #[cfg(not(feature = "gpui-shell"))]
@@ -820,8 +956,9 @@ pub fn run_shell(model: UiModel) -> anyhow::Result<()> {
 pub fn run_shell_with(
     model: UiModel,
     controller: Option<Arc<dyn ShellController>>,
+    updater: Option<Arc<dyn UpdateController>>,
 ) -> anyhow::Result<()> {
-    let _ = (model, controller);
+    let _ = (model, controller, updater);
     anyhow::bail!(
         "anuket-ui was built without the gpui-shell feature; rebuild with `--features gpui-shell`"
     )

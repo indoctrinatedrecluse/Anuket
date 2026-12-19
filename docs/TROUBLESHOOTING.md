@@ -90,7 +90,34 @@ Privacy notes:
 
 The updater checks the GitHub Releases API for
 `indoctrinatedrecluse/Anuket` and compares the latest tag with the running
-build.
+build. It is available both inside the desktop shell and from the CLI.
+
+### In-app updater
+
+The desktop shell checks for updates automatically on launch. The titlebar
+update indicator (next to the window controls) and the version chip in the
+status bar open the Anuket Updater panel, which shows the running and latest
+versions, release notes, the selected package, download progress and actions:
+
+- **Check for updates** re-queries the latest release.
+- **Download & install** downloads the package with progress, verifies its
+  SHA-256 against the release's `SHA256SUMS.txt`, and then:
+  - on an **installed** copy (an `unins000.exe` uninstaller sits next to
+    `anuket.exe`), runs the verified setup silently in place
+    (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /UPDATE=1
+    /DIR="<install dir>"`); the shell closes, the installer updates the same
+    directory and relaunches Anuket;
+  - on a **portable** copy, opens the verified setup wizard so you can choose
+    the install directory and options yourself;
+  - when only a portable archive is published, saves it under
+    `%LOCALAPPDATA%\anuket\updates` and offers to open the folder.
+- **Release page** opens the GitHub release in your browser; **Open folder**
+  reveals the downloaded files.
+
+Escape closes the panel. The command palette also has `Check for updates` and
+`Open updater`.
+
+### CLI updater
 
 ```powershell
 anuket --check-update                  # report version, release notes, package and checksums
@@ -99,21 +126,24 @@ anuket --download-update .\downloads   # download the package for this platform
 
 How a download works:
 
-1. The release's assets are searched for the portable archive matching your OS
-   and architecture (`anuket-v<version>-windows-x64-portable.zip` on Windows
-   x64, and the equivalent `arm64`/Linux/macOS names).
+1. The release's assets are searched for the package matching your OS and
+   architecture: on Windows the installer (`anuket-v<version>-windows-x64-setup.exe`,
+   or the `arm64` equivalent) is preferred over the portable archive
+   (`anuket-v<version>-windows-x64-portable.zip`).
 2. The release's `SHA256SUMS.txt` asset is fetched and the expected hash for
-   that archive is looked up. **If no checksum manifest is published, or it has
+   that package is looked up. **If no checksum manifest is published, or it has
    no entry for the package, the updater refuses to download.**
-3. The archive is streamed to `<name>.part` in the download directory while its
+3. The package is streamed to `<name>.part` in the download directory while its
    SHA-256 is computed.
 4. The computed hash is compared with the published one (case-insensitive). On
    a mismatch the `.part` file is deleted and the command exits with an error.
 5. Only after verification is the staging file renamed to `<name>` (replacing
    an older copy of the same file).
 
-To install the update: close Anuket, unzip the verified archive, and replace
-your existing `anuket.exe` (and bundled docs if you want the new ones) with the
+To install a CLI-downloaded update: for the installer, run it (or call it
+silently with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /UPDATE=1`); for the
+portable archive, close Anuket, unzip the verified archive and replace your
+existing `anuket.exe` (and bundled docs if you want the new ones) with the
 contents. Your sessions, settings and `.anuket/` folders are untouched.
 
 Common updater errors:
@@ -123,7 +153,7 @@ Common updater errors:
 | `request <url>: …` / `release API returned HTTP …` | No network, a proxy, or GitHub is unreachable. Configure `HTTPS_PROXY`/system proxy (the client honours system proxy settings) or retry later. |
 | `HTTP 403` | GitHub API rate limit for unauthenticated requests. Wait and retry, or point `ANUKET_UPDATE_URL` at a mirror. |
 | `HTTP 404` | No published release yet, or the custom `--update-url` is wrong. |
-| `no portable package matching this platform` | The release has no archive for your OS/arch. Download it manually from the release page shown in the output. |
+| `no package matching this platform` | The release has no installer or portable archive for your OS/arch. Download it manually from the release page shown in the output. |
 | `does not publish a SHA256SUMS file` / `has no SHA-256 entry` | The release is malformed or incomplete; the updater will not install unverified files. |
 | `checksum mismatch for …` | The download was corrupted or tampered with. It has been discarded; try again. |
 
@@ -158,11 +188,13 @@ with each other or with a normal run.
 
 ## Self-signed signature and SmartScreen
 
-Release executables are signed with a self-signed `indoctrinatedrecluse` CA.
-Until you trust the root CA shipped in the archive's `signing/` folder, Windows
-reports *Unknown publisher* and SmartScreen may warn. Trusting the root CA is
-opt-in and per-user — see [`SIGNING.md`](SIGNING.md) for the exact commands,
-verification steps and how to remove the trust again.
+Release executables — both `anuket.exe` and the Windows installer
+`anuket-v<version>-windows-x64-setup.exe` — are signed with a self-signed
+`indoctrinatedrecluse` CA. Until you trust the root CA shipped in the
+archive's `signing/` folder, Windows reports *Unknown publisher* and
+SmartScreen may warn. Trusting the root CA is opt-in and per-user — see
+[`SIGNING.md`](SIGNING.md) for the exact commands, verification steps and how
+to remove the trust again.
 
 ## Scoop and winget
 
@@ -176,14 +208,14 @@ Each release publishes generated manifests produced by
 Install the portable zip with Scoop using the manifest from the release:
 
 ```powershell
-scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.1.0/anuket.json
+scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.2.0/anuket.json
 ```
 
 or with winget once the manifests are available from a source or a local
 manifest directory:
 
 ```powershell
-winget install --manifest packaging\winget\1.1.0
+winget install --manifest packaging\winget\1.2.0
 ```
 
 Both manifests install the same portable archive and expose `anuket` on

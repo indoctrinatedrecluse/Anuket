@@ -13,7 +13,7 @@
   <a href="https://github.com/indoctrinatedrecluse/Anuket/actions/workflows/ci.yml"><img src="https://github.com/indoctrinatedrecluse/Anuket/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/indoctrinatedrecluse/Anuket/releases"><img src="https://img.shields.io/github/v/release/indoctrinatedrecluse/Anuket?color=7c5cff&label=release" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/rust-1.100%2B%20%C2%B7%20edition%202024-f74c00.svg" alt="Rust 1.100+ edition 2024" />
-  <img src="https://img.shields.io/badge/platform-Windows%20portable-22d3ee.svg" alt="Windows portable" />
+  <img src="https://img.shields.io/badge/platform-Windows%20installer%20%C2%B7%20portable-22d3ee.svg" alt="Windows installer and portable" />
   <img src="https://img.shields.io/badge/UI-GPUI%200.3-22d3ee.svg" alt="GPUI 0.3" />
 </p>
 
@@ -220,7 +220,7 @@ flowchart LR
 - **Activity panel** (`Ctrl+B`) — the append-only event stream rebuilt from the local store.
 
 **Production hardening**
-- **In-app updater** — `anuket --check-update` queries the latest GitHub release and selects the portable package for your platform; `anuket --download-update <DIR>` streams it, verifies it against the release's `SHA256SUMS.txt` and refuses to keep a mismatch.
+- **In-app updater** — a titlebar indicator, clickable status-bar version chip and Oboro-styled update panel check the latest GitHub release, show release notes and download progress, verify the package against `SHA256SUMS.txt` and install the verified Windows setup in place (silently when running from an installed copy, via the wizard for portable copies). The CLI mirrors this with `anuket --check-update` and `anuket --download-update <DIR>`.
 - **Crash reports & rolling logs** — tracing output is teed to stderr and a size-bounded `anuket.log`; a panic writes `crash-<time>-<pid>.txt` with backtrace and recent log tail.
 - **Diagnostic bundles** — `anuket --diagnostics` / `--export-logs <FILE>` render version, paths, sandbox capabilities, recent crashes and logs with secret-looking configuration values redacted.
 
@@ -228,9 +228,13 @@ flowchart LR
 
 ## Quick start
 
+### Windows installer
+
+Grab `anuket-v1.2.0-windows-x64-setup.exe` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). The per-user setup (no admin rights) lets you pick a custom install directory on first run, create Desktop and Start Menu shortcuts, optionally pin Anuket to the taskbar (unchecked by default), and launch it after installation. It shares the Anuket application icon and registers standard Control Panel (Apps & features) uninstall entries. When a newer release is published, the in-app updater downloads the signed setup, verifies its SHA-256 and runs it silently into the same directory.
+
 ### Portable download
 
-Grab `anuket-v1.1.0-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases) — or install it with [Scoop or winget](packaging/README.md). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license, changelog and troubleshooting guide, and the demo workspace.
+Grab `anuket-v1.2.0-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases) — or install it with [Scoop or winget](packaging/README.md). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license, changelog and troubleshooting guide, and the demo workspace.
 
 ```powershell
 # Try the bundled demo workspace offline (deterministic agent, no API key):
@@ -250,11 +254,12 @@ cargo run -p anuket-app --features gpui-shell --
 # Run the demo workspace through the agent, then open the shell
 cargo run -p anuket-app --features gpui-shell -- --ui examples\demo-workspace --provider demo
 
-# Build the portable package under dist\
+# Build the portable package and Windows installer under dist\
+# (requires Inno Setup 6 / ISCC.exe; pass -SkipInstaller to skip the setup)
 powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
 ```
 
-Pushing a version tag (`v1.1.0`, …) triggers the [release workflow](.github/workflows/release.yml), which builds the portable zip on `windows-latest`, generates the Scoop/winget manifests and publishes everything with checksums to the GitHub release.
+Pushing a version tag (`v1.2.0`, …) triggers the [release workflow](.github/workflows/release.yml), which builds on `windows-latest`, compiles the Inno Setup installer, self-signs both `anuket.exe` and the setup with the indoctrinatedrecluse CA, generates the Scoop/winget manifests and publishes the zip, installer, checksums and manifests to the GitHub release.
 
 ### Using real models
 
@@ -278,12 +283,12 @@ Drop an `anuket.toml` in the workspace root to pin `[provider]` defaults — see
 ```powershell
 anuket --version                       # print the running build version
 anuket --check-update                  # compare with the latest GitHub release
-anuket --download-update .\downloads   # fetch the portable zip, verifying SHA-256
+anuket --download-update .\downloads   # fetch the installer (or portable zip), verifying SHA-256
 anuket --diagnostics                   # print a redacted diagnostic report
 anuket . --export-logs bundle.txt      # write the report to a file to attach to a bug report
 ```
 
-Logs are written to `%LOCALAPPDATA%\anuket\logs\anuket.log` (override with `ANUKET_LOG_DIR`), rotated to `anuket.log.1` at 2 MiB. Crashes leave a `crash-<time>-<pid>.txt` report beside the log. `--download-update` stages the archive as `<name>.part`, checks it against the release's `SHA256SUMS.txt`, and only then renames it into place; unzip it over (or beside) your current install to update. See [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for the full guide, including self-signed certificate trust and Scoop/winget installs.
+Inside the desktop shell the updater runs automatically on launch: the titlebar indicator (or the version chip in the status bar) opens the Anuket Updater panel, where **Download & install** fetches the signed Windows setup, checks it against `SHA256SUMS.txt` and updates an installed copy in place (portable copies open the setup wizard). Logs are written to `%LOCALAPPDATA%\anuket\logs\anuket.log` (override with `ANUKET_LOG_DIR`), rotated to `anuket.log.1` at 2 MiB. Crashes leave a `crash-<time>-<pid>.txt` report beside the log. `--download-update` stages the download as `<name>.part`, checks it against the release's `SHA256SUMS.txt`, and only then renames it into place. See [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for the full guide, including self-signed certificate trust and Scoop/winget installs.
 
 ---
 
@@ -327,6 +332,7 @@ Anuket/
 │  └─ anuket-ui/         # view model + GPUI shell (7 surfaces)
 ├─ assets/icons/         # Anuket mark: source, 1024px PNG master, multi-size .ico
 ├─ examples/demo-workspace/
+├─ installer/            # anuket.iss — Inno Setup 6 Windows installer script
 ├─ packaging/            # generated Scoop and winget manifests (scripts/update-package-manifests.ps1)
 ├─ migrations/           # V1 init · V2 agent hardening · V3 runtime safety · V4 project intelligence
 ├─ scripts/              # build-portable · update-package-manifests · new-signing-cert · sign · capture-screenshots · demo-api-server · make-icon

@@ -1,8 +1,10 @@
 name: Release
 
-# Builds the portable Windows package (scripts/build-portable.ps1), generates the
-# Scoop/winget manifests, and attaches everything to a GitHub release whenever a
-# version tag such as v1.1.0 is pushed.
+# Builds the Windows packages (scripts/build-portable.ps1): portable zip,
+# Inno Setup installer (setup.exe, shared app icon, silent auto-update mode)
+# and self-signed indoctrinatedrecluse signatures on both executables. Also
+# generates the Scoop/winget manifests and attaches everything to a GitHub
+# release whenever a version tag such as v1.2.0 is pushed.
 
 on:
   push:
@@ -17,8 +19,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  portable:
-    name: Portable Windows package
+  windows:
+    name: Windows installer and portable package
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -32,7 +34,26 @@ jobs:
         with:
           shared-key: release-portable
 
-      - name: Build portable package (self-signed)
+      - name: Ensure Inno Setup
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          if (-not ($candidates | Where-Object { Test-Path -LiteralPath $_ })) {
+            if (Get-Command choco.exe -ErrorAction SilentlyContinue) {
+              choco install innosetup -y --no-progress
+            } else {
+              throw "Inno Setup 6 is not installed and chocolatey is unavailable"
+            }
+          }
+          if (-not ($candidates | Where-Object { Test-Path -LiteralPath $_ })) {
+            throw "ISCC.exe (Inno Setup 6) was not found after install"
+          }
+
+      - name: Build installer and portable package (self-signed)
         shell: powershell
         run: ./scripts/build-portable.ps1 -Sign
 
@@ -45,12 +66,22 @@ jobs:
           $zips = @(Get-ChildItem dist/*.zip -ErrorAction SilentlyContinue)
           if ($zips.Count -eq 0) { throw "portable zip was not produced" }
           $zip = $zips[0].FullName
+          $setups = @(Get-ChildItem dist/*-setup.exe -ErrorAction SilentlyContinue)
+          if ($setups.Count -eq 0) { throw "Windows installer (setup.exe) was not produced" }
+          $setup = $setups[0].FullName
           $sums = (Resolve-Path dist/SHA256SUMS.txt).Path
+          $sumLines = Get-Content $sums
+          foreach ($asset in @($zip, $setup)) {
+            $name = Split-Path -Leaf $asset
+            if (-not ($sumLines -match [regex]::Escape($name))) {
+              throw "SHA256SUMS.txt has no entry for $name"
+            }
+          }
           $manifests = @((Resolve-Path packaging/scoop/anuket.json).Path)
           $manifests += @(Get-ChildItem packaging/winget -Recurse -Filter *.yaml -ErrorAction SilentlyContinue |
             Sort-Object FullName | ForEach-Object { $_.FullName })
           if ($manifests.Count -lt 4) { throw "Scoop/winget manifests were not generated" }
-          $files = @($zip, $sums) + $manifests
+          $files = @($zip, $setup, $sums) + $manifests
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             & gh release upload $tag @files --clobber
@@ -62,9 +93,10 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v5
         with:
-          name: portable-package
+          name: windows-package
           path: |
             dist/*.zip
+            dist/*-setup.exe
             dist/SHA256SUMS.txt
             packaging/scoop/anuket.json
             packaging/winget/**/*.yaml

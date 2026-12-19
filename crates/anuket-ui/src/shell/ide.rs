@@ -2225,17 +2225,19 @@ impl Shell {
                     let git = shell.drain_git_jobs();
                     let api = shell.drain_api();
                     let live = shell.drain_controller_updates();
+                    let updater = shell.drain_updater(cx);
                     let lsp = if shell.model.active == Surface::Ide {
                         shell.drain_lsp()
                     } else {
                         false
                     };
-                    let changed = match shell.model.active {
-                        Surface::Ide => terminal || live || lsp,
-                        Surface::GitStudio => git || live,
-                        Surface::ApiClient => api || live,
-                        _ => live,
-                    };
+                    let changed = updater
+                        || match shell.model.active {
+                            Surface::Ide => terminal || live || lsp,
+                            Surface::GitStudio => git || live,
+                            Surface::ApiClient => api || live,
+                            _ => live,
+                        };
                     if changed {
                         cx.notify();
                     }

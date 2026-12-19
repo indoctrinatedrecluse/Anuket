@@ -1,10 +1,10 @@
 //! Update-checking primitives (§19.15 build, packaging, distribution).
 //!
 //! Pure logic shared by the CLI updater and tests: semantic version
-//! comparison, GitHub release JSON parsing, portable-package asset selection
-//! per platform, `SHA256SUMS.txt` parsing and SHA-256 file/byte hashing. The
-//! network transport lives in `anuket-app` so this crate stays dependency-light
-//! and testable offline.
+//! comparison, GitHub release JSON parsing, portable-package and Windows
+//! installer asset selection per platform, `SHA256SUMS.txt` parsing and
+//! SHA-256 file/byte hashing. The network transport lives in `anuket-app` so
+//! this crate stays dependency-light and testable offline.
 
 use std::fmt;
 use std::fs::File;
@@ -142,6 +142,7 @@ pub struct UpdateCheck {
     pub published_at: Option<String>,
     pub notes: Option<String>,
     pub asset: Option<ReleaseAsset>,
+    pub installer: Option<ReleaseAsset>,
     pub checksums_asset: Option<ReleaseAsset>,
 }
 
@@ -171,6 +172,12 @@ impl UpdateCheck {
             None => out.push_str(
                 "Platform package: (this release has no portable archive for the current platform)\n",
             ),
+        }
+        if let Some(installer) = &self.installer {
+            out.push_str(&format!(
+                "Windows installer: {} ({} bytes)\n",
+                installer.name, installer.size
+            ));
         }
         out.push_str(&format!(
             "Checksums: {}\n",
@@ -237,6 +244,56 @@ pub fn select_platform_asset<'a>(
     })
 }
 
+/// Asset name fragments expected for the Windows installer (setup) of the
+/// given OS / architecture. Empty on platforms without an installer.
+pub fn platform_installer_markers(os: &str, arch: &str) -> Vec<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64" | "x64" | "amd64") => vec!["windows-x64-setup.exe"],
+        ("windows", "aarch64" | "arm64") => {
+            vec!["windows-arm64-setup.exe", "windows-aarch64-setup.exe"]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Pick the Windows installer (setup executable) for the current platform from
+/// a release's assets. Never matches the portable archive or the checksum
+/// manifest.
+pub fn select_installer_asset<'a>(
+    assets: &'a [ReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> Option<&'a ReleaseAsset> {
+    let markers = platform_installer_markers(os, arch);
+    if markers.is_empty() {
+        return None;
+    }
+    assets.iter().find(|asset| {
+        let name = asset.name.to_ascii_lowercase();
+        !name.contains("sha256")
+            && !name.contains("portable")
+            && !name.ends_with(".zip")
+            && markers.iter().any(|marker| name.contains(marker))
+    })
+}
+
+/// Command-line arguments that make the Inno Setup installer run unattended
+/// and update an existing install in place (`/UPDATE=1` skips the wizard and
+/// relaunches the app). `install_dir` is passed as `/DIR=<path>`.
+pub fn installer_silent_args(install_dir: Option<&Path>) -> Vec<String> {
+    let mut args = vec![
+        "/VERYSILENT".to_string(),
+        "/SUPPRESSMSGBOXES".to_string(),
+        "/NORESTART".to_string(),
+        "/CLOSEAPPLICATIONS".to_string(),
+        "/UPDATE=1".to_string(),
+    ];
+    if let Some(dir) = install_dir {
+        args.push(format!("/DIR={}", dir.display()));
+    }
+    args
+}
+
 /// Find the published checksum manifest asset, if any.
 pub fn find_checksums_asset(assets: &[ReleaseAsset]) -> Option<&ReleaseAsset> {
     assets
@@ -264,6 +321,7 @@ pub fn evaluate_release(
         _ => false,
     };
     let asset = select_platform_asset(&release.assets, os, arch).cloned();
+    let installer = select_installer_asset(&release.assets, os, arch).cloned();
     let checksums_asset = find_checksums_asset(&release.assets).cloned();
     UpdateCheck {
         current: current.to_string(),
@@ -274,6 +332,7 @@ pub fn evaluate_release(
         published_at: release.published_at.clone(),
         notes: release.body.clone(),
         asset,
+        installer,
         checksums_asset,
     }
 }
@@ -391,7 +450,9 @@ mod tests {
             "draft": false,
             "assets": [
                 {"name": "anuket-v1.2.0-windows-x64-portable.zip", "browser_download_url": "https://example.test/x64.zip", "size": 1234, "content_type": "application/zip"},
+                {"name": "anuket-v1.2.0-windows-x64-setup.exe", "browser_download_url": "https://example.test/x64-setup.exe", "size": 2345, "content_type": "application/octet-stream"},
                 {"name": "anuket-v1.2.0-windows-arm64-portable.zip", "browser_download_url": "https://example.test/arm64.zip", "size": 1200},
+                {"name": "anuket-v1.2.0-windows-arm64-setup.exe", "browser_download_url": "https://example.test/arm64-setup.exe", "size": 2300},
                 {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.test/SHA256SUMS.txt", "size": 90}
             ]
         }"#;
@@ -400,13 +461,16 @@ mod tests {
         assert!(check.update_available);
         assert_eq!(check.latest, "v1.2.0");
         assert_eq!(check.asset.as_ref().unwrap().name, "anuket-v1.2.0-windows-x64-portable.zip");
+        assert_eq!(check.installer.as_ref().unwrap().name, "anuket-v1.2.0-windows-x64-setup.exe");
         assert_eq!(check.checksums_asset.as_ref().unwrap().name, "SHA256SUMS.txt");
         let rendered = check.render();
         assert!(rendered.contains("Update available: yes"), "{rendered}");
         assert!(rendered.contains("anuket-v1.2.0-windows-x64-portable.zip"), "{rendered}");
+        assert!(rendered.contains("Windows installer: anuket-v1.2.0-windows-x64-setup.exe"), "{rendered}");
 
         let arm = evaluate_release(&release, "1.1.0", "windows", "aarch64");
         assert_eq!(arm.asset.as_ref().unwrap().name, "anuket-v1.2.0-windows-arm64-portable.zip");
+        assert_eq!(arm.installer.as_ref().unwrap().name, "anuket-v1.2.0-windows-arm64-setup.exe");
 
         let current = evaluate_release(&release, "1.2.0", "windows", "x86_64");
         assert!(!current.update_available);
@@ -414,6 +478,22 @@ mod tests {
         let unsupported = evaluate_release(&release, "1.0.0", "plan9", "mips");
         assert!(unsupported.update_available);
         assert!(unsupported.asset.is_none());
+        assert!(unsupported.installer.is_none());
+    }
+
+    #[test]
+    fn build_installer_silent_args_includes_update_and_dir() {
+        let args = installer_silent_args(None);
+        assert!(args.contains(&"/VERYSILENT".to_string()));
+        assert!(args.contains(&"/SUPPRESSMSGBOXES".to_string()));
+        assert!(args.contains(&"/NORESTART".to_string()));
+        assert!(args.contains(&"/CLOSEAPPLICATIONS".to_string()));
+        assert!(args.contains(&"/UPDATE=1".to_string()));
+        assert!(!args.iter().any(|arg| arg.starts_with("/DIR=")));
+
+        let dir = Path::new("C:\\Users\\me\\AppData\\Local\\Programs\\Anuket");
+        let args = installer_silent_args(Some(dir));
+        assert!(args.contains(&format!("/DIR={}", dir.display())));
     }
 
     #[test]

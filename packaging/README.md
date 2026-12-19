@@ -25,7 +25,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
 
 # 2. Or regenerate the manifests for an existing zip
 powershell -ExecutionPolicy Bypass -File scripts\update-package-manifests.ps1 `
-    -ZipPath dist\anuket-v1.1.0-windows-x64-portable.zip
+    -ZipPath dist\anuket-v1.2.0-windows-x64-portable.zip
 ```
 
 Both scripts default to the `[workspace.package] version` in `Cargo.toml`. The
@@ -37,13 +37,13 @@ uploads the generated manifests alongside the zip and `SHA256SUMS.txt`.
 Scoop (manifest fetched straight from the release):
 
 ```powershell
-scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.1.0/anuket.json
+scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.2.0/anuket.json
 ```
 
 winget (from this repository's manifests or a local checkout):
 
 ```powershell
-winget install --manifest packaging\winget\1.1.0
+winget install --manifest packaging\winget\1.2.0
 ```
 
 Both install the portable zip and expose `anuket` on `PATH`. Neither requires
@@ -56,8 +56,9 @@ extracted folder.
   are the SHA-256 of the zip file itself (not of `anuket.exe`).
 - `extract_dir` / `RelativeFilePath` point at the single top-level folder inside
   the archive (`anuket-v<version>-windows-<arch>-portable`).
-- The release executable is signed with a self-signed `indoctrinatedrecluse`
-  certificate; package managers do not verify Authenticode by default, but see
+- The release executable and installer are signed with a self-signed
+  `indoctrinatedrecluse` certificate; package managers do not verify
+  Authenticode by default, but see
   [`docs/SIGNING.md`](../docs/SIGNING.md) if you want Windows to trust it.
 - Manifests are regenerated with every release; commit the updated `packaging/`
   tree when preparing a version bump so the repository matches the published

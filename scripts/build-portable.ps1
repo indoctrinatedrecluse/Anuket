@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-    Builds the Anuket portable Windows package (exe + icon + docs + checksums).
+    Builds the Anuket Windows packages (portable folder + zip + Inno Setup installer).
 
 .DESCRIPTION
-    Produces a self-contained, no-installer folder and zip under dist/:
+    Produces a self-contained, no-installer folder and zip under dist/, plus a
+    Windows installer compiled from installer/anuket.iss with Inno Setup 6:
 
       dist/anuket-v<version>-windows-x64-portable/
         anuket.exe                  release binary (icon + version info embedded)
@@ -16,15 +17,17 @@
         README.md, CHANGELOG.md, LICENSE, LICENSE.GPL-3.0
         SHA256SUMS.txt              checksums of every packaged file
       dist/anuket-v<version>-windows-x64-portable.zip
-      dist/SHA256SUMS.txt           checksum of the zip (for the release page)
+      dist/anuket-v<version>-windows-x64-setup.exe     Windows installer
+      dist/SHA256SUMS.txt           checksums of the zip and setup (for the release page)
       packaging/scoop/anuket.json   Scoop manifest for the emitted zip
       packaging/winget/<version>/   winget manifests for the emitted zip
 
     The script compiles `anuket-app` with the `gpui-shell` feature, verifies
     that the Anuket icon resource is embedded in the executable, then stages
-    and archives the package, and finally regenerates the Scoop/winget
-    manifests (scripts/update-package-manifests.ps1). It is used by
-    .github/workflows/release.yml on tag pushes and can be run locally.
+    and archives the package, compiles the installer with ISCC.exe, and finally
+    regenerates the Scoop/winget manifests (scripts/update-package-manifests.ps1).
+    It is used by .github/workflows/release.yml on tag pushes and can be run
+    locally (install Inno Setup 6, or pass -SkipInstaller to skip the setup).
 
 .PARAMETER Version
     Override the package version. Defaults to `[workspace.package] version`
@@ -37,11 +40,14 @@
 .PARAMETER SkipBuild
     Reuse an existing release executable instead of running cargo.
 
+.PARAMETER SkipInstaller
+    Skip compiling and signing the Inno Setup installer (setup.exe).
+
 .PARAMETER Sign
-    Self-sign the packaged executable. Creates (or reuses) the
-    indoctrinatedrecluse root CA and code-signing certificate via
-    scripts/new-signing-cert.ps1, signs with scripts/sign.ps1, and ships the
-    public certificate chain under signing/.
+    Self-sign the packaged executable and the installer. Creates (or reuses)
+    the indoctrinatedrecluse root CA and code-signing certificate via
+    scripts/new-signing-cert.ps1, signs both files with scripts/sign.ps1, and
+    ships the public certificate chain under signing/.
 
 .PARAMETER NoSign
     Never sign, even when a matching code-signing certificate is already in
@@ -63,6 +69,7 @@ param(
     [string]$Target = "",
     [switch]$Offline,
     [switch]$SkipBuild,
+    [switch]$SkipInstaller,
     [switch]$Sign,
     [switch]$NoSign,
     [string]$SigningCertThumbprint = ""
@@ -101,6 +108,25 @@ if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME -match '^v(.+)$')
 
 $arch = if ($Target -match 'aarch64') { "arm64" } else { "x64" }
 $stageName = "anuket-v$Version-windows-$arch-portable"
+
+function Find-Iscc
+{
+    if ($env:ISCC_PATH -and (Test-Path -LiteralPath $env:ISCC_PATH)) { return $env:ISCC_PATH }
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($candidate in @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe"))
+    {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    if ($env:LOCALAPPDATA)
+    {
+        $local = Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
+        if (Test-Path -LiteralPath $local) { return $local }
+    }
+    return $null
+}
 
 # ---------------------------------------------------------------------------
 # Build
@@ -167,6 +193,8 @@ Copy-Item -Path $exePath -Destination $exeDst -Force
 
 $signingDir = Join-Path $repoRoot "assets\signing"
 $signedExe = $false
+$setupSignParams = $null
+$signedSetup = $false
 if ($NoSign)
 {
     Write-Host "   code signing: skipped (-NoSign)"
@@ -206,6 +234,7 @@ else
         & $signScript @signParams
         if ($LASTEXITCODE -ne 0) { throw "code signing failed" }
         $signedExe = $true
+        $setupSignParams = $signParams
     }
     else
     {
@@ -279,9 +308,64 @@ if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
 
 $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $zipName = Split-Path -Leaf $zipPath
+
+# ---------------------------------------------------------------------------
+# Windows installer (Inno Setup)
+# ---------------------------------------------------------------------------
+
+$setupPath = $null
+if ($SkipInstaller)
+{
+    Write-Host "   installer: skipped (-SkipInstaller)"
+}
+else
+{
+    $iscc = Find-Iscc
+    if (-not $iscc)
+    {
+        throw "ISCC.exe (Inno Setup 6) was not found; install Inno Setup 6, set ISCC_PATH, or pass -SkipInstaller"
+    }
+    $issPath = Join-Path $repoRoot "installer\anuket.iss"
+    if (-not (Test-Path -LiteralPath $issPath)) { throw "missing installer script: $issPath" }
+
+    Write-Host "==> compiling Windows installer (Inno Setup: $iscc)"
+    & $iscc "/DAppVersion=$Version" "/DArch=$arch" $issPath
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+
+    $setupPath = Join-Path $distDir ("anuket-v$Version-windows-$arch-setup.exe")
+    if (-not (Test-Path -LiteralPath $setupPath)) { throw "installer was not produced: $setupPath" }
+
+    # The setup shares the Anuket application icon.
+    Add-Type -AssemblyName System.Drawing
+    $setupIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($setupPath)
+    if ($null -eq $setupIcon) { throw "no icon resource embedded in $setupPath" }
+    $setupIconSize = "{0}x{1}" -f $setupIcon.Width, $setupIcon.Height
+    $setupIcon.Dispose()
+    Write-Host "   installer: $setupPath (embedded icon $setupIconSize)"
+
+    if ($setupSignParams)
+    {
+        Write-Host "==> signing $(Split-Path -Leaf $setupPath) with the self-signed indoctrinatedrecluse certificate"
+        $setupSign = @{ Path = $setupPath }
+        if ($setupSignParams.ContainsKey("Thumbprint")) { $setupSign.Thumbprint = $setupSignParams.Thumbprint }
+        $LASTEXITCODE = 0
+        & (Join-Path $PSScriptRoot "sign.ps1") @setupSign
+        if ($LASTEXITCODE -ne 0) { throw "installer code signing failed" }
+        $signedSetup = $true
+    }
+}
+
+# Release checksums: one manifest covering the zip and the setup executable.
+$releaseSums = @("{0}  {1}" -f $zipHash, $zipName)
+if ($setupPath -and (Test-Path -LiteralPath $setupPath))
+{
+    $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $setupName = Split-Path -Leaf $setupPath
+    $releaseSums += ("{0}  {1}" -f $setupHash, $setupName)
+}
 [System.IO.File]::WriteAllText(
     (Join-Path $distDir "SHA256SUMS.txt"),
-    ("{0}  {1}`n" -f $zipHash, $zipName),
+    (($releaseSums -join "`n") + "`n"),
     (New-Object System.Text.UTF8Encoding($false)))
 
 $zipSize = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
@@ -293,7 +377,13 @@ if (Test-Path $manifestScript)
     & $manifestScript -Version $Version -ZipPath $zipPath
 }
 
-Write-Host "==> portable package ready"
+Write-Host "==> packages ready"
 Write-Host "   folder: $stageDir"
 Write-Host "   zip:    $zipPath ($zipSize MB)"
 Write-Host "   sha256: $zipHash"
+if ($setupPath -and (Test-Path -LiteralPath $setupPath))
+{
+    $setupSize = [math]::Round((Get-Item $setupPath).Length / 1MB, 1)
+    Write-Host "   setup:  $setupPath ($setupSize MB)"
+    if ($signedSetup) { Write-Host "   setup signed: yes (self-signed indoctrinatedrecluse)" }
+}

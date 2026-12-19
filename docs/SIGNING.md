@@ -14,8 +14,10 @@ was not modified afterwards.
 | Root CA | `CN=indoctrinatedrecluse Root CA, O=indoctrinatedrecluse` | RSA-4096, SHA-256, `BasicConstraints CA=true, pathlen=1`, `KeyUsage CertSign/CRLSign/DigitalSignature`, valid 10 years |
 | Code signing | `CN=indoctrinatedrecluse, O=indoctrinatedrecluse` | RSA-2048, SHA-256, EKU Code Signing (`1.3.6.1.5.5.7.3.3`), issued by the Root CA, valid 3 years |
 
-The signed `anuket.exe` carries the code-signing certificate; the portable
-package ships the matching public certificates under `signing/`:
+The signed `anuket.exe` and the Windows installer
+`anuket-v<version>-windows-x64-setup.exe` both carry the code-signing
+certificate; the portable package ships the matching public certificates under
+`signing/`:
 
 - `signing/indoctrinatedrecluse-root-ca.cer` (DER) and `.pem`
 - `signing/indoctrinatedrecluse-codesign.cer` (DER) and `.pem`
@@ -26,7 +28,7 @@ Private keys never leave the build machine's certificate store
 ## Verify a signature
 
 ```powershell
-Get-AuthenticodeSignature .\anuket.exe |
+Get-AuthenticodeSignature .\anuket.exe, .\anuket-v1.2.0-windows-x64-setup.exe |
     Format-List Status, StatusMessage, @{n='Subject';e={$_.SignerCertificate.Subject}},
                        @{n='Issuer';e={$_.SignerCertificate.Issuer}},
                        @{n='Thumbprint';e={$_.SignerCertificate.Thumbprint}}
@@ -46,7 +48,8 @@ Trusting the root CA is opt-in and per-user (no administrator required):
 Import-Certificate -FilePath .\signing\indoctrinatedrecluse-root-ca.cer -CertStoreLocation Cert:\CurrentUser\Root
 ```
 
-Afterwards `Get-AuthenticodeSignature .\anuket.exe` reports `Status : Valid`.
+Afterwards `Get-AuthenticodeSignature .\anuket.exe` reports `Status : Valid` (and
+the same for the installer executable).
 To remove the trust later:
 
 ```powershell
@@ -67,12 +70,13 @@ powershell -ExecutionPolicy Bypass -File scripts/new-signing-cert.ps1
 #    timestamping when online.
 powershell -ExecutionPolicy Bypass -File scripts/sign.ps1 -Path target\release\anuket.exe
 
-# 3. Build the portable package and self-sign it in one step.
+# 3. Build the portable package and installer, and self-sign both in one step.
 powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -Sign -Offline
 ```
 
 `scripts/build-portable.ps1 -Sign` creates the chain automatically when none
-exists (this is what `.github/workflows/release.yml` does on every tag push;
+exists and signs both `anuket.exe` and the compiled setup executable (this is
+what `.github/workflows/release.yml` does on every tag push;
 GitHub's runner starts with an empty store, so each CI release gets a fresh CA
 whose public certificate is shipped inside that release's `signing/` folder).
 If you want stable signatures across releases, export the certificate once and

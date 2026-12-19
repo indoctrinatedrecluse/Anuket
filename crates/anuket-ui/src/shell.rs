@@ -21,6 +21,7 @@ mod notifications;
 mod palette;
 mod palette_view;
 mod task_review;
+mod updater;
 mod widgets;
 
 use std::collections::HashSet;
@@ -37,7 +38,10 @@ use gpui::{
 };
 
 use crate::theme;
-use crate::{FunctionInfo, ShellController, Surface, UiModel, intelligence::functions_for_file};
+use crate::{
+    FunctionInfo, ShellController, Surface, UiModel, UpdateController, UpdateState,
+    intelligence::functions_for_file,
+};
 use widgets::{dot, mono_font, status_colors, surface_dot, truncate, ui_font};
 
 actions!(
@@ -106,6 +110,10 @@ pub(crate) struct Shell {
     pub(crate) show_notifications: bool,
     pub(crate) notification_filter: Option<NotificationCategory>,
     pub(crate) controller: Option<Arc<dyn ShellController>>,
+    pub(crate) update_controller: Option<Arc<dyn UpdateController>>,
+    pub(crate) updater_state: UpdateState,
+    pub(crate) show_updater: bool,
+    pub(crate) updater_quit_pending: bool,
     pub(crate) prompt_draft: String,
     pub(crate) prompt_focused: bool,
     pub(crate) agent_status: Option<String>,
@@ -118,6 +126,7 @@ impl Shell {
         cx: &mut Context<Self>,
         model: UiModel,
         controller: Option<Arc<dyn ShellController>>,
+        update_controller: Option<Arc<dyn UpdateController>>,
     ) -> Self {
         let selected_node = model.scan.selected_file.clone();
         let selected_functions = model.scan.selected_functions.clone();
@@ -154,6 +163,10 @@ impl Shell {
             show_notifications: false,
             notification_filter: None,
             controller,
+            update_controller,
+            updater_state: UpdateState::default(),
+            show_updater: false,
+            updater_quit_pending: false,
             prompt_draft: String::new(),
             prompt_focused: false,
             agent_status: None,
@@ -638,12 +651,13 @@ impl Shell {
     /// App-drawn titlebar shown in place of the native caption. It carries the
     /// Anuket mark, the window title and native drag / minimize / maximize /
     /// close hit-test regions (handled by the platform window).
-    fn render_titlebar(&self, window: &Window) -> Div {
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let maximized = window.is_maximized();
         let drag = div()
             .flex_1()
             .h_full()
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
@@ -702,6 +716,16 @@ impl Shell {
             .child(drag)
             .child(
                 div()
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pr_2()
+                    .child(self.render_updater_indicator(cx)),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -718,7 +742,7 @@ impl Shell {
             )
     }
 
-    fn render_status_bar(&self) -> Div {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> Div {
         let accent = theme::surface_accent(self.model.active);
         let scan = &self.model.scan;
         let mut left = div()
@@ -810,7 +834,8 @@ impl Shell {
                     } else {
                         "Ctrl+1..7 surfaces · Ctrl+Shift+P palette · Ctrl+B activity · Ctrl+M models · Ctrl+Shift+N notifications"
                     }),
-            );
+            )
+            .child(self.render_version_chip(cx));
 
         div()
             .h(px(26.))
@@ -909,6 +934,11 @@ impl Render for Shell {
                 }
                 if this.show_notifications && event.keystroke.key == "escape" {
                     this.show_notifications = false;
+                    cx.notify();
+                    return;
+                }
+                if this.show_updater && event.keystroke.key == "escape" {
+                    this.show_updater = false;
                     cx.notify();
                     return;
                 }
@@ -1034,7 +1064,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &PrevSurface, _window, cx| {
                 this.cycle_surface(-1, cx);
             }))
-            .child(self.render_titlebar(window))
+            .child(self.render_titlebar(window, cx))
             .child(self.render_top_bar(cx))
             .when_some(self.render_guardrail_banner(), |el, banner| {
                 el.child(banner)
@@ -1063,9 +1093,12 @@ impl Render for Shell {
                     }),
             )
             .when_some(self.render_agent_bar(cx), |el, bar| el.child(bar))
-            .child(self.render_status_bar())
+            .child(self.render_status_bar(cx))
             .when_some(self.render_notifications_drawer(cx), |el, drawer| {
                 el.child(drawer)
+            })
+            .when_some(self.render_updater_panel(cx), |el, panel| {
+                el.child(panel)
             })
             .when_some(self.render_palette(cx), |el, palette| {
                 el.child(palette)
@@ -1092,7 +1125,11 @@ impl gpui::AssetSource for AnuketAssets {
     }
 }
 
-pub fn run(model: UiModel, controller: Option<Arc<dyn ShellController>>) -> anyhow::Result<()> {
+pub fn run(
+    model: UiModel,
+    controller: Option<Arc<dyn ShellController>>,
+    update_controller: Option<Arc<dyn UpdateController>>,
+) -> anyhow::Result<()> {
     gpui_platform::application()
         .with_assets(AnuketAssets)
         .run(move |cx: &mut App| {
@@ -1138,7 +1175,9 @@ pub fn run(model: UiModel, controller: Option<Arc<dyn ShellController>>) -> anyh
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Shell::new(window, cx, model, controller)),
+            |window, cx| {
+                cx.new(|cx| Shell::new(window, cx, model, controller, update_controller))
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);

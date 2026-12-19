@@ -44,6 +44,7 @@
 
 mod controller;
 mod diagnostics;
+mod update_service;
 mod updater;
 mod viewmodel;
 
@@ -1697,7 +1698,8 @@ fn run_download_update(cli: &Cli, dir: &Path) -> Result<()> {
     };
     let download = updater::download_update(&check, &dir)?;
     println!(
-        "\nDownloaded {} ({} bytes) to {}",
+        "\nDownloaded {} {} ({} bytes) to {}",
+        download.kind.label(),
         download
             .path
             .file_name()
@@ -1715,9 +1717,25 @@ fn run_download_update(cli: &Cli, dir: &Path) -> Result<()> {
             "UNVERIFIED".to_string()
         }
     );
-    println!(
-        "To update: close Anuket, unzip the archive into a new folder (or over the current install) and replace anuket.exe."
-    );
+    match download.kind {
+        updater::UpdatePackageKind::Installer => {
+            if let Some(dir) = updater::installed_dir() {
+                println!(
+                    "To update: run the setup executable — it updates {} in place.",
+                    dir.display()
+                );
+            } else {
+                println!(
+                    "To update: run the setup executable and follow the installer wizard."
+                );
+            }
+        }
+        updater::UpdatePackageKind::Portable => {
+            println!(
+                "To update: close Anuket, unzip the archive into a new folder (or over the current install) and replace anuket.exe."
+            );
+        }
+    }
     Ok(())
 }
 
@@ -2513,7 +2531,15 @@ fn launch_ui(
         }
         None => None,
     };
-    if let Err(error) = anuket_ui::run_shell_with(model, controller) {
+    let update_controller: Option<std::sync::Arc<dyn anuket_ui::UpdateController>> =
+        match update_service::LiveUpdater::spawn(updater::release_api_url(None)) {
+            Ok(updater) => Some(updater),
+            Err(error) => {
+                tracing::warn!(%error, "failed to start the auto-updater worker; updates are disabled");
+                None
+            }
+        };
+    if let Err(error) = anuket_ui::run_shell_with(model, controller, update_controller) {
         // Open a fresh console if the desktop launch released the original one
         // so startup errors stay visible instead of vanishing.
         console_window::reclaim_if_released();

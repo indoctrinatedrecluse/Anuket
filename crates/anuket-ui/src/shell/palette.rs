@@ -707,6 +707,20 @@ impl Shell {
                 "alerts notifications read",
             ),
             command_entry(
+                "cmd:update-check",
+                "Check for Updates",
+                "Query GitHub releases for a newer Anuket build",
+                None,
+                "updater update upgrade version release check",
+            ),
+            command_entry(
+                "cmd:update-panel",
+                "Open Updater Panel",
+                "Show the auto-updater status and install a new release",
+                None,
+                "updater update upgrade release panel",
+            ),
+            command_entry(
                 "cmd:activity",
                 "Toggle Activity Panel",
                 "Show or hide the right-hand activity feed",
@@ -1331,6 +1345,12 @@ impl Shell {
                 let _ = self.model.notifications.save();
                 self.ide.status_flash = Some(format!("Marked {count} notification(s) read"));
                 cx.notify();
+            }
+            "update-check" => {
+                self.updater_check_now(cx);
+            }
+            "update-panel" => {
+                self.updater_open(cx);
             }
             "activity" => {
                 self.show_activity = !self.show_activity;
