@@ -13,12 +13,42 @@ use std::sync::{Mutex, MutexGuard};
 use anuket_events::{Event, EventKind};
 use anuket_models::{ChatMessage, Role, ToolCallRequest};
 use anyhow::{Context, Result};
-use refinery::embed_migrations;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-embed_migrations!("../../migrations");
+/// Embedded SQL migrations, normalized to LF line endings so refinery derives
+/// the same checksum regardless of the checkout's CRLF/LF line endings.
+mod migrations {
+    use refinery::{Migration, Runner};
+
+    fn migration(name: &str, sql: &str) -> Migration {
+        let sql = sql.replace("\r\n", "\n");
+        Migration::unapplied(name, &sql)
+            .unwrap_or_else(|error| panic!("invalid migration {name}: {error:?}"))
+    }
+
+    pub fn runner() -> Runner {
+        Runner::new(&[
+            migration(
+                "V1__init.sql",
+                include_str!("../../../migrations/V1__init.sql"),
+            ),
+            migration(
+                "V2__agent_hardening.sql",
+                include_str!("../../../migrations/V2__agent_hardening.sql"),
+            ),
+            migration(
+                "V3__runtime_safety.sql",
+                include_str!("../../../migrations/V3__runtime_safety.sql"),
+            ),
+        ])
+        // Windows builds that checked out migrations with CRLF recorded
+        // different checksums for the same SQL; tolerate that historical
+        // divergence instead of refusing to open an existing database.
+        .set_abort_divergent(false)
+    }
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()

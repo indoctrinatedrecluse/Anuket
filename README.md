@@ -222,7 +222,7 @@ flowchart LR
 
 ### Portable download
 
-Grab `anuket-v1.0.0-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). Unzip anywhere and run `anuket.exe` — no installer, no admin rights, no runtime dependencies. The archive contains the executable (icon and version metadata embedded), the icon assets, the license and changelog, and the demo workspace.
+Grab `anuket-v1.0.0-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license and changelog, and the demo workspace.
 
 ```powershell
 # Try the bundled demo workspace offline (deterministic agent, no API key):
@@ -236,7 +236,10 @@ Grab `anuket-v1.0.0-windows-x64-portable.zip` from [**Releases**](https://github
 Requirements: Rust (stable ≥ 1.100), Windows with the MSVC build tools, and `rc.exe` from the Windows SDK or Visual Studio (used to embed the icon resource).
 
 ```powershell
-# Run the shell
+# Open the desktop shell on the current directory
+cargo run -p anuket-app --features gpui-shell --
+
+# Run the demo workspace through the agent, then open the shell
 cargo run -p anuket-app --features gpui-shell -- --ui examples\demo-workspace --provider demo
 
 # Build the portable package under dist\

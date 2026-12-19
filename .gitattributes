@@ -1,0 +1,3 @@
+# SQL migrations are hashed by refinery; check them out with identical bytes
+# (LF) on every platform so the recorded checksums never diverge.
+migrations/*.sql text eol=lf

@@ -229,12 +229,13 @@ pub fn build_ui_model(
             .as_ref()
             .map(|task| task.title.clone())
             .unwrap_or_else(|| "Workspace session".to_string());
+        // A shell opened without any session yet is idle, not running.
         let task_status = view
             .task
             .as_ref()
             .map(|task| task.status.clone())
             .or_else(|| view.session.as_ref().map(|session| session.status.clone()))
-            .unwrap_or_else(|| "running".to_string());
+            .unwrap_or_else(|| "idle".to_string());
         tasks.insert(
             0,
             build_task_summary(

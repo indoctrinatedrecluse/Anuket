@@ -12,6 +12,7 @@
 //! presets require an explicit risk acknowledgement before first use.
 //!
 //! Examples:
+//!   anuket                          (opens the desktop shell on the current directory)
 //!   anuket --list-providers
 //!   anuket --list-subscriptions
 //!   anuket . --provider demo --auto-approve
@@ -91,6 +92,8 @@ fn print_help() {
     println!(
         concat!(
             "anuket [ROOT] [options]\n",
+            "\n",
+            "Run with no arguments (e.g. double-click anuket.exe) to open the desktop shell on the current directory.\n",
             "\n",
             "BYOK / local providers:\n",
             "  --provider <ID>              model provider (see --list-providers; default from anuket.toml or echo)\n",
@@ -945,6 +948,11 @@ async fn main() -> Result<()> {
         return Ok(());
     };
 
+    // Double-clicking the executable launches it with no arguments: open the
+    // desktop shell directly instead of running a one-shot headless echo task
+    // that exits before the console window can be read.
+    let desktop_launch = cfg!(feature = "gpui-shell") && std::env::args_os().len() <= 1;
+
     if cli.list_providers {
         print_providers();
         if !cli.list_subscriptions {
@@ -992,16 +1000,28 @@ async fn main() -> Result<()> {
     let events = EventBus::new(256);
     let mut core = AppCore::new(storage, events);
     core.open_project(Path::new(&cli.root))?;
-    println!(
-        "Opened project {:?} at {}",
-        core.project.as_ref().map(|p| p.name.clone()),
-        core.project
-            .as_ref()
-            .map(|p| p.root.display().to_string())
-            .unwrap_or_default()
-    );
+    if !desktop_launch {
+        println!(
+            "Opened project {:?} at {}",
+            core.project.as_ref().map(|p| p.name.clone()),
+            core.project
+                .as_ref()
+                .map(|p| p.root.display().to_string())
+                .unwrap_or_default()
+        );
+    }
     let live_logger = spawn_live_event_logger(&core.events);
     let cancel = CancellationToken::new();
+
+    // ---- Desktop shell launch (no arguments: e.g. double-clicking the exe) ----
+    if desktop_launch {
+        let (provider_label, model_label) = desktop_provider_labels(&cli);
+        let view = latest_session_view(&core);
+        console_window::release_if_exclusive();
+        launch_ui(&core, &view, &provider_label, &model_label, false);
+        drop(live_logger);
+        return Ok(());
+    }
 
     let LoadedConfig {
         provider: provider_config,
@@ -1323,7 +1343,7 @@ fn launch_ui(
         .iter()
         .find(|message| format!("{:?}", message.role) == "User")
         .map(|message| message.content.clone())
-        .unwrap_or_else(|| "Inspect the workspace.".to_string());
+        .unwrap_or_default();
     let model = viewmodel::build_ui_model(
         core,
         view,
@@ -1333,6 +1353,114 @@ fn launch_ui(
         recovered,
     );
     if let Err(error) = anuket_ui::run_shell(model) {
+        // Open a fresh console if the desktop launch released the original one
+        // so startup errors stay visible instead of vanishing.
+        console_window::reclaim_if_released();
         eprintln!("UI shell unavailable: {error:#}");
     }
+}
+
+/// Provider/model labels shown by the desktop shell when launched without
+/// running a task. Falls back to the built-in defaults when `anuket.toml` is
+/// missing or invalid so the window still opens.
+fn desktop_provider_labels(cli: &Cli) -> (String, String) {
+    match load_config(cli) {
+        Ok(loaded) => match loaded.subscription_kind {
+            Some(kind) => (
+                format!("subscription:{}", kind.as_str()),
+                kind.preset().label.to_string(),
+            ),
+            None => (
+                loaded.provider.kind.as_str().to_string(),
+                loaded.provider.effective_model(),
+            ),
+        },
+        Err(error) => {
+            tracing::warn!(%error, "failed to load config for the desktop shell; using defaults");
+            let fallback = ProviderConfig::default();
+            (fallback.kind.as_str().to_string(), fallback.effective_model())
+        }
+    }
+}
+
+/// Rehydrate the newest persisted session of the open project so the desktop
+/// shell resumes where the last run left off; returns an empty view when the
+/// project has no sessions yet.
+fn latest_session_view(core: &AppCore) -> SessionView {
+    let Some(project_id) = core.project.as_ref().map(|project| project.id) else {
+        return SessionView::default();
+    };
+    let session_id = (|| -> Option<Uuid> {
+        let tasks = core.storage.list_tasks().ok()?;
+        let task_ids: Vec<Uuid> = tasks
+            .into_iter()
+            .filter(|task| task.project_id == project_id || task.project_id.is_nil())
+            .map(|task| task.id)
+            .collect();
+        let sessions = core.storage.list_sessions().ok()?;
+        sessions
+            .into_iter()
+            .filter(|session| {
+                session
+                    .task_id
+                    .map(|task_id| task_ids.contains(&task_id))
+                    .unwrap_or(false)
+            })
+            .max_by_key(|session| session.created_at_ms)
+            .map(|session| session.id)
+    })();
+    match session_id.map(|id| core.recover_session(id)) {
+        Some(Ok(view)) => view,
+        Some(Err(error)) => {
+            tracing::warn!(%error, "failed to restore the latest session; opening an empty shell");
+            SessionView::default()
+        }
+        None => SessionView::default(),
+    }
+}
+
+/// Windows console management for launching the GUI from a console-subsystem
+/// executable.
+#[cfg(windows)]
+mod console_window {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+        fn FreeConsole() -> i32;
+        fn AllocConsole() -> i32;
+    }
+
+    /// Release the console only when this process is its sole client — i.e. the
+    /// console was created just for this launch (double-clicking the exe).
+    /// Detaching closes that window reliably under both conhost and Windows
+    /// Terminal, while a console shared with an existing terminal is untouched.
+    pub fn release_if_exclusive() {
+        let mut pids = [0u32; 2];
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        if count != 1 {
+            return;
+        }
+        if unsafe { FreeConsole() } != 0 {
+            RELEASED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Open a fresh console if the shell failed to start after the original
+    /// console was released.
+    pub fn reclaim_if_released() {
+        if !RELEASED.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        unsafe { AllocConsole() };
+    }
+}
+
+#[cfg(not(windows))]
+mod console_window {
+    pub fn release_if_exclusive() {}
+    pub fn reclaim_if_released() {}
 }

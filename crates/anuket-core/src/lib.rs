@@ -49,6 +49,25 @@ pub struct SessionView {
     pub combined_diff: String,
 }
 
+impl Default for SessionView {
+    /// Empty view used when the desktop shell opens without a persisted session.
+    fn default() -> Self {
+        Self {
+            session: None,
+            task: None,
+            events: Vec::new(),
+            messages: Vec::new(),
+            pending_approval: None,
+            workspace_changes: Vec::new(),
+            tool_executions: Vec::new(),
+            usage: UsageSummary::default(),
+            compactions: Vec::new(),
+            run_review: None,
+            combined_diff: String::new(),
+        }
+    }
+}
+
 pub struct AppCore {
     pub storage: Arc<Storage>,
     pub events: Arc<EventBus>,
