@@ -12,6 +12,7 @@ anuket-events.workspace = true
 anuket-git.workspace = true
 anuket-interop.workspace = true
 anuket-models.workspace = true
+anuket-platform.workspace = true
 anuket-policy.workspace = true
 anuket-project.workspace = true
 anuket-storage.workspace = true

@@ -202,6 +202,7 @@ dependencies = [
  "anuket-git",
  "anuket-interop",
  "anuket-models",
+ "anuket-platform",
  "anuket-policy",
  "anuket-project",
  "anuket-storage",
@@ -294,7 +295,9 @@ dependencies = [
 name = "anuket-platform"
 version = "1.0.1"
 dependencies = [
+ "anyhow",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -333,6 +336,7 @@ name = "anuket-terminal"
 version = "1.0.1"
 dependencies = [
  "alacritty_terminal",
+ "anuket-platform",
  "anyhow",
  "portable-pty",
  "serde",
@@ -347,6 +351,7 @@ dependencies = [
  "anuket-editor",
  "anuket-git",
  "anuket-models",
+ "anuket-platform",
  "anuket-policy",
  "anuket-terminal",
  "anuket-workspace",

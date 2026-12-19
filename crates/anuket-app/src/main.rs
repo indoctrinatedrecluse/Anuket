@@ -29,6 +29,8 @@
 //!   anuket . --mcp-list
 //!   anuket . --browser-check
 //!   anuket . --browser-screenshot http://localhost:3000 --browser-output shot.png
+//!   anuket . --sandbox --auto-approve --provider demo
+//!   anuket . --sandbox-check
 
 mod controller;
 mod viewmodel;
@@ -101,6 +103,10 @@ struct Cli {
     browser_screenshot: Option<String>,
     browser_output: Option<PathBuf>,
     browser_size: Option<String>,
+    sandbox: bool,
+    sandbox_network: bool,
+    sandbox_max_processes: Option<u32>,
+    sandbox_check: bool,
     // Usage-safety guardrail overrides (apply to whichever path is active).
     rate_limit_rpm: Option<u32>,
     max_model_calls: Option<u32>,
@@ -167,6 +173,12 @@ fn print_help() {
             "  --browser-screenshot <URL>   capture a headless browser screenshot of URL\n",
             "  --browser-output <FILE>      screenshot output path (default anuket-screenshot.png)\n",
             "  --browser-size <WxH>         screenshot viewport (default 1280x800)\n",
+            "\n",
+            "OS sandbox (agent shell commands):\n",
+            "  --sandbox                    confine agent run_command tool calls with the OS sandbox\n",
+            "  --sandbox-network            allow network access inside the sandbox (default denied)\n",
+            "  --sandbox-max-processes <N>  process limit for sandboxed commands (default 64)\n",
+            "  --sandbox-check              probe sandbox capabilities and run a confined self-test\n",
             "\n",
             "Usage-safety guardrails (override [provider]/[subscription] config):\n",
             "  --rate-limit-rpm <N>         client-side model request pacing (0 disables)\n",
@@ -368,6 +380,10 @@ fn parse_cli() -> Result<Option<Cli>> {
         browser_screenshot: None,
         browser_output: None,
         browser_size: None,
+        sandbox: false,
+        sandbox_network: false,
+        sandbox_max_processes: None,
+        sandbox_check: false,
         rate_limit_rpm: None,
         max_model_calls: None,
         max_tool_calls: None,
@@ -496,6 +512,17 @@ fn parse_cli() -> Result<Option<Cli>> {
             "--browser-size" => {
                 cli.browser_size = Some(args.next().context("--browser-size requires <WxH>")?)
             }
+            "--sandbox" => cli.sandbox = true,
+            "--sandbox-network" => cli.sandbox_network = true,
+            "--sandbox-max-processes" => {
+                cli.sandbox_max_processes = Some(
+                    args.next()
+                        .context("--sandbox-max-processes requires a number")?
+                        .parse()
+                        .context("invalid --sandbox-max-processes")?,
+                )
+            }
+            "--sandbox-check" => cli.sandbox_check = true,
             "--rate-limit-rpm" => {
                 cli.rate_limit_rpm = Some(
                     args.next()
@@ -1358,8 +1385,87 @@ fn parse_browser_size(value: &str) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+fn build_sandbox_policy(cli: &Cli, root: &Path) -> anuket_platform::sandbox::SandboxPolicy {
+    let mut policy = anuket_platform::sandbox::SandboxPolicy::workspace(root);
+    policy.allow_network = cli.sandbox_network;
+    if let Some(max) = cli.sandbox_max_processes {
+        policy.max_processes = Some(max);
+    }
+    policy
+}
+
+fn run_sandbox_check(cli: &Cli) -> Result<()> {
+    let capabilities = anuket_platform::detect();
+    println!("OS sandbox capabilities:");
+    println!("  os: {}", capabilities.os);
+    println!(
+        "  job objects: {}",
+        if capabilities.job_objects { "yes" } else { "no" }
+    );
+    println!(
+        "  restricted tokens: {}",
+        if capabilities.restricted_tokens {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    match capabilities.landlock_abi {
+        Some(abi) => println!("  landlock: yes (abi {abi})"),
+        None => println!("  landlock: no"),
+    }
+    println!(
+        "  seatbelt: {}",
+        if capabilities.seatbelt { "yes" } else { "no" }
+    );
+    println!(
+        "  wasm: {} (optional in-process backend)",
+        if capabilities.wasm { "yes" } else { "no" }
+    );
+    println!("  active backend: {}", capabilities.active_backend);
+    if capabilities.active_backend == "unsupported" {
+        anyhow::bail!("no OS sandbox backend is available on this platform");
+    }
+    let policy = build_sandbox_policy(cli, &cli.root);
+    let report = anuket_platform::sandbox::self_test(&policy)
+        .with_context(|| format!("running sandbox self-test with {}", capabilities.active_backend))?;
+    let stdout = report.stdout.trim();
+    if report.success {
+        println!(
+            "Self-test: ok via {} (exit {}, output {:?})",
+            report.backend,
+            report.exit_code.unwrap_or(-1),
+            stdout
+        );
+        println!(
+            "Policy: network {}, max processes {}",
+            if policy.allow_network { "allowed" } else { "denied" },
+            policy
+                .max_processes
+                .map(|max| max.to_string())
+                .unwrap_or_else(|| "unlimited".to_string())
+        );
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "sandbox self-test failed via {} (exit {:?}): stdout={:?} stderr={:?}",
+            report.backend,
+            report.exit_code,
+            report.stdout.trim(),
+            report.stderr.trim()
+        )
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Sandbox helper re-exec: when the OS sandbox launches this executable as
+    // its confined launcher, run the helper and exit before any normal setup
+    // (no tracing output, no argument parsing).
+    if let Some(spec_path) = anuket_platform::sandbox::helper_request_from_args() {
+        std::process::exit(anuket_platform::sandbox::helper_main(&spec_path));
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
@@ -1457,9 +1563,21 @@ async fn main() -> Result<()> {
             "--acp-serve cannot be combined with --tasks, --verify, --fix, --recover, --session or --ui"
         );
     }
+    if (cli.sandbox_network || cli.sandbox_max_processes.is_some())
+        && !cli.sandbox
+        && !cli.sandbox_check
+    {
+        anyhow::bail!("--sandbox-network/--sandbox-max-processes require --sandbox or --sandbox-check");
+    }
 
     let sandbox = anuket_platform::detect();
-    tracing::info!(os = %sandbox.os, wasm = sandbox.wasm, "anuket POC");
+    tracing::info!(os = %sandbox.os, backend = %sandbox.active_backend, wasm = sandbox.wasm, "anuket POC");
+
+    // ---- OS sandbox: capability probe + confined self-test ----
+    if cli.sandbox_check {
+        run_sandbox_check(&cli)?;
+        return Ok(());
+    }
 
     // ---- Interop: MCP client and browser automation hooks ----
     if cli.mcp_list || cli.mcp_call.is_some() {
@@ -1475,7 +1593,10 @@ async fn main() -> Result<()> {
     let storage = Storage::open(&db_path)?;
     let events = EventBus::new(256);
     let mut core = AppCore::new(storage, events);
-    core.open_project(Path::new(&cli.root))?;
+    let sandbox_policy = cli
+        .sandbox
+        .then(|| build_sandbox_policy(&cli, &cli.root));
+    core.open_project_with_sandbox(Path::new(&cli.root), sandbox_policy.clone())?;
     if !desktop_launch && !cli.acp_serve {
         println!(
             "Opened project {:?} at {}",
@@ -1485,6 +1606,19 @@ async fn main() -> Result<()> {
                 .map(|p| p.root.display().to_string())
                 .unwrap_or_default()
         );
+    }
+    if let Some(policy) = &sandbox_policy {
+        if !desktop_launch && !cli.acp_serve {
+            println!(
+                "OS sandbox: enabled for agent commands ({}, network {})",
+                anuket_platform::sandbox::active_backend(),
+                if policy.allow_network {
+                    "allowed"
+                } else {
+                    "denied"
+                }
+            );
+        }
     }
     // ACP serves JSON-RPC on stdout: keep stdout free of event logs.
     let live_logger = (!cli.acp_serve).then(|| spawn_live_event_logger(&core.events));

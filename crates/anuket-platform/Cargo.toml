@@ -5,5 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "anuket-sandbox-helper"
+path = "src/bin/anuket-sandbox-helper.rs"
+
 [dependencies]
+anyhow.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,35 +1,13 @@
-//! Platform / OS adapter surface (§19.13).
+//! Platform capabilities and OS sandbox adapters (§19.13).
 //!
-//! POC stub: reports which sandbox backends are available. Concrete adapters
-//! (`object-safety` on Windows, `landlock`+`seccomp` on Linux, Seatbelt on
-//! macOS, `wasmtime`/Spin cross-platform) are wired in spike #4 and later.
+//! `detect()` reports which confinement backends are actually usable on this
+//! host; the `sandbox` module turns a `SandboxPolicy` into a concrete confined
+//! launch for child process trees (Windows job objects + restricted token,
+//! Linux Landlock, macOS Seatbelt).
 
-use serde::{Deserialize, Serialize};
+pub mod sandbox;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SandboxCapabilities {
-    pub os: String,
-    pub restricted_tokens: bool,
-    pub landlock: bool,
-    pub seatbelt: bool,
-    pub wasm: bool,
-}
-
-pub fn detect() -> SandboxCapabilities {
-    let os = if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "unknown"
-    };
-    SandboxCapabilities {
-        os: os.to_string(),
-        restricted_tokens: cfg!(target_os = "windows"),
-        landlock: cfg!(target_os = "linux"),
-        seatbelt: cfg!(target_os = "macos"),
-        wasm: true,
-    }
-}
+pub use sandbox::{
+    SandboxBackend, SandboxCapabilities, SandboxPlan, SandboxPolicy, SandboxSelfTest, SandboxSpec,
+    detect,
+};

@@ -299,6 +299,36 @@ cargo run -p anuket-app -- examples/demo-workspace `
   --provider demo --prompt "follow-up question" --session <SESSION_UUID>
 ```
 
+### 9. OS sandbox (`--sandbox`)
+
+Agent `run_command` tool calls can run inside an OS-level sandbox. The
+confinement is implemented per platform: on Windows a job object (process,
+memory and CPU limits, UI restrictions, kill-on-close so timeouts reap the
+whole process tree) plus a restricted token with privileges stripped; on
+Linux Landlock filesystem/network rules applied before exec; on macOS a
+deny-by-default Seatbelt `sandbox-exec` profile. Sandboxed children also lose
+credential-looking environment variables (`*_API_KEY`, `*_TOKEN`,
+`*_SECRET`, `*_PASSWORD`, …) and network access is denied unless enabled.
+
+```powershell
+# Probe capabilities and run a confined self-test
+cargo run -p anuket-app -- --sandbox-check
+
+# Run the demo task with agent shell commands confined
+cargo run -p anuket-app -- examples/demo-workspace `
+  --provider demo --auto-approve --sandbox `
+  --prompt "Add a health-check note and verify the workspace"
+
+# Allow network and raise/lower the process cap
+cargo run -p anuket-app -- examples/demo-workspace --provider demo --auto-approve `
+  --sandbox --sandbox-network --sandbox-max-processes 16
+```
+
+On Windows the helper logic lives inside `anuket` itself (re-executed as
+`anuket --sandbox-helper <spec>`), so the packaged single executable works
+without shipping extra files; the `anuket-sandbox-helper` binary is built for
+tests and can also be shipped next to the executable.
+
 ## Provider config
 
 `examples/demo-workspace/anuket.toml`:

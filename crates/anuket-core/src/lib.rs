@@ -107,6 +107,16 @@ impl AppCore {
 
     /// Open a real repository: project + main workspace + git + tools.
     pub fn open_project(&mut self, root: &Path) -> anyhow::Result<()> {
+        self.open_project_with_sandbox(root, None)
+    }
+
+    /// Like [`AppCore::open_project`], optionally confining agent `run_command`
+    /// tool executions to the given OS sandbox policy.
+    pub fn open_project_with_sandbox(
+        &mut self,
+        root: &Path,
+        sandbox: Option<anuket_platform::sandbox::SandboxPolicy>,
+    ) -> anyhow::Result<()> {
         let mut project = Project::open(root)?;
         let root_str = project.root.to_string_lossy().into_owned();
         // Reuse persisted ids for a previously opened root so tasks and
@@ -123,7 +133,8 @@ impl AppCore {
             self.policy.clone(),
             self.editor.clone(),
             git,
-        );
+        )
+        .with_sandbox(sandbox);
         let workspace_id = project.main_workspace.id;
         let profile = format!("{:?}", project.main_workspace.permission_profile).to_lowercase();
 

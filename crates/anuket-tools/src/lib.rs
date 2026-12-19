@@ -412,6 +412,8 @@ pub struct ToolExecutor {
     pub editor: DocumentService,
     pub git: GitService,
     pub supervisor: ProcessSupervisor,
+    /// Optional OS sandbox applied to `run_command` tool executions.
+    pub sandbox: Option<anuket_platform::sandbox::SandboxPolicy>,
 }
 
 impl ToolExecutor {
@@ -427,7 +429,17 @@ impl ToolExecutor {
             editor,
             git,
             supervisor: ProcessSupervisor,
+            sandbox: None,
         }
+    }
+
+    /// Enable OS-level sandboxing for `run_command` tool executions.
+    pub fn with_sandbox(
+        mut self,
+        sandbox: Option<anuket_platform::sandbox::SandboxPolicy>,
+    ) -> Self {
+        self.sandbox = sandbox;
+        self
     }
 
     /// Policy-gated execution: Deny -> refused, RequireApproval -> returns
@@ -519,8 +531,16 @@ impl ToolExecutor {
             ToolCall::GetEditorContext => self.editor_context_summary(),
             ToolCall::RunCommand { program, args } => {
                 let cwd = self.workspace.root.clone();
-                let out =
-                    ProcessSupervisor::run_cancellable(&cwd, program, args, 120, cancel).await?;
+                let out = match &self.sandbox {
+                    Some(sandbox) => {
+                        ProcessSupervisor::run_sandboxed(&cwd, program, args, 120, cancel, sandbox)
+                            .await?
+                    }
+                    None => {
+                        ProcessSupervisor::run_cancellable(&cwd, program, args, 120, cancel)
+                            .await?
+                    }
+                };
                 let ok = !out.timed_out && !out.cancelled;
                 let formatted = format!(
                     "exit={} timed_out={} cancelled={}\n--stdout--\n{}--stderr--\n{}",
