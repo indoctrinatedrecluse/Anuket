@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anuket_core::{AppCore, SessionView};
 use anuket_events::{Event, EventKind};
@@ -1270,6 +1272,36 @@ fn read_git_branch(root: &Path) -> String {
 // Phase 2: shared IDE state (context handoff, notifications, diagnostics, SDK)
 // ---------------------------------------------------------------------------
 
+/// How long a probed SDK snapshot is reused before PATH is scanned again.
+const SDK_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Cached SDK snapshot for `root`.
+///
+/// `sdk::detect` launches version probes for every toolchain on PATH, so the
+/// shell must not re-run it on every view-model refresh (the controller
+/// republishes the model every 350 ms while a run is active). The IDE shell
+/// keeps its explicit "redetect SDK" action for an on-demand fresh scan.
+fn cached_sdk(root: &Path) -> SdkSnapshot {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, SdkSnapshot)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, snapshot)) = guard.get(root) {
+            if at.elapsed() < SDK_CACHE_TTL {
+                return snapshot.clone();
+            }
+        }
+    }
+    let snapshot = detect_sdk(root);
+    if let Ok(mut guard) = cache.lock() {
+        // Keep the cache bounded when many temporary roots are opened.
+        if guard.len() >= 16 {
+            guard.retain(|_, (at, _)| at.elapsed() < SDK_CACHE_TTL);
+        }
+        guard.insert(root.to_path_buf(), (Instant::now(), snapshot.clone()));
+    }
+    snapshot
+}
+
 /// Populate the shared IDE state (context handoff, notifications, extension
 /// catalog, SDK snapshot and IDE focus plan) on top of the session projection.
 fn wire_ide_state(
@@ -1280,7 +1312,7 @@ fn wire_ide_state(
     model_label: &str,
 ) {
     let extensions = ExtensionManager::load(root);
-    let sdk = detect_sdk(root);
+    let sdk = cached_sdk(root);
 
     let mut handoff = ContextHandoff::load(root);
     handoff.set_surface(model.active.slug());
