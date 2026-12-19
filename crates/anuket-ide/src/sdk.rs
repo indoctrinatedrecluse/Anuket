@@ -343,7 +343,7 @@ fn version_of(path: &Path, args: &[&str]) -> String {
 }
 
 /// Maximum number of version probes that run concurrently during `detect`.
-const PROBE_WORKERS: usize = 8;
+const PROBE_WORKERS: usize = 12;
 
 /// Probe PATH for every known tool and read manifests/frameworks from `root`.
 ///

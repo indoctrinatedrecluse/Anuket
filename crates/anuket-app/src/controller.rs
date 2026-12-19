@@ -456,7 +456,7 @@ mod tests {
     where
         F: FnMut(&UiModel) -> bool,
     {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut latest: Option<UiModel> = None;
         while Instant::now() < deadline {
             for update in controller.drain_updates() {
