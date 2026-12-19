@@ -13,7 +13,7 @@
   <a href="https://github.com/indoctrinatedrecluse/Anuket/actions/workflows/ci.yml"><img src="https://github.com/indoctrinatedrecluse/Anuket/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/indoctrinatedrecluse/Anuket/releases"><img src="https://img.shields.io/github/v/release/indoctrinatedrecluse/Anuket?color=7c5cff&label=release" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/rust-1.100%2B%20%C2%B7%20edition%202024-f74c00.svg" alt="Rust 1.100+ edition 2024" />
-  <img src="https://img.shields.io/badge/platform-Windows%20installer%20%C2%B7%20portable-22d3ee.svg" alt="Windows installer and portable" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-22d3ee.svg" alt="Windows, Linux and macOS" />
   <img src="https://img.shields.io/badge/UI-GPUI%200.3-22d3ee.svg" alt="GPUI 0.3" />
 </p>
 
@@ -41,7 +41,7 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 | Layer | Choice |
 | :--- | :--- |
 | **Language** | Rust 2024 edition · MSRV 1.100 · 17-crate workspace (≈68k lines) |
-| **Desktop shell** | [GPUI](https://gpui.rs) `0.3` + `gpui_platform` (GPU-rendered native Windows window, custom app-drawn titlebar) with an own widget/token layer — no third-party GPUI kit |
+| **Desktop shell** | [GPUI](https://gpui.rs) `0.3` + `gpui_platform` (GPU-rendered native window on Windows, Linux X11/Wayland and macOS, custom app-drawn titlebar) with an own widget/token layer — no third-party GPUI kit |
 | **Agent runtime** | First-party plan/act loop in `anuket-agent` — state machine, tool dispatch, approval gate, cancellation, event emission (`codex-rs` studied as reference, not vendored) |
 | **Orchestration** | `anuket-core::scheduler` — dependency / priority / concurrency graph, one Git worktree and branch per parallel task |
 | **Verification** | `anuket-core::verification` — test-runner detection for 16+ ecosystems, result parsing, verify → fix → re-verify loop |
@@ -57,7 +57,7 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 | **Interop** | Own newline-delimited JSON-RPC 2.0 in `anuket-interop` / `anuket-core::acp`: **MCP** stdio client, **ACP** server, Playwright/headless-browser hooks (no protocol SDK crates) |
 | **HTTP client** | `reqwest` (rustls) for API requests, remote providers and the self-updater |
 | **Updates & diagnostics** | Built-in GitHub release checker + checksum-verified downloader (`sha2`, `reqwest`) · rolling log files · panic crash reports · redacted diagnostic bundles |
-| **Packaging** | Inno Setup 6 Windows installer + portable zip, both self-signed · generated Scoop/winget manifests published as release assets |
+| **Packaging** | Windows: Inno Setup 6 installer + portable zip, both self-signed, plus generated Scoop/winget manifests · Linux and macOS: portable `tar.gz` (x64 + arm64, macOS ad-hoc signed `Anuket.app`) · all published on GitHub Releases with `SHA256SUMS.txt` |
 | **UI** | `anuket-ui`: GPUI-independent view model + `gpui-shell` feature for the rendered shell · dark *Oboro* theme (violet `#7c5cff`, cyan, orange) |
 
 Feature flags: `gpui-shell` (GPUI renderer), `rig` (remote model adapters), `pty` (interactive terminal), `libgit2` (in-process Git reads), `keyring-store` (OS keychain), `native-editor` (cosmic-text + tree-sitter). `rig`, `native-editor`, `keyring-store` and `pty` are already enabled through the binary crate, the release build adds `--features gpui-shell`, and `libgit2` stays opt-in — the shipped executable carries no libgit2 dependency.
@@ -117,7 +117,7 @@ flowchart TB
 
     CLIENT["Zed / any ACP client"] --> ACPS
     INTEROP -->|stdio| MCPS["MCP servers"]
-    PLAT --> GH["GitHub Releases\nsetup · zip · SHA256SUMS.txt"]
+    PLAT --> GH["GitHub Releases\nsetup · zip · tar.gz · SHA256SUMS.txt"]
 ```
 
 ```mermaid
@@ -274,7 +274,7 @@ flowchart LR
 - **Activity panel** (`Ctrl+B`) — the append-only event stream rebuilt from the local store.
 
 **Production hardening**
-- **In-app updater** — a titlebar indicator, clickable status-bar version chip and Oboro-styled update panel check the latest GitHub release, show release notes and download progress, verify the package against `SHA256SUMS.txt` and install the verified Windows setup in place (silently when running from an installed copy, via the wizard for portable copies). The CLI mirrors this with `anuket --check-update` and `anuket --download-update <DIR>`.
+- **In-app updater** — a titlebar indicator, clickable status-bar version chip and Oboro-styled update panel check the latest GitHub release, show release notes and download progress, verify the package against `SHA256SUMS.txt` and install the verified Windows setup in place (silently when running from an installed copy, via the wizard for portable copies). On Linux and macOS it verifies and downloads the portable `tar.gz` and reports where it was saved. The CLI mirrors this with `anuket --check-update` and `anuket --download-update <DIR>`.
 - **Crash reports & rolling logs** — tracing output is teed to stderr and a size-bounded `anuket.log`; a panic writes `crash-<time>-<pid>.txt` with backtrace and recent log tail.
 - **Diagnostic bundles** — `anuket --diagnostics` / `--export-logs <FILE>` render version, paths, sandbox capabilities, recent crashes and logs with secret-looking configuration values redacted.
 
@@ -284,11 +284,25 @@ flowchart LR
 
 ### Windows installer
 
-Grab `anuket-v1.2.0-windows-x64-setup.exe` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). The per-user setup (no admin rights) lets you pick a custom install directory on first run, create Desktop and Start Menu shortcuts, optionally pin Anuket to the taskbar (unchecked by default), and launch it after installation. It shares the Anuket application icon and registers standard Control Panel (Apps & features) uninstall entries. When a newer release is published, the in-app updater downloads the signed setup, verifies its SHA-256 and runs it silently into the same directory.
+Grab `anuket-v1.2.1-windows-x64-setup.exe` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). The per-user setup (no admin rights) lets you pick a custom install directory on first run, create Desktop and Start Menu shortcuts, optionally pin Anuket to the taskbar (unchecked by default), and launch it after installation. It shares the Anuket application icon and registers standard Control Panel (Apps & features) uninstall entries. When a newer release is published, the in-app updater downloads the signed setup, verifies its SHA-256 and runs it silently into the same directory.
 
-### Portable download
+### Portable downloads
 
-Grab `anuket-v1.2.0-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases) — or install it with [Scoop or winget](packaging/README.md). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license, changelog and troubleshooting guide, and the demo workspace.
+Releases ship a self-contained archive for every supported platform:
+
+| Platform | Asset |
+| :--- | :--- |
+| Windows x64 | `anuket-v1.2.1-windows-x64-portable.zip` — or install it with [Scoop or winget](packaging/README.md) |
+| Linux x64 / arm64 | `anuket-v1.2.1-linux-x64-portable.tar.gz` · `anuket-v1.2.1-linux-arm64-portable.tar.gz` |
+| macOS arm64 / x64 | `anuket-v1.2.1-macos-arm64-portable.tar.gz` · `anuket-v1.2.1-macos-x64-portable.tar.gz` |
+
+On Windows, unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs.
+
+On Linux, unpack the tarball and run `./anuket`. The desktop shell needs an X11 or Wayland session and the usual desktop libraries (fontconfig, FreeType, xkbcommon and Wayland/X11 client libraries — the same ones installed in CI).
+
+On macOS, unpack the tarball and open `Anuket.app` or run `./anuket` from the folder. The bundle is ad-hoc signed so the Apple Silicon executable launches without a developer certificate; first launch of a downloaded copy may still need right-click → Open (or `xattr -dr com.apple.quarantine Anuket.app`).
+
+Every archive contains the executable (icon and version metadata embedded), the icon assets, the license, changelog and troubleshooting guide, and the demo workspace.
 
 ```powershell
 # Try the bundled demo workspace offline (deterministic agent, no API key):
@@ -299,7 +313,7 @@ Grab `anuket-v1.2.0-windows-x64-portable.zip` from [**Releases**](https://github
 
 ### Build from source
 
-Requirements: Rust (stable ≥ 1.100), Windows with the MSVC build tools, and `rc.exe` from the Windows SDK or Visual Studio (used to embed the icon resource).
+Requirements: Rust (stable ≥ 1.100). Windows builds also need the MSVC build tools and `rc.exe` from the Windows SDK or Visual Studio (used to embed the icon resource); Linux builds need `pkg-config`, OpenSSL headers, fontconfig/FreeType and the Wayland/X11/xkbcommon development packages (see `.github/workflows/ci.yml` for the exact apt list); macOS builds use the system toolchain and `sips`/`iconutil` for the bundle icon.
 
 ```powershell
 # Open the desktop shell on the current directory
@@ -313,7 +327,14 @@ cargo run -p anuket-app --features gpui-shell -- --ui examples\demo-workspace --
 powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
 ```
 
-Pushing a version tag (`v1.2.0`, …) triggers the [release workflow](.github/workflows/release.yml), which builds on `windows-latest`, compiles the Inno Setup installer, self-signs both `anuket.exe` and the setup with the indoctrinatedrecluse CA, generates the Scoop/winget manifests and publishes the zip, installer, checksums and manifests to the GitHub release.
+On Linux and macOS, `scripts/build-portable.sh` builds the release binary and stages the portable tar.gz (with the ad-hoc signed `Anuket.app` on macOS):
+
+```bash
+./scripts/build-portable.sh               # full build + package
+./scripts/build-portable.sh --skip-build  # package an existing release build
+```
+
+Pushing a version tag (`v1.2.1`, …) triggers the [release workflow](.github/workflows/release.yml), which builds on `windows-latest` (x64, Inno Setup installer, self-signed `anuket.exe` + setup, Scoop/winget manifests), `ubuntu-latest` + `ubuntu-24.04-arm` (x64/arm64 tar.gz) and `macos-latest` + `macos-15-intel` (arm64/x64 tar.gz). A final job verifies every platform's `SHA256SUMS.txt`, writes a combined checksum manifest and publishes all archives, installers and manifests to the GitHub release. Signing is Windows-only; the macOS bundle only carries an ad-hoc signature.
 
 ### Using real models
 
@@ -376,12 +397,12 @@ See [`examples/README.md`](examples/README.md) for the walkthrough of each workf
 ```powershell
 anuket --version                       # print the running build version
 anuket --check-update                  # compare with the latest GitHub release
-anuket --download-update .\downloads   # fetch the installer (or portable zip), verifying SHA-256
+anuket --download-update .\downloads   # fetch the installer (Windows) or platform archive, verifying SHA-256
 anuket --diagnostics                   # print a redacted diagnostic report
 anuket . --export-logs bundle.txt      # write the report to a file to attach to a bug report
 ```
 
-Inside the desktop shell the updater runs automatically on launch: the titlebar indicator (or the version chip in the status bar) opens the Anuket Updater panel, where **Download & install** fetches the signed Windows setup, checks it against `SHA256SUMS.txt` and updates an installed copy in place (portable copies open the setup wizard). Logs are written to `%LOCALAPPDATA%\anuket\logs\anuket.log` (override with `ANUKET_LOG_DIR`), rotated to `anuket.log.1` at 2 MiB. Crashes leave a `crash-<time>-<pid>.txt` report beside the log. `--download-update` stages the download as `<name>.part`, checks it against the release's `SHA256SUMS.txt`, and only then renames it into place. See [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for the full guide, including self-signed certificate trust and Scoop/winget installs.
+Inside the desktop shell the updater runs automatically on launch: the titlebar indicator (or the version chip in the status bar) opens the Anuket Updater panel, where **Download & install** fetches the signed Windows setup, checks it against `SHA256SUMS.txt` and updates an installed copy in place (portable copies open the setup wizard); on Linux and macOS it downloads and verifies the platform's portable `tar.gz` and shows where it was saved. Logs are written to `%LOCALAPPDATA%\anuket\logs\anuket.log` on Windows, `~/Library/Logs/anuket` on macOS and `$XDG_STATE_HOME/anuket/logs` (default `~/.local/state/anuket/logs`) on Linux — override with `ANUKET_LOG_DIR` — and rotated to `anuket.log.1` at 2 MiB. Crashes leave a `crash-<time>-<pid>.txt` report beside the log. `--download-update` stages the download as `<name>.part`, checks it against the release's `SHA256SUMS.txt`, and only then renames it into place. See [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for the full guide, including self-signed certificate trust and Scoop/winget installs.
 
 ---
 
@@ -425,12 +446,12 @@ Anuket/
 │  ├─ anuket-ide/        # language registry, LSP client, diagnostics, completions, extensions, SDK, notifications, API model
 │  ├─ anuket-interop/    # JSON-RPC 2.0 helpers, MCP client, browser automation hooks
 │  └─ anuket-ui/         # view model + GPUI shell (7 surfaces, palette, updater)
-├─ assets/icons/         # Anuket mark: source, 1024px PNG master, multi-size .ico
+├─ assets/icons/         # Anuket mark: source, 1024px PNG master, multi-size .ico (macOS .icns is generated from the PNG)
 ├─ examples/             # demo workspace, mcp.json, parallel-tasks.toml, walkthrough
 ├─ installer/            # anuket.iss — Inno Setup 6 Windows installer script
 ├─ migrations/           # V1 init · V2 agent hardening · V3 runtime safety · V4 project intelligence
 ├─ packaging/            # README.md; Scoop/winget manifests are generated per build (not committed)
-├─ scripts/              # build-portable · update-package-manifests · new-signing-cert · sign · capture-screenshots · demo-api-server · make-icon
+├─ scripts/              # build-portable.ps1 (Windows) · build-portable.sh (Linux/macOS) · update-package-manifests · new-signing-cert · sign · capture-screenshots · demo-api-server · make-icon
 ├─ docs/                 # screenshots · SIGNING.md · TROUBLESHOOTING.md
 ├─ .github/workflows/    # ci.yml · release.yml
 ├─ deny.toml             # cargo-deny license/advisory policy
@@ -444,13 +465,13 @@ Design and planning material (the architecture note and the visual reference bri
 
 ## Status & scope
 
-Shipped: v1.2.0 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 43 provider presets plus subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters, Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. `cargo test --workspace` runs 203 unit and integration tests (including the cross-platform sandbox suite), and CI runs the suite on Windows and Linux. The Linux job is a portability gate, not a release target: releases are Windows-only, but Landlock enforcement — the `pre_exec` hook and raw syscalls behind `#[cfg(target_os = "linux")]` — compiles and runs nowhere else, and the job builds `anuket-app` against a second target. The macOS Seatbelt profile generator is pure and unit-tested on every runner; its `sandbox-exec` launch branch is not built in CI.
+Shipped: v1.2.1 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 43 provider presets plus subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
 
 Deliberately not there yet:
 
 - **Debugger support** — the DAP client is still unimplemented; `Ctrl+Shift+I` runs external compiler/linter checks instead.
-- **Windows-first packaging** — the installer is Inno Setup (per-user, self-signed); MSI/MSIX, macOS `.app`/`.dmg` with notarization, Linux AppImage/deb and an SBOM with third-party notices are open work, so `cargo-dist`/WiX from the original plan were not adopted.
-- **CI gates** — `ci.yml` runs tests and the shell build; `cargo fmt`/`clippy`/`cargo-deny` (policy file already present) are not enforced yet.
+- **Packaging follow-ups** — the Windows installer is Inno Setup (per-user, self-signed) and the macOS `.app` bundle is ad-hoc signed; MSI/MSIX, a signed and notarized `.dmg`, Linux AppImage/`.deb`/`.rpm` packages and an SBOM with third-party notices are open work, so `cargo-dist`/WiX from the original plan were not adopted.
+- **CI gates** — `ci.yml` runs the workspace tests, the `gpui-shell` release build and the portable-packaging smoke test on all three platforms; `cargo fmt`/`clippy`/`cargo-deny` (policy file already present) are not enforced yet.
 - **Trust chain** — signatures are self-signed `indoctrinatedrecluse` certificates; see [`docs/SIGNING.md`](docs/SIGNING.md) for the opt-in root trust steps. A commercial or EV code-signing identity would remove that prompt.
 - **Retrieval ceiling** — no embeddings/vector store until lexical + symbolic context measurably falls short.
 - **Graph stack** — dependency/task graphs are laid out and drawn in-house; `petgraph`/`lyon`/`graphviz` remain unused rather than half-wired.

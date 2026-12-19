@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-agent"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-editor",
  "anuket-events",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-agent",
  "anuket-core",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-agent",
  "anuket-editor",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-editor"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-policy",
  "anuket-workspace",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-events"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-git"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "git2",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-ide"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-editor",
  "anyhow",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-interop"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-models"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-platform"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -352,14 +352,14 @@ dependencies = [
 
 [[package]]
 name = "anuket-policy"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "anuket-project"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-editor",
  "anuket-policy",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-storage"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-events",
  "anuket-models",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-terminal"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "alacritty_terminal",
  "anuket-platform",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-tools"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-editor",
  "anuket-git",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-ui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-editor",
  "anuket-events",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "anuket-workspace"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anuket-policy",
  "uuid",

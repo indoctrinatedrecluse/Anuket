@@ -5,6 +5,30 @@ All notable changes to Anuket are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-19
+
+Cross-platform release hotfix: Anuket now ships portable builds for Linux and macOS alongside the Windows installer and zip, and the CI workflow passes on all three operating systems.
+
+### Added
+
+- Linux and macOS portable packages: `scripts/build-portable.sh` builds `anuket-app` with `gpui-shell`, stages `anuket-v<version>-<linux|macos>-<x64|arm64>-portable/`, writes an inner `SHA256SUMS.txt` and produces `dist/anuket-v<version>-<os>-<arch>-portable.tar.gz` with a matching `dist/SHA256SUMS.txt`. The macOS stage bundles an ad-hoc signed `Anuket.app` (`Contents/MacOS/anuket`, `Info.plist`, `anuket.icns` generated with `sips`/`iconutil`, and an `anuket` symlink at the archive root).
+- Cross-platform release pipeline (`.github/workflows/release.yml`): matrix jobs build Windows x64 (portable zip, Inno Setup setup, self-signed executables, Scoop/winget manifests), Linux x64 + arm64 (`ubuntu-latest`, `ubuntu-24.04-arm`) and macOS arm64 + x64 (`macos-latest`, `macos-15-intel`). A `publish` job verifies each platform's `SHA256SUMS.txt`, writes one combined `SHA256SUMS.txt` covering all six artifacts and uploads the archives, setup, checksum manifest and package manifests to the GitHub release. Self-signing stays Windows-only; the macOS bundle uses an ad-hoc signature.
+- Linux desktop backends: `anuket-ui` enables the `gpui_platform` `x11` and `wayland` features so the `gpui-shell` release build compiles and runs on Linux desktops.
+- CI matrix (`.github/workflows/ci.yml`): the workflow runs on `windows-latest`, `ubuntu-latest` and `macos-latest`, installing the Linux desktop build dependencies, running `cargo test --workspace --locked`, building the `gpui-shell` release binary and smoke-testing the portable packager on every OS.
+
+### Fixed
+
+- Linux Landlock rules no longer request directory-only access rights on file and device nodes (for example `/dev/null`), which the kernel rejected with `EINVAL`; rules now use file-only rights for non-directory parents.
+- macOS Seatbelt: the deny-by-default profile now grants the platform services macOS processes need at startup (including `file-map-executable` for system frameworks and libraries, same-sandbox process info/signals, POSIX shared memory/semaphores, `sysctl-read`, device files, `/dev/fd` and pseudo-terminals) and canonicalizes policy roots so confined commands run instead of being killed by the kernel; CI collects Seatbelt denials if a sandbox test fails.
+- `anuket-workspace::Workspace::resolve` rejects Windows drive-letter and UNC paths on every host, so a Windows-style absolute path can no longer be treated as a relative path on Linux or macOS.
+- `anuket-platform/tests/sandbox.rs` no longer imports `SandboxPlan` on non-Windows targets, removing a compiler warning.
+
+### Changed
+
+- Workspace metadata, executable resource metadata, installer version, release workflow comment and documentation examples set to `1.2.1`.
+- `README.md` and `packaging/README.md` document the Linux and macOS downloads, the Unix packaging script, the per-OS log directories, the updater behaviour outside Windows and the cross-platform CI/release jobs.
+- `.gitattributes` pins `*.sh` to LF endings for the Linux and macOS runners.
+
 ## [1.2.0] - 2026-12-19
 
 Installer and in-app auto-updater release: a Windows setup (Inno Setup 6) with custom install directory, shortcuts and taskbar pinning, an Oboro-styled updater inside the desktop shell that checks, downloads, verifies and installs updates in place, and self-signed `indoctrinatedrecluse` signatures on both the application and the installer. Supersedes the unreleased 1.1.0; everything below ships in 1.2.0.
@@ -93,6 +117,7 @@ First public release of Anuket — a local-first, unified agentic IDE written in
 
 - Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
 
+[1.2.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.2.1
 [1.2.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.2.0
 [1.0.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.0.1
 [1.0.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.0.0

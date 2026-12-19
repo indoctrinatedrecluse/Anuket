@@ -209,7 +209,7 @@ files, and are attached to the release as assets):
 Install the portable zip with Scoop using the manifest from the release:
 
 ```powershell
-scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.2.0/anuket.json
+scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.2.1/anuket.json
 ```
 
 or with winget from a local build's manifest directory (running
@@ -217,7 +217,7 @@ or with winget from a local build's manifest directory (running
 the release's `*.yaml` assets collected in one folder:
 
 ```powershell
-winget install --manifest packaging\winget\1.2.0
+winget install --manifest packaging\winget\1.2.1
 ```
 
 Both manifests install the same portable archive and expose `anuket` on

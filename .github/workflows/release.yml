@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the portable packages for every supported platform whenever a version
-# tag such as v1.2.0 is pushed, then publishes them on one GitHub release:
+# tag such as v1.2.1 is pushed, then publishes them on one GitHub release:
 #
 #   Windows (scripts/build-portable.ps1, x64): portable zip, Inno Setup
 #           installer (setup.exe, shared app icon, silent auto-update mode)
