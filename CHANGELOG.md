@@ -5,12 +5,15 @@ All notable changes to Anuket are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.1] - 2026-12-19
+
+Hotfix release for launching the portable desktop app and opening existing databases.
 
 ### Fixed
 
 - Launching `anuket.exe` with no arguments (for example double-clicking it) now opens the GPUI desktop shell on the current directory instead of running a one-shot headless echo session that closed immediately. The shell resumes the newest persisted session for the workspace when one exists; a console window created solely for the launch is released, while a terminal it was started from is left untouched.
 - SQL migrations are embedded with normalized LF line endings and tolerate historically divergent checksums, so databases created by builds from checkouts with different line endings (such as the `v1.0.0` CI release) still open.
+- Portable package, executable metadata and workspace version set to `1.0.1`.
 
 ## [1.0.0] - 2026-12-19
 
@@ -63,4 +66,5 @@ First public release of Anuket — a local-first, unified agentic IDE written in
 
 - Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
 
+[1.0.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.0.1
 [1.0.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.0.0

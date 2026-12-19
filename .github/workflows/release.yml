@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the portable Windows package (scripts/build-portable.ps1) and attaches
-# it to a GitHub release whenever a version tag such as v1.0.0 is pushed.
+# it to a GitHub release whenever a version tag such as v1.0.1 is pushed.
 
 on:
   push:

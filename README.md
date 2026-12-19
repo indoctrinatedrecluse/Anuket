@@ -222,7 +222,7 @@ flowchart LR
 
 ### Portable download
 
-Grab `anuket-v1.0.0-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license and changelog, and the demo workspace.
+Grab `anuket-v1.0.1-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license and changelog, and the demo workspace.
 
 ```powershell
 # Try the bundled demo workspace offline (deterministic agent, no API key):
@@ -246,7 +246,7 @@ cargo run -p anuket-app --features gpui-shell -- --ui examples\demo-workspace --
 powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
 ```
 
-Pushing a version tag (`v1.0.0`, …) triggers the [release workflow](.github/workflows/release.yml), which builds the portable zip on `windows-latest` and publishes it with checksums to the GitHub release.
+Pushing a version tag (`v1.0.1`, …) triggers the [release workflow](.github/workflows/release.yml), which builds the portable zip on `windows-latest` and publishes it with checksums to the GitHub release.
 
 ### Using real models
 
