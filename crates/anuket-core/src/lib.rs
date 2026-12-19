@@ -4,6 +4,7 @@
 
 pub mod provider;
 pub mod scheduler;
+pub mod verification;
 
 use std::path::Path;
 use std::sync::Arc;

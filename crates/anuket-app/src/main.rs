@@ -23,6 +23,8 @@
 //!   anuket . --recover <session-id> --provider echo --auto-approve
 //!   anuket . --provider demo --auto-approve --ui    (needs `--features gpui-shell`)
 //!   anuket . --tasks examples/parallel-tasks.toml --parallel 2 --provider demo --auto-approve
+//!   anuket . --verify
+//!   anuket . --fix --fix-attempts 2 --provider anthropic --auto-approve
 
 mod controller;
 mod viewmodel;
@@ -30,6 +32,7 @@ mod viewmodel;
 use std::path::{Path, PathBuf};
 
 use anuket_agent::AgentRun;
+use anuket_core::verification::{FixLoopReport, TestRunSummary};
 use anuket_core::{AppCore, SessionView, build_provider};
 use anuket_events::{Event, EventBus, EventKind};
 use anuket_models::config::{ProviderKind, WireProtocol};
@@ -82,6 +85,10 @@ struct Cli {
     allow_subscription_writes: bool,
     tasks: Option<PathBuf>,
     parallel: Option<usize>,
+    verify: bool,
+    fix: bool,
+    fix_attempts: Option<usize>,
+    test_timeout: Option<u64>,
     // Usage-safety guardrail overrides (apply to whichever path is active).
     rate_limit_rpm: Option<u32>,
     max_model_calls: Option<u32>,
@@ -132,6 +139,12 @@ fn print_help() {
             "Parallel agents (git worktree isolation):\n",
             "  --tasks <FILE>               TOML task list ([[tasks]] with id, prompt; optional title, depends_on, priority, max_steps)\n",
             "  --parallel <N>               maximum tasks running at once (default 4)\n",
+            "\n",
+            "Verification loop (test runner detection, failure parsing, fix loop):\n",
+            "  --verify                     detect the project's test runner(s), run the suite and report failures\n",
+            "  --fix                        run tests and let the agent fix failures in a loop (initial verification included)\n",
+            "  --fix-attempts <N>           maximum agent fix rounds for --fix (default 3)\n",
+            "  --test-timeout <SECS>        per-runner test timeout in seconds (default 300)\n",
             "\n",
             "Usage-safety guardrails (override [provider]/[subscription] config):\n",
             "  --rate-limit-rpm <N>         client-side model request pacing (0 disables)\n",
@@ -321,6 +334,10 @@ fn parse_cli() -> Result<Option<Cli>> {
         allow_subscription_writes: false,
         tasks: None,
         parallel: None,
+        verify: false,
+        fix: false,
+        fix_attempts: None,
+        test_timeout: None,
         rate_limit_rpm: None,
         max_model_calls: None,
         max_tool_calls: None,
@@ -407,6 +424,24 @@ fn parse_cli() -> Result<Option<Cli>> {
                         .context("--parallel requires a number")?
                         .parse()
                         .context("invalid --parallel")?,
+                )
+            }
+            "--verify" => cli.verify = true,
+            "--fix" => cli.fix = true,
+            "--fix-attempts" => {
+                cli.fix_attempts = Some(
+                    args.next()
+                        .context("--fix-attempts requires a number")?
+                        .parse()
+                        .context("invalid --fix-attempts")?,
+                )
+            }
+            "--test-timeout" => {
+                cli.test_timeout = Some(
+                    args.next()
+                        .context("--test-timeout requires a number")?
+                        .parse()
+                        .context("invalid --test-timeout")?,
                 )
             }
             "--rate-limit-rpm" => {
@@ -906,6 +941,82 @@ fn print_parallel_report(report: &anuket_core::scheduler::ParallelRunReport) {
     }
 }
 
+fn print_test_summary_line(summary: &TestRunSummary) {
+    println!("  {}", summary.describe());
+    for failure in &summary.failures {
+        let location = failure
+            .location()
+            .or_else(|| failure.suite.clone())
+            .unwrap_or_default();
+        let loc = if location.is_empty() {
+            String::new()
+        } else {
+            format!(" ({location})")
+        };
+        println!(
+            "    - {}{loc}: {}",
+            failure.name,
+            minimized(&failure.message.replace('\n', " | "), 220)
+        );
+    }
+    if !summary.success && summary.failures.is_empty() && !summary.output_excerpt.trim().is_empty() {
+        let lines: Vec<&str> = summary.output_excerpt.lines().collect();
+        for line in lines.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+            println!("      {line}");
+        }
+    }
+}
+
+fn print_test_summaries(summaries: &[TestRunSummary]) {
+    println!("\nVerification: {} runner(s)", summaries.len());
+    for summary in summaries {
+        print_test_summary_line(summary);
+    }
+}
+
+fn print_fix_loop_report(report: &FixLoopReport) {
+    println!("\nFix loop {}", report.describe());
+    for attempt in &report.attempts {
+        let status = if attempt.passed {
+            "passed"
+        } else if attempt.cancelled() {
+            "cancelled"
+        } else if attempt.timed_out() {
+            "timed out"
+        } else {
+            "failed"
+        };
+        println!(
+            "\nRound {}: {status} ({} passed, {} failed, {} ignored)",
+            attempt.round,
+            attempt.passed_tests(),
+            attempt.failed_tests(),
+            attempt.ignored_tests()
+        );
+        for summary in &attempt.summaries {
+            print_test_summary_line(summary);
+        }
+        if let Some(status) = &attempt.agent_status {
+            let session = attempt
+                .session_id
+                .map(|id| format!(", session {id}"))
+                .unwrap_or_default();
+            println!(
+                "  agent: {status}{session} ({} ms)",
+                attempt.agent_duration_ms
+            );
+            if let Some(error) = &attempt.error {
+                println!("  agent error: {error}");
+            }
+            if !attempt.agent_text.trim().is_empty() {
+                for line in attempt.agent_text.lines().take(12) {
+                    println!("    {line}");
+                }
+            }
+        }
+    }
+}
+
 fn print_run(run: &AgentRun) {
     match run {
         AgentRun::Completed {
@@ -1110,6 +1221,17 @@ async fn main() -> Result<()> {
     if cli.tasks.is_some() && (cli.recover.is_some() || cli.session.is_some()) {
         anyhow::bail!("--tasks cannot be combined with --recover or --session");
     }
+    if cli.fix_attempts.is_some() && !cli.fix {
+        anyhow::bail!("--fix-attempts requires --fix");
+    }
+    if cli.test_timeout.is_some() && !cli.verify && !cli.fix {
+        anyhow::bail!("--test-timeout requires --verify or --fix");
+    }
+    if (cli.verify || cli.fix)
+        && (cli.tasks.is_some() || cli.recover.is_some() || cli.session.is_some())
+    {
+        anyhow::bail!("--verify/--fix cannot be combined with --tasks, --recover or --session");
+    }
 
     let sandbox = anuket_platform::detect();
     tracing::info!(os = %sandbox.os, wasm = sandbox.wasm, "anuket POC");
@@ -1152,6 +1274,103 @@ async fn main() -> Result<()> {
         anyhow::bail!(
             "--tasks requires a BYOK or local provider (e.g. --provider demo); subscription CLIs are single-task"
         );
+    }
+
+    // ---- Verification loop path (test runner detection + fix loop) ----
+    if cli.verify || cli.fix {
+        if subscription_kind.is_some() {
+            anyhow::bail!(
+                "--verify/--fix run local test runners and do not use subscription CLIs (pass a BYOK/local provider for --fix)"
+            );
+        }
+        let root = core
+            .project
+            .as_ref()
+            .map(|project| project.root.clone())
+            .unwrap_or_else(|| cli.root.clone());
+        let timeout = cli
+            .test_timeout
+            .unwrap_or(anuket_core::verification::DEFAULT_TEST_TIMEOUT_SECS);
+        if cli.fix {
+            let tools = core
+                .tools
+                .clone()
+                .context("open a project before running --fix")?;
+            let policy = core.policy.clone();
+            let events = core.events.clone();
+            let storage = core.storage.clone();
+            let project_id = core.project_id();
+            let factory_config = provider_config.clone();
+            let factory_guardrails = provider_config.guardrails();
+            let factory: anuket_core::verification::AgentFactory = std::sync::Arc::new(move || {
+                let model = build_provider(&factory_config)?;
+                let mut agent = anuket_agent::Agent::new(
+                    policy.clone(),
+                    tools.clone(),
+                    model,
+                    events.clone(),
+                    storage.clone(),
+                )
+                .with_guardrails(factory_guardrails.clone());
+                if let Some(project_id) = project_id {
+                    agent = agent.with_project_id(project_id);
+                }
+                Ok(agent)
+            });
+            let config = anuket_core::verification::FixLoopConfig {
+                max_attempts: cli
+                    .fix_attempts
+                    .unwrap_or(anuket_core::verification::DEFAULT_FIX_ATTEMPTS),
+                timeout_secs: timeout,
+                auto_approve: cli.auto_approve,
+            };
+            let request = anuket_core::verification::FixLoopRequest::new(root, factory)
+                .with_config(config)
+                .with_cancel(cancel.clone());
+            let report = anuket_core::verification::run_fix_loop(request).await?;
+            print_fix_loop_report(&report);
+            drop(live_logger);
+            return if report.passed {
+                Ok(())
+            } else if report.cancelled {
+                anyhow::bail!("fix loop cancelled with tests still failing");
+            } else {
+                let remaining = report
+                    .final_attempt()
+                    .map(|attempt| attempt.failed_tests())
+                    .unwrap_or(0);
+                anyhow::bail!("fix loop finished with {remaining} test failure(s) remaining")
+            };
+        }
+        let runners = anuket_core::verification::detect_test_runners(&root);
+        if runners.is_empty() {
+            anyhow::bail!(
+                "no supported test runner detected in {} (looked for Cargo.toml, package.json, pytest config, go.mod, …)",
+                root.display()
+            );
+        }
+        println!(
+            "Verification: {} runner(s) detected ({})",
+            runners.len(),
+            runners
+                .iter()
+                .map(|runner| runner.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let summaries =
+            anuket_core::verification::run_test_runners(&root, &runners, timeout, &cancel).await;
+        print_test_summaries(&summaries);
+        drop(live_logger);
+        let failed_runners = summaries.iter().filter(|summary| !summary.success).count();
+        return if failed_runners == 0 && !summaries.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "verification failed: {failed_runners} of {} runner(s) failed",
+                summaries.len()
+            )
+        };
     }
 
     // ---- Subscription CLI path (account-tied, separate from BYOK) ----
