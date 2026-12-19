@@ -1,0 +1,31 @@
+{
+    "version":  "1.1.0",
+    "description":  "Local-first unified agentic IDE: native desktop shell, first-party agent runtime, Git studio and API client in one Rust workspace.",
+    "homepage":  "https://github.com/indoctrinatedrecluse/Anuket",
+    "license":  "LGPL-3.0-only",
+    "architecture":  {
+                         "64bit":  {
+                                       "url":  "https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.1.0/anuket-v1.1.0-windows-x64-portable.zip",
+                                       "hash":  "53f1380a11ed78ec4859ba33597c6b31ff0bf635ea2767af3617c70a8d8e1181",
+                                       "extract_dir":  "anuket-v1.1.0-windows-x64-portable"
+                                   }
+                     },
+    "bin":  "anuket.exe",
+    "shortcuts":  [
+                      [
+                          "anuket.exe",
+                          "Anuket"
+                      ]
+                  ],
+    "checkver":  {
+                     "github":  "https://github.com/indoctrinatedrecluse/Anuket"
+                 },
+    "autoupdate":  {
+                       "architecture":  {
+                                            "64bit":  {
+                                                          "url":  "https://github.com/indoctrinatedrecluse/Anuket/releases/download/v$version/anuket-v$version-windows-x64-portable.zip",
+                                                          "extract_dir":  "anuket-v$version-windows-x64-portable"
+                                                      }
+                                        }
+                   }
+}

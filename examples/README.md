@@ -369,6 +369,42 @@ when the workspace is a git repository. `--index` and the queries cannot be
 combined with `--tasks`, `--verify`, `--fix`, `--recover`, `--session`, `--ui`
 or `--acp-serve`.
 
+### 11. Updates, logs and diagnostics
+
+Maintenance commands check for a newer GitHub release, download the portable
+package with SHA-256 verification, and export redacted diagnostic bundles.
+They run without opening a project database or starting a model provider.
+
+```powershell
+# Print the running build version
+cargo run -p anuket-app -- --version
+
+# Compare with the latest GitHub release (needs network access)
+cargo run -p anuket-app -- --check-update
+
+# Download the portable package for this platform into ./downloads,
+# verifying it against the release's SHA256SUMS.txt
+cargo run -p anuket-app -- --download-update ./downloads
+
+# Point the updater at a mirror or a local test server instead of GitHub
+cargo run -p anuket-app -- --check-update --update-url http://127.0.0.1:8080/releases/latest
+
+# Print a diagnostic report (version, paths, sandbox probe, recent crashes, log tail)
+cargo run -p anuket-app -- --diagnostics
+
+# Write the same report as a single file for a bug report
+cargo run -p anuket-app -- examples/demo-workspace --export-logs anuket-diagnostics.txt
+```
+
+Logs are written to a per-user directory (`%LOCALAPPDATA%\anuket\logs` on
+Windows; override with `ANUKET_LOG_DIR`), rotated at 2 MiB, and a panic writes
+`crash-<time>-<pid>.txt` beside the log. `--download-update` refuses to
+install a mismatched archive: it streams to `<name>.part`, compares the hash
+with the published manifest, and deletes the staging file on any mismatch.
+`--diagnostics` and `--export-logs` redact secret-looking configuration keys,
+and the maintenance options cannot be combined with runs, intelligence
+queries, `--ui` or `--acp-serve`. See `docs/TROUBLESHOOTING.md` for details.
+
 ## Provider config
 
 `examples/demo-workspace/anuket.toml`:

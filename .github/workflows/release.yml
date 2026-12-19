@@ -1,7 +1,8 @@
 name: Release
 
-# Builds the portable Windows package (scripts/build-portable.ps1) and attaches
-# it to a GitHub release whenever a version tag such as v1.0.1 is pushed.
+# Builds the portable Windows package (scripts/build-portable.ps1), generates the
+# Scoop/winget manifests, and attaches everything to a GitHub release whenever a
+# version tag such as v1.1.0 is pushed.
 
 on:
   push:
@@ -45,12 +46,18 @@ jobs:
           if ($zips.Count -eq 0) { throw "portable zip was not produced" }
           $zip = $zips[0].FullName
           $sums = (Resolve-Path dist/SHA256SUMS.txt).Path
+          $manifests = @((Resolve-Path packaging/scoop/anuket.json).Path)
+          $manifests += @(Get-ChildItem packaging/winget -Recurse -Filter *.yaml -ErrorAction SilentlyContinue |
+            Sort-Object FullName | ForEach-Object { $_.FullName })
+          if ($manifests.Count -lt 4) { throw "Scoop/winget manifests were not generated" }
+          $files = @($zip, $sums) + $manifests
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $zip $sums --clobber
+            & gh release upload $tag @files --clobber
           } else {
-            gh release create $tag $zip $sums --title "Anuket $tag" --generate-notes --verify-tag
+            & gh release create $tag @files --title "Anuket $tag" --generate-notes --verify-tag
           }
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with exit code $LASTEXITCODE" }
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v5
@@ -59,4 +66,6 @@ jobs:
           path: |
             dist/*.zip
             dist/SHA256SUMS.txt
+            packaging/scoop/anuket.json
+            packaging/winget/**/*.yaml
           if-no-files-found: error

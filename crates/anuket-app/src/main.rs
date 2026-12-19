@@ -36,8 +36,15 @@
 //!   anuket . --symbol-graph assemble_context
 //!   anuket . --context "how does indexing work" --context-focus crates/anuket-project/src/lib.rs
 //!   anuket . --sandbox-check
+//!   anuket --version
+//!   anuket --check-update
+//!   anuket --download-update ./downloads
+//!   anuket --diagnostics
+//!   anuket . --export-logs anuket-diagnostics.txt
 
 mod controller;
+mod diagnostics;
+mod updater;
 mod viewmodel;
 
 use std::path::{Path, PathBuf};
@@ -124,6 +131,12 @@ struct Cli {
     context_focus: Option<String>,
     context_max_items: Option<usize>,
     context_max_chars: Option<usize>,
+    // Maintenance: updates, diagnostics and log export.
+    check_update: bool,
+    download_update: Option<PathBuf>,
+    update_url: Option<String>,
+    diagnostics: bool,
+    export_logs: Option<PathBuf>,
     // Usage-safety guardrail overrides (apply to whichever path is active).
     rate_limit_rpm: Option<u32>,
     max_model_calls: Option<u32>,
@@ -209,6 +222,14 @@ fn print_help() {
             "  --context-focus <FILE>       prioritise one workspace-relative file for --context\n",
             "  --context-max-items <N>      maximum --context items (default 12)\n",
             "  --context-max-chars <N>      character budget for --context (default 14000)\n",
+            "\n",
+            "Maintenance (updates, diagnostics, logs):\n",
+            "  --version                    print the Anuket version and exit\n",
+            "  --check-update               check GitHub releases for a newer Anuket build\n",
+            "  --download-update <DIR>      download the latest portable package into DIR (SHA-256 verified)\n",
+            "  --update-url <URL>           override the release API URL (or set ANUKET_UPDATE_URL)\n",
+            "  --diagnostics                print a diagnostic report (version, paths, sandbox, logs)\n",
+            "  --export-logs <FILE>         write a diagnostic bundle with recent logs and crash reports\n",
             "\n",
             "Usage-safety guardrails (override [provider]/[subscription] config):\n",
             "  --rate-limit-rpm <N>         client-side model request pacing (0 disables)\n",
@@ -425,6 +446,11 @@ fn parse_cli() -> Result<Option<Cli>> {
         context_focus: None,
         context_max_items: None,
         context_max_chars: None,
+        check_update: false,
+        download_update: None,
+        update_url: None,
+        diagnostics: false,
+        export_logs: None,
         rate_limit_rpm: None,
         max_model_calls: None,
         max_tool_calls: None,
@@ -438,6 +464,10 @@ fn parse_cli() -> Result<Option<Cli>> {
         match arg.as_str() {
             "-h" | "--help" => {
                 print_help();
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("anuket {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--provider" => {
@@ -606,6 +636,22 @@ fn parse_cli() -> Result<Option<Cli>> {
                         .parse()
                         .context("invalid --context-max-chars")?,
                 )
+            }
+            "--check-update" => cli.check_update = true,
+            "--download-update" => {
+                cli.download_update = Some(PathBuf::from(
+                    args.next()
+                        .context("--download-update requires a directory")?,
+                ))
+            }
+            "--update-url" => {
+                cli.update_url = Some(args.next().context("--update-url requires a URL")?)
+            }
+            "--diagnostics" => cli.diagnostics = true,
+            "--export-logs" => {
+                cli.export_logs = Some(PathBuf::from(
+                    args.next().context("--export-logs requires a file path")?,
+                ))
             }
             "--rate-limit-rpm" => {
                 cli.rate_limit_rpm = Some(
@@ -1621,6 +1667,92 @@ fn run_intelligence_command(core: &AppCore, cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn resolve_update_url(cli: &Cli) -> String {
+    updater::release_api_url(cli.update_url.as_deref())
+}
+
+fn run_check_update(cli: &Cli) -> Result<()> {
+    let api_url = resolve_update_url(cli);
+    let check = updater::check_for_update(&api_url)?;
+    println!("{}", check.render().trim_end());
+    println!("Release API: {api_url}");
+    Ok(())
+}
+
+fn run_download_update(cli: &Cli, dir: &Path) -> Result<()> {
+    let api_url = resolve_update_url(cli);
+    let check = updater::check_for_update(&api_url)?;
+    println!("{}", check.render().trim_end());
+    if !check.update_available {
+        println!(
+            "\nAnuket {} is already up to date (latest release: {}).",
+            check.current, check.latest
+        );
+        return Ok(());
+    }
+    let dir = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        cli.root.join(dir)
+    };
+    let download = updater::download_update(&check, &dir)?;
+    println!(
+        "\nDownloaded {} ({} bytes) to {}",
+        download
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("package"),
+        download.bytes,
+        download.path.display()
+    );
+    println!(
+        "SHA-256: {} ({} against SHA256SUMS.txt)",
+        download.sha256,
+        if download.verified {
+            format!("verified, expected {}", download.expected_sha256)
+        } else {
+            "UNVERIFIED".to_string()
+        }
+    );
+    println!(
+        "To update: close Anuket, unzip the archive into a new folder (or over the current install) and replace anuket.exe."
+    );
+    Ok(())
+}
+
+fn run_diagnostics_command(cli: &Cli, log_sink: &diagnostics::LogSink) -> Result<()> {
+    let db_path = resolve_db_path(cli);
+    let config_path = cli.config.clone().or_else(|| {
+        let candidate = cli.root.join("anuket.toml");
+        candidate.is_file().then_some(candidate)
+    });
+    let project_name = cli.root.canonicalize().ok().and_then(|root| {
+        root.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    let report = diagnostics::render_diagnostics(&diagnostics::DiagnosticsContext {
+        log_dir: log_sink.dir(),
+        db_path: Some(&db_path),
+        project_root: Some(&cli.root),
+        project_name: project_name.as_deref(),
+        config_path: config_path.as_deref(),
+    });
+    if cli.diagnostics {
+        println!("{}", report.trim_end());
+    }
+    if let Some(path) = &cli.export_logs {
+        let path = if path.is_absolute() {
+            path.clone()
+        } else {
+            cli.root.join(path)
+        };
+        let written = diagnostics::write_bundle(&path, &report)?;
+        println!("Diagnostic bundle written to {}", written.display());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Sandbox helper re-exec: when the OS sandbox launches this executable as
@@ -1630,11 +1762,14 @@ async fn main() -> Result<()> {
         std::process::exit(anuket_platform::sandbox::helper_main(&spec_path));
     }
 
+    let log_sink = diagnostics::LogSink::new(diagnostics::log_dir());
+    diagnostics::install_panic_hook(log_sink.clone());
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(diagnostics::LogMakeWriter::new(log_sink.clone()))
+        .with_ansi(false)
         .init();
 
     let Some(cli) = parse_cli()? else {
@@ -1777,9 +1912,57 @@ async fn main() -> Result<()> {
             "project intelligence options cannot be combined with --tasks, --verify, --fix, --recover, --session, --ui or --acp-serve"
         );
     }
+    if cli.update_url.is_some() && !cli.check_update && cli.download_update.is_none() {
+        anyhow::bail!("--update-url requires --check-update or --download-update <DIR>");
+    }
+    if cli.check_update && cli.download_update.is_some() {
+        anyhow::bail!("--check-update and --download-update cannot be combined");
+    }
+    let maintenance_actions = [
+        cli.check_update,
+        cli.download_update.is_some(),
+        cli.diagnostics,
+        cli.export_logs.is_some(),
+    ]
+    .into_iter()
+    .filter(|action| *action)
+    .count();
+    if maintenance_actions > 1 {
+        anyhow::bail!(
+            "choose a single maintenance action (--check-update, --download-update, --diagnostics or --export-logs)"
+        );
+    }
+    if maintenance_actions > 0
+        && (cli.tasks.is_some()
+            || cli.verify
+            || cli.fix
+            || cli.recover.is_some()
+            || cli.session.is_some()
+            || cli.ui
+            || cli.acp_serve
+            || intelligence_actions > 0)
+    {
+        anyhow::bail!(
+            "maintenance options cannot be combined with runs, project intelligence, --ui or --acp-serve"
+        );
+    }
 
     let sandbox = anuket_platform::detect();
     tracing::info!(os = %sandbox.os, backend = %sandbox.active_backend, wasm = sandbox.wasm, "anuket POC");
+
+    // ---- Maintenance: updates, diagnostics and log export ----
+    if cli.check_update {
+        run_check_update(&cli)?;
+        return Ok(());
+    }
+    if let Some(dir) = &cli.download_update {
+        run_download_update(&cli, dir)?;
+        return Ok(());
+    }
+    if cli.diagnostics || cli.export_logs.is_some() {
+        run_diagnostics_command(&cli, &log_sink)?;
+        return Ok(());
+    }
 
     // ---- OS sandbox: capability probe + confined self-test ----
     if cli.sandbox_check {

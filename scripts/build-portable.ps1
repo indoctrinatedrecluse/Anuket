@@ -12,15 +12,19 @@
         examples/demo-workspace/    scripted demo project for `--provider demo`
         signing/                    public roots for the self-signed code-signing cert
         docs/SIGNING.md             how to verify/trust the self-signed signature
+        docs/TROUBLESHOOTING.md     logs, crash reports, updater and install help
         README.md, CHANGELOG.md, LICENSE, LICENSE.GPL-3.0
         SHA256SUMS.txt              checksums of every packaged file
       dist/anuket-v<version>-windows-x64-portable.zip
       dist/SHA256SUMS.txt           checksum of the zip (for the release page)
+      packaging/scoop/anuket.json   Scoop manifest for the emitted zip
+      packaging/winget/<version>/   winget manifests for the emitted zip
 
     The script compiles `anuket-app` with the `gpui-shell` feature, verifies
     that the Anuket icon resource is embedded in the executable, then stages
-    and archives the package. It is used by .github/workflows/release.yml on
-    tag pushes and can be run locally.
+    and archives the package, and finally regenerates the Scoop/winget
+    manifests (scripts/update-package-manifests.ps1). It is used by
+    .github/workflows/release.yml on tag pushes and can be run locally.
 
 .PARAMETER Version
     Override the package version. Defaults to `[workspace.package] version`
@@ -220,6 +224,7 @@ Copy-Packaged "LICENSE.GPL-3.0"
 Copy-Packaged "README.md"
 if (Test-Path (Join-Path $repoRoot "CHANGELOG.md")) { Copy-Packaged "CHANGELOG.md" }
 if (Test-Path (Join-Path $repoRoot "docs\SIGNING.md")) { Copy-Packaged "docs\SIGNING.md" }
+if (Test-Path (Join-Path $repoRoot "docs\TROUBLESHOOTING.md")) { Copy-Packaged "docs\TROUBLESHOOTING.md" }
 
 # Public certificates for the self-signed code-signing chain (never private keys).
 if ($signedExe -and (Test-Path $signingDir))
@@ -280,6 +285,14 @@ $zipName = Split-Path -Leaf $zipPath
     (New-Object System.Text.UTF8Encoding($false)))
 
 $zipSize = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+
+# Package-manager manifests for this exact zip (Scoop + winget).
+$manifestScript = Join-Path $PSScriptRoot "update-package-manifests.ps1"
+if (Test-Path $manifestScript)
+{
+    & $manifestScript -Version $Version -ZipPath $zipPath
+}
+
 Write-Host "==> portable package ready"
 Write-Host "   folder: $stageDir"
 Write-Host "   zip:    $zipPath ($zipSize MB)"

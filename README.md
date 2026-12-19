@@ -45,7 +45,8 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 | **Editor & language** | Shared `Document` model · custom lexer-based highlighting · diagnostics, snippets, completions · optional `cosmic-text` + `tree-sitter` backend |
 | **Terminal** | `portable-pty` + PowerShell/PTY process supervision |
 | **Git** | Native `git` CLI service (optional in-process `git2` backend) · `similar` unified diffs |
-| **HTTP client** | `reqwest` (rustls) for API requests & remote providers |
+| **HTTP client** | `reqwest` (rustls) for API requests, remote providers and the self-updater |
+| **Updates & diagnostics** | Built-in GitHub release checker + checksum-verified downloader (`sha2`, `reqwest`) · rolling log files · panic crash reports · redacted diagnostic bundles |
 | **UI** | `anuket-ui`: GPUI-independent view model + `gpui-shell` feature for the rendered shell · dark *Oboro* theme (violet `#7c5cff`, cyan, orange) |
 
 Feature flags: `gpui-shell` (GPUI renderer), `rig` (remote model adapters), `pty` (interactive terminal), `libgit2` (in-process Git reads), `keyring-store` (OS keychain), `native-editor` (cosmic-text + tree-sitter).
@@ -154,6 +155,7 @@ flowchart LR
         GIT["anuket-git — VCS"]
         IDE["anuket-ide — IDE domain services"]
         PLAT["anuket-platform — OS adapters"]
+        INTEROP["anuket-interop — MCP client · browser hooks"]
     end
 ```
 
@@ -217,13 +219,18 @@ flowchart LR
 - **Models panel** (`Ctrl+M`) — inspect providers and switch without leaving the workspace.
 - **Activity panel** (`Ctrl+B`) — the append-only event stream rebuilt from the local store.
 
+**Production hardening**
+- **In-app updater** — `anuket --check-update` queries the latest GitHub release and selects the portable package for your platform; `anuket --download-update <DIR>` streams it, verifies it against the release's `SHA256SUMS.txt` and refuses to keep a mismatch.
+- **Crash reports & rolling logs** — tracing output is teed to stderr and a size-bounded `anuket.log`; a panic writes `crash-<time>-<pid>.txt` with backtrace and recent log tail.
+- **Diagnostic bundles** — `anuket --diagnostics` / `--export-logs <FILE>` render version, paths, sandbox capabilities, recent crashes and logs with secret-looking configuration values redacted.
+
 ---
 
 ## Quick start
 
 ### Portable download
 
-Grab `anuket-v1.0.1-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license and changelog, and the demo workspace.
+Grab `anuket-v1.1.0-windows-x64-portable.zip` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases) — or install it with [Scoop or winget](packaging/README.md). Unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs. The archive contains the executable (icon and version metadata embedded), the icon assets, the license, changelog and troubleshooting guide, and the demo workspace.
 
 ```powershell
 # Try the bundled demo workspace offline (deterministic agent, no API key):
@@ -247,7 +254,7 @@ cargo run -p anuket-app --features gpui-shell -- --ui examples\demo-workspace --
 powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
 ```
 
-Pushing a version tag (`v1.0.1`, …) triggers the [release workflow](.github/workflows/release.yml), which builds the portable zip on `windows-latest` and publishes it with checksums to the GitHub release.
+Pushing a version tag (`v1.1.0`, …) triggers the [release workflow](.github/workflows/release.yml), which builds the portable zip on `windows-latest`, generates the Scoop/winget manifests and publishes everything with checksums to the GitHub release.
 
 ### Using real models
 
@@ -265,6 +272,18 @@ anuket --list-subscriptions
 ```
 
 Drop an `anuket.toml` in the workspace root to pin `[provider]` defaults — see [`examples/demo-workspace/anuket.toml`](examples/demo-workspace/anuket.toml) for the fully commented reference.
+
+### Updating, logs and diagnostics
+
+```powershell
+anuket --version                       # print the running build version
+anuket --check-update                  # compare with the latest GitHub release
+anuket --download-update .\downloads   # fetch the portable zip, verifying SHA-256
+anuket --diagnostics                   # print a redacted diagnostic report
+anuket . --export-logs bundle.txt      # write the report to a file to attach to a bug report
+```
+
+Logs are written to `%LOCALAPPDATA%\anuket\logs\anuket.log` (override with `ANUKET_LOG_DIR`), rotated to `anuket.log.1` at 2 MiB. Crashes leave a `crash-<time>-<pid>.txt` report beside the log. `--download-update` stages the archive as `<name>.part`, checks it against the release's `SHA256SUMS.txt`, and only then renames it into place; unzip it over (or beside) your current install to update. See [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) for the full guide, including self-signed certificate trust and Scoop/winget installs.
 
 ---
 
@@ -302,15 +321,17 @@ Anuket/
 │  ├─ anuket-editor/     # shared Document model
 │  ├─ anuket-terminal/   # bounded process supervisor + PTY
 │  ├─ anuket-git/        # git service (CLI / libgit2), diffs
-│  ├─ anuket-platform/   # OS/sandbox adapter surface
+│  ├─ anuket-platform/   # OS/sandbox adapters, updater logic (release parsing, version compare, SHA-256)
 │  ├─ anuket-ide/        # language registry, diagnostics, completions, extensions, SDK, notifications
+│  ├─ anuket-interop/    # MCP client, JSON-RPC helpers, browser automation hooks
 │  └─ anuket-ui/         # view model + GPUI shell (7 surfaces)
 ├─ assets/icons/         # Anuket mark: source, 1024px PNG master, multi-size .ico
 ├─ examples/demo-workspace/
-├─ migrations/           # V1 init · V2 agent hardening · V3 runtime safety
-├─ scripts/              # build-portable · capture-screenshots · demo-api-server · make-icon
-├─ docs/screenshots/
-├─ .github/workflows/release.yml
+├─ packaging/            # generated Scoop and winget manifests (scripts/update-package-manifests.ps1)
+├─ migrations/           # V1 init · V2 agent hardening · V3 runtime safety · V4 project intelligence
+├─ scripts/              # build-portable · update-package-manifests · new-signing-cert · sign · capture-screenshots · demo-api-server · make-icon
+├─ docs/                 # screenshots · SIGNING.md · TROUBLESHOOTING.md
+├─ .github/workflows/    # ci.yml · release.yml
 ├─ local_first_agentic_ide_architecture.md
 ├─ LICENSE · LICENSE.GPL-3.0
 └─ CHANGELOG.md
