@@ -1,8 +1,9 @@
 name: CI
 
-# Runs the workspace test suite and builds the desktop shell on every push to
-# master and every pull request. The tag-triggered release pipeline lives in
-# release.yml.
+# Runs the workspace test suite, builds the desktop shell with the `gpui-shell`
+# feature and smoke-tests the portable packaging script on Windows, Linux and
+# macOS for every push to master and every pull request. The tag-triggered
+# release pipeline lives in release.yml.
 
 on:
   push:
@@ -23,18 +24,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            shell_build: true
-          - os: ubuntu-latest
-            shell_build: false
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxkbcommon-x11-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -50,9 +51,15 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build desktop shell
-        if: matrix.shell_build
         run: cargo build --release -p anuket-app --features gpui-shell --locked
 
-      - name: Cargo check (desktop shell, no link)
-        if: ${{ !matrix.shell_build }}
-        run: cargo check -p anuket-app --locked
+      # Packaging smoke tests: stage and archive the release binary exactly as
+      # the tag-triggered release workflow does, without signing or publishing.
+      - name: Package portable build (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/build-portable.ps1 -SkipBuild -SkipInstaller -NoSign
+
+      - name: Package portable build (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: ./scripts/build-portable.sh --skip-build

@@ -1,10 +1,18 @@
 name: Release
 
-# Builds the Windows packages (scripts/build-portable.ps1): portable zip,
-# Inno Setup installer (setup.exe, shared app icon, silent auto-update mode)
-# and self-signed indoctrinatedrecluse signatures on both executables. Also
-# generates the Scoop/winget manifests and attaches everything to a GitHub
-# release whenever a version tag such as v1.2.0 is pushed.
+# Builds the portable packages for every supported platform whenever a version
+# tag such as v1.2.0 is pushed, then publishes them on one GitHub release:
+#
+#   Windows (scripts/build-portable.ps1, x64): portable zip, Inno Setup
+#           installer (setup.exe, shared app icon, silent auto-update mode)
+#           and Scoop/winget manifests. Both executables carry the self-signed
+#           indoctrinatedrecluse Authenticode signature.
+#   Linux   (scripts/build-portable.sh, x64 + arm64): portable tar.gz.
+#   macOS   (scripts/build-portable.sh, arm64 + x64): portable tar.gz with an
+#           ad-hoc signed Anuket.app bundle.
+#
+# Signing is Windows-only; the macOS bundle uses an ad-hoc signature so the
+# arm64 executable can launch without a developer certificate.
 
 on:
   push:
@@ -12,7 +20,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -20,7 +28,7 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows installer and portable package
+    name: Windows package (x64)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -32,7 +40,7 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-portable
+          shared-key: release-windows
 
       - name: Ensure Inno Setup
         shell: powershell
@@ -57,21 +65,15 @@ jobs:
         shell: powershell
         run: ./scripts/build-portable.ps1 -Sign
 
-      - name: Create or update GitHub release
+      - name: Verify Windows release assets
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
           $zips = @(Get-ChildItem dist/*.zip -ErrorAction SilentlyContinue)
           if ($zips.Count -eq 0) { throw "portable zip was not produced" }
-          $zip = $zips[0].FullName
           $setups = @(Get-ChildItem dist/*-setup.exe -ErrorAction SilentlyContinue)
           if ($setups.Count -eq 0) { throw "Windows installer (setup.exe) was not produced" }
-          $setup = $setups[0].FullName
-          $sums = (Resolve-Path dist/SHA256SUMS.txt).Path
-          $sumLines = Get-Content $sums
-          foreach ($asset in @($zip, $setup)) {
+          $sumLines = Get-Content (Resolve-Path dist/SHA256SUMS.txt)
+          foreach ($asset in @($zips[0].FullName, $setups[0].FullName)) {
             $name = Split-Path -Leaf $asset
             if (-not ($sumLines -match [regex]::Escape($name))) {
               throw "SHA256SUMS.txt has no entry for $name"
@@ -81,14 +83,6 @@ jobs:
           $manifests += @(Get-ChildItem packaging/winget -Recurse -Filter *.yaml -ErrorAction SilentlyContinue |
             Sort-Object FullName | ForEach-Object { $_.FullName })
           if ($manifests.Count -lt 4) { throw "Scoop/winget manifests were not generated" }
-          $files = @($zip, $setup, $sums) + $manifests
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            & gh release upload $tag @files --clobber
-          } else {
-            & gh release create $tag @files --title "Anuket $tag" --generate-notes --verify-tag
-          }
-          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with exit code $LASTEXITCODE" }
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v5
@@ -101,3 +95,173 @@ jobs:
             packaging/scoop/anuket.json
             packaging/winget/**/*.yaml
           if-no-files-found: error
+
+  linux:
+    name: Linux package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxkbcommon-x11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-${{ matrix.arch }}
+
+      - name: Build portable package
+        run: ./scripts/build-portable.sh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: linux-${{ matrix.arch }}-package
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  macos:
+    name: macOS package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-macos-${{ matrix.arch }}
+
+      - name: Build portable package
+        run: ./scripts/build-portable.sh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: macos-${{ matrix.arch }}-package
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download workflow artifacts
+        uses: actions/download-artifact@v5
+        with:
+          pattern: "*-package"
+          path: release
+
+      - name: Verify and aggregate release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+
+          # Every platform manifest must verify against the files next to it.
+          while IFS= read -r manifest; do
+            dir="$(dirname "$manifest")"
+            echo "==> verifying ${manifest#release/}"
+            (cd "$dir" && sha256sum --check --strict --quiet SHA256SUMS.txt)
+          done < <(find release -type f -name SHA256SUMS.txt | LC_ALL=C sort)
+
+          expected=(
+            "anuket-v${version}-windows-x64-portable.zip"
+            "anuket-v${version}-windows-x64-setup.exe"
+            "anuket-v${version}-linux-x64-portable.tar.gz"
+            "anuket-v${version}-linux-arm64-portable.tar.gz"
+            "anuket-v${version}-macos-arm64-portable.tar.gz"
+            "anuket-v${version}-macos-x64-portable.tar.gz"
+          )
+          assets="release/assets"
+          mkdir -p "$assets"
+          for name in "${expected[@]}"; do
+            found="$(find release -type f -name "$name" | head -n 1)"
+            if [ -z "$found" ]; then
+              echo "error: missing release asset: $name" >&2
+              exit 1
+            fi
+            cp "$found" "$assets/$name"
+          done
+
+          # One combined checksum manifest covering every published archive.
+          (
+            cd "$assets"
+            for name in "${expected[@]}"; do
+              sha256sum "$name"
+            done | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            sha256sum --check --strict --quiet SHA256SUMS.txt
+          )
+
+          # Scoop + winget manifests are generated by the Windows build.
+          scoop="$(find release -type f -path '*/packaging/scoop/anuket.json' | head -n 1)"
+          if [ -z "$scoop" ]; then
+            echo "error: Scoop manifest was not generated" >&2
+            exit 1
+          fi
+          cp "$scoop" "$assets/anuket.json"
+          winget_count=0
+          while IFS= read -r yaml; do
+            cp "$yaml" "$assets/$(basename "$yaml")"
+            winget_count=$((winget_count + 1))
+          done < <(find release -type f -path '*/packaging/winget/*' -name '*.yaml' | LC_ALL=C sort)
+          if [ "$winget_count" -lt 3 ]; then
+            echo "error: winget manifests were not generated ($winget_count found)" >&2
+            exit 1
+          fi
+
+          upload=()
+          while IFS= read -r file; do
+            upload+=("$file")
+          done < <(find "$assets" -maxdepth 1 -type f | LC_ALL=C sort)
+          echo "==> release assets:"
+          for file in "${upload[@]}"; do
+            echo "    $(basename "$file")"
+          done
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${upload[@]}" --clobber
+          else
+            gh release create "$tag" "${upload[@]}" \
+              --title "Anuket $tag" --generate-notes --verify-tag
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

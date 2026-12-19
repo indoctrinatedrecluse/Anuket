@@ -87,6 +87,56 @@ fn landlock_merge_promotes_shared_paths_to_write() {
 }
 
 #[test]
+fn landlock_file_rules_use_only_file_access_rights() {
+    use anuket_platform::sandbox::landlock::{
+        rule_allowed_access, LANDLOCK_ACCESS_FILE_MASK, LANDLOCK_ACCESS_FS_READ_DIR,
+        LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
+        LANDLOCK_ACCESS_FS_WRITE_FILE,
+    };
+
+    // A writable device node (e.g. `/dev/null`) is a non-directory parent: the
+    // kernel rejects directory-only rights on it with EINVAL.
+    let write_file = LandlockRule {
+        path: PathBuf::from("/dev/null"),
+        write: true,
+    };
+    let allowed = rule_allowed_access(&write_file, false, 4);
+    assert_ne!(allowed & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+    assert_ne!(allowed & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+    assert_eq!(allowed & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+    assert_eq!(allowed & !LANDLOCK_ACCESS_FILE_MASK, 0);
+
+    let read_file = LandlockRule {
+        path: PathBuf::from("/etc/hosts"),
+        write: false,
+    };
+    let allowed = rule_allowed_access(&read_file, false, 4);
+    assert_ne!(allowed & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+    assert_eq!(allowed & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+    assert_eq!(allowed & !LANDLOCK_ACCESS_FILE_MASK, 0);
+
+    // `TRUNCATE` only exists from ABI 3 onwards.
+    assert_eq!(
+        rule_allowed_access(&write_file, false, 2) & LANDLOCK_ACCESS_FS_TRUNCATE,
+        0
+    );
+    assert_ne!(
+        rule_allowed_access(&write_file, false, 3) & LANDLOCK_ACCESS_FS_TRUNCATE,
+        0
+    );
+
+    // Directories keep the directory-only rights.
+    let write_dir = LandlockRule {
+        path: PathBuf::from("/work"),
+        write: true,
+    };
+    assert_eq!(
+        rule_allowed_access(&write_dir, true, 4) & LANDLOCK_ACCESS_FS_READ_DIR,
+        LANDLOCK_ACCESS_FS_READ_DIR
+    );
+}
+
+#[test]
 fn secret_environment_names_are_recognised() {
     for name in [
         "OPENAI_API_KEY",
