@@ -2624,7 +2624,12 @@ mod console_window {
         fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
         fn FreeConsole() -> i32;
         fn AllocConsole() -> i32;
+        fn SetStdHandle(which: u32, handle: isize) -> i32;
     }
+
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 
     /// Release the console only when this process is its sole client — i.e. the
     /// console was created just for this launch (double-clicking the exe).
@@ -2637,6 +2642,18 @@ mod console_window {
             return;
         }
         if unsafe { FreeConsole() } != 0 {
+            // `FreeConsole` closes the console handles, but the process's
+            // standard handle slots keep referencing those now-closed handles.
+            // Any later `Command::spawn()` that inherits stdio (the updater
+            // launching the installer, Explorer reveal, opening a URL) then
+            // fails in `CreateProcessW` with "The handle is invalid" (os error
+            // 6) or "The request is not supported" (os error 50). Clear the
+            // slots so children inherit no console handles.
+            unsafe {
+                SetStdHandle(STD_INPUT_HANDLE, 0);
+                SetStdHandle(STD_OUTPUT_HANDLE, 0);
+                SetStdHandle(STD_ERROR_HANDLE, 0);
+            }
             RELEASED.store(true, Ordering::SeqCst);
         }
     }

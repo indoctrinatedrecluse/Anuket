@@ -52,19 +52,27 @@ pub(crate) fn open_external_url(url: &str) {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return;
     }
+    // Detach stdio: the installed Windows shell frees its console on launch,
+    // so inheriting the stale standard handles fails in CreateProcess.
+    let detached = |program: &str| {
+        let mut command = std::process::Command::new(program);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    };
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        let _ = detached("cmd").args(["/C", "start", "", url]).spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        let _ = detached("open").arg(url).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = detached("xdg-open").arg(url).spawn();
     }
 }
 

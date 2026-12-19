@@ -24,6 +24,7 @@ Cross-platform release hotfix: Anuket now ships portable builds for Linux and ma
 - `anuket-platform/tests/sandbox.rs` no longer imports `SandboxPlan` on non-Windows targets, removing a compiler warning.
 - Linux arm64 builds: the Landlock `open` declaration now takes `*const c_char` instead of a hard-coded `*const i8`, so `anuket-platform` compiles on aarch64 Linux (where `c_char` is `u8`) as well as x86_64.
 - SDK toolchain detection is no longer a bottleneck: `anuket-ide::sdk::detect` probes version strings on a bounded worker pool (12 threads) instead of sequentially, and the shell caches the resulting `SdkSnapshot` per project root (`viewmodel::cached_sdk`, 30 s TTL). Previously every view-model refresh re-probed dozens of tools with a 1.8 s timeout each, stalling the controller worker for 20–30 s on Windows and making the controller tests flaky; the explicit IDE "redetect SDK" action still performs a fresh scan.
+- In-app updates from the installed Windows build no longer fail with "The request is not supported" (os error 50): the shell releases its exclusive console with `FreeConsole` and now also clears the process's standard handle slots (`SetStdHandle(..., NULL)`), which otherwise still referenced the closed console handles and made `CreateProcess` fail for any child spawned with inherited stdio (the updater's installer launch, Explorer reveal, opening a URL). The updater additionally launches the installer, file manager and shell opener with NUL stdio so they never depend on the parent's handles.
 
 ### Changed
 

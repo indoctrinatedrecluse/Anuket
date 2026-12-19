@@ -5,10 +5,11 @@
 //! current platform, verifying it against the published `SHA256SUMS.txt`
 //! asset. Pure parsing and comparison live in `anuket_platform::update`.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anuket_platform::update::{self, ReleaseAsset, UpdateCheck};
@@ -265,12 +266,27 @@ pub fn default_update_dir() -> PathBuf {
     std::env::temp_dir().join("anuket-updates")
 }
 
+/// Build a command for a detached helper (installer, file manager, shell
+/// opener) that never inherits this process's standard handles. An installed
+/// Windows build launched from a shortcut frees its console and has no valid
+/// std handles left, so inheriting them makes `CreateProcess` fail with
+/// "The request is not supported" (os error 50); NUL handles always work and
+/// these helpers are GUI processes that need no console I/O.
+fn detached_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
 /// Launch a downloaded Windows setup unattended, updating the existing
 /// install in place. Inno Setup closes the running app (via
 /// `/CLOSEAPPLICATIONS`), upgrades the files and relaunches Anuket because
 /// `/UPDATE=1` marks an update pass.
 pub fn spawn_silent_installer(setup: &Path, install_dir: &Path) -> Result<()> {
-    let mut command = Command::new(setup);
+    let mut command = detached_command(setup);
     for arg in update::installer_silent_args(Some(install_dir)) {
         #[cfg(target_os = "windows")]
         if let Some(dir) = arg.strip_prefix("/DIR=") {
@@ -291,7 +307,7 @@ pub fn spawn_silent_installer(setup: &Path, install_dir: &Path) -> Result<()> {
 /// Launch a downloaded Windows setup interactively so the user can install
 /// Anuket or update a portable copy through the wizard.
 pub fn spawn_interactive_installer(setup: &Path) -> Result<()> {
-    Command::new(setup)
+    detached_command(setup)
         .spawn()
         .with_context(|| format!("launch installer {}", setup.display()))?;
     Ok(())
@@ -301,18 +317,18 @@ pub fn spawn_interactive_installer(setup: &Path) -> Result<()> {
 pub fn reveal_in_explorer(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("explorer")
+        let _ = detached_command("explorer")
             .arg(format!("/select,{}", path.display()))
             .spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg("-R").arg(path).spawn();
+        let _ = detached_command("open").arg("-R").arg(path).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(parent) = path.parent() {
-            let _ = Command::new("xdg-open").arg(parent).spawn();
+            let _ = detached_command("xdg-open").arg(parent).spawn();
         }
     }
 }
