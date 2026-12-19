@@ -112,7 +112,7 @@ pub const LINUX_SYSTEM_WRITE_PATHS: &[&str] = &["/dev/null", "/dev/zero", "/dev/
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use std::ffi::{c_int, c_long, c_void, CString};
+    use std::ffi::{c_char, c_int, c_long, c_void, CString};
     use std::io;
     use std::os::unix::ffi::OsStrExt;
 
@@ -140,8 +140,10 @@ mod sys {
 
     unsafe extern "C" {
         pub fn syscall(number: c_long, ...) -> c_long;
+        // `c_char` is `u8` on aarch64-linux and `i8` on x86_64-linux, so the
+        // extern signature must use `c_char` rather than a fixed `i8`.
         #[link_name = "open"]
-        pub fn ll_open(pathname: *const i8, flags: c_int, ...) -> c_int;
+        pub fn ll_open(pathname: *const c_char, flags: c_int, ...) -> c_int;
         #[link_name = "close"]
         pub fn ll_close(fd: c_int) -> c_int;
         pub fn prctl(option: c_int, ...) -> c_int;
