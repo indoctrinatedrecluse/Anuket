@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anuket_agent::{Agent, AgentRun};
 use anuket_core::{AppCore, SessionView, build_provider};
-use anuket_events::Event;
+use anuket_events::{Event, EventKind};
 use anuket_models::ProviderConfig;
 use anuket_ui::{ShellCommand, ShellController, ShellUpdate};
 use anyhow::{Context, Result};
@@ -300,7 +300,28 @@ impl Worker {
                 self.session_id = Some(session_id);
                 self.status(status);
             }
-            Err(error) => self.status(format!("Agent error: {error:#}")),
+            Err(error) => {
+                // A run that threw instead of returning a terminal `AgentRun`
+                // would leave the persisted session mid-flight, so the shell
+                // keeps showing an agent that never finishes. Record the
+                // terminal state and publish the failure like the agent does.
+                if let Some(agent) = self.agent.as_ref() {
+                    let _ = self
+                        .core
+                        .storage
+                        .set_session_status(agent.session_id, "failed");
+                    if let Some(task_id) = agent.task_id {
+                        let _ = self.core.storage.set_task_status(task_id, "failed");
+                    }
+                    let event = Event::now(EventKind::AgentFailed {
+                        session_id: agent.session_id,
+                        error: format!("{error:#}"),
+                    });
+                    let _ = self.core.storage.append_event(agent.session_id, &event);
+                    self.core.events.publish(event);
+                }
+                self.status(format!("Agent error: {error:#}"));
+            }
         }
         let view = self.recover_view();
         self.publish_view(&view);
@@ -477,6 +498,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Everything the shell side can observe from the controller worker: the
+    /// latest view-model snapshot plus the status lines it reported.
+    #[derive(Default)]
+    struct Observed {
+        model: Option<UiModel>,
+        statuses: Vec<String>,
+    }
+
+    impl Observed {
+        fn refresh(&mut self, controller: &LiveController) {
+            for update in controller.drain_updates() {
+                match update {
+                    ShellUpdate::Model(model) => self.model = Some(*model),
+                    ShellUpdate::Status(text) => {
+                        if self.statuses.last().is_none_or(|last| *last != text) {
+                            self.statuses.push(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Session states the runtime reports as finished: nothing more will happen.
+    fn terminal_status(status: &str) -> bool {
+        matches!(
+            status.to_ascii_lowercase().as_str(),
+            "completed" | "failed" | "stopped" | "cancelled"
+        )
+    }
+
     #[test]
     fn controller_approves_gated_demo_calls_until_completion() {
         let root = temp_workspace("demo");
@@ -487,35 +539,49 @@ mod tests {
         let controller = spawn_controller(&root, config);
         controller.dispatch(ShellCommand::SendPrompt("run the scripted demo".to_string()));
 
-        let deadline = Instant::now() + Duration::from_secs(40);
-        let mut latest: Option<UiModel> = None;
-        let mut approved_tool: Option<String> = None;
-        while Instant::now() < deadline {
-            for update in controller.drain_updates() {
-                if let ShellUpdate::Model(model) = update {
-                    latest = Some(*model);
-                }
+        // Answer every gate the shell shows. The latch is released as soon as
+        // the pending approval clears, so the same tool gating twice gets two
+        // decisions instead of being swallowed, and any terminal state ends the
+        // wait immediately instead of burning the deadline.
+        let started = Instant::now();
+        let mut observed = Observed::default();
+        let mut decision_sent = false;
+        while started.elapsed() < Duration::from_secs(60) {
+            observed.refresh(&controller);
+            let Some(model) = observed.model.as_ref() else {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            };
+            if terminal_status(&model.session_status) {
+                break;
             }
-            if let Some(model) = latest.as_ref() {
-                if model.session_status.eq_ignore_ascii_case("completed") {
-                    break;
+            match &model.pending_approval {
+                Some(_) if !decision_sent => {
+                    decision_sent = true;
+                    controller.dispatch(ShellCommand::ApprovePending);
                 }
-                if let Some(pending) = &model.pending_approval {
-                    if approved_tool.as_deref() != Some(pending.tool.as_str()) {
-                        approved_tool = Some(pending.tool.clone());
-                        controller.dispatch(ShellCommand::ApprovePending);
-                    }
-                }
+                None => decision_sent = false,
+                _ => {}
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        let elapsed = started.elapsed();
 
-        let model = latest.expect("model updates published");
+        let model = observed.model.expect("model updates published");
         assert!(
             model.session_status.eq_ignore_ascii_case("completed"),
-            "status={} pending={:?}",
+            "status={} pending={:?} after {elapsed:?}; controller said: {:?}; tool runs: {:?}",
             model.session_status,
-            model.pending_approval.as_ref().map(|p| p.tool.clone())
+            model
+                .pending_approval
+                .as_ref()
+                .map(|pending| pending.tool.clone()),
+            observed.statuses,
+            model
+                .tool_runs
+                .iter()
+                .map(|run| format!("{}={:?}", run.tool, run.ok))
+                .collect::<Vec<_>>(),
         );
         assert!(
             model

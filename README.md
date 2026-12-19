@@ -444,7 +444,7 @@ Design and planning material (the architecture note and the visual reference bri
 
 ## Status & scope
 
-Shipped: v1.2.0 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 43 provider presets plus subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters, Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. `cargo test --workspace` runs 203 unit and integration tests (including the cross-platform sandbox suite) and CI builds the shell on Windows and Linux.
+Shipped: v1.2.0 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 43 provider presets plus subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters, Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. `cargo test --workspace` runs 203 unit and integration tests (including the cross-platform sandbox suite), and CI runs the suite on Windows and Linux. The Linux job is a portability gate, not a release target: releases are Windows-only, but Landlock enforcement — the `pre_exec` hook and raw syscalls behind `#[cfg(target_os = "linux")]` — compiles and runs nowhere else, and the job builds `anuket-app` against a second target. The macOS Seatbelt profile generator is pure and unit-tested on every runner; its `sandbox-exec` launch branch is not built in CI.
 
 Deliberately not there yet:
 

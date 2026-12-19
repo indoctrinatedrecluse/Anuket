@@ -1164,6 +1164,12 @@ mod tests {
         assert_eq!(slugs["a_b"], "a-b-3");
     }
 
+    /// Compare through the OS resolver: a temp directory can be spelled with
+    /// short (8.3) components on Windows runners, and git resolves them.
+    fn resolved(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
     fn init_git_repo(root: &Path) {
         let run = |args: &[&str]| {
             let out = std::process::Command::new("git")
@@ -1249,7 +1255,13 @@ mod tests {
             assert!(outcome.session_id.is_some());
             assert!(outcome.task_id.is_some());
             let worktree = outcome.worktree.as_ref().expect("worktree path");
-            assert!(worktree.starts_with(root.join(".anuket").join("worktrees")));
+            let expected = resolved(&root.join(".anuket").join("worktrees"));
+            assert!(
+                resolved(worktree).starts_with(&expected),
+                "worktree {} is not under {}",
+                worktree.display(),
+                expected.display()
+            );
             let expected_branch = format!("anuket/task-{}", outcome.id);
             assert_eq!(outcome.branch.as_deref(), Some(expected_branch.as_str()));
             let written = format!("out/{}.txt", outcome.id);
