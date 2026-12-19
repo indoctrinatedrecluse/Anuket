@@ -31,9 +31,9 @@ jobs:
         with:
           shared-key: release-portable
 
-      - name: Build portable package
-        shell: pwsh
-        run: ./scripts/build-portable.ps1
+      - name: Build portable package (self-signed)
+        shell: powershell
+        run: ./scripts/build-portable.ps1 -Sign
 
       - name: Create or update GitHub release
         shell: pwsh

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Live agent control inside the desktop shell: the GPUI window now attaches a `LiveController` worker thread that runs prompts, streams refreshed view models from the event bus, answers approval gates (Approve / Deny) and cancels in-flight runs without leaving the app. A compact agent bar above the status bar hosts the prompt composer (`Enter` to send, `Ctrl+Enter` from anywhere), status pill, pending-tool detail and run controls; `--ui` launches and no-argument desktop launches both wire the controller for BYOK/local providers.
 - GitHub Actions CI workflow (`.github/workflows/ci.yml`) running the workspace test suite on Windows and Linux plus the `gpui-shell` release build on Windows, with a CI badge in the README.
+- Self-signed code-signing pipeline for `indoctrinatedrecluse`: `scripts/new-signing-cert.ps1` creates a standard root CA (`CN=indoctrinatedrecluse Root CA, O=indoctrinatedrecluse`) and an EKU Code Signing leaf issued by it, exports the public certificates, and optionally a PFX; `scripts/sign.ps1` applies SHA-256 Authenticode signatures via `signtool.exe` (with `Set-AuthenticodeSignature` fallback) and verifies the signer. `scripts/build-portable.ps1 -Sign` and the tag-triggered release workflow now self-sign `anuket.exe` and ship the public chain plus `docs/SIGNING.md` in the portable package (opt-in root trust instructions included).
 
 ## [1.0.1] - 2026-12-19
 

@@ -10,6 +10,8 @@
         assets/icons/anuket.ico     multi-size application icon
         assets/icons/anuket.png     1024px master mark
         examples/demo-workspace/    scripted demo project for `--provider demo`
+        signing/                    public roots for the self-signed code-signing cert
+        docs/SIGNING.md             how to verify/trust the self-signed signature
         README.md, CHANGELOG.md, LICENSE, LICENSE.GPL-3.0
         SHA256SUMS.txt              checksums of every packaged file
       dist/anuket-v<version>-windows-x64-portable.zip
@@ -31,15 +33,35 @@
 .PARAMETER SkipBuild
     Reuse an existing release executable instead of running cargo.
 
+.PARAMETER Sign
+    Self-sign the packaged executable. Creates (or reuses) the
+    indoctrinatedrecluse root CA and code-signing certificate via
+    scripts/new-signing-cert.ps1, signs with scripts/sign.ps1, and ships the
+    public certificate chain under signing/.
+
+.PARAMETER NoSign
+    Never sign, even when a matching code-signing certificate is already in
+    the current user's certificate store.
+
+.PARAMETER SigningCertThumbprint
+    Sign with this specific certificate thumbprint instead of looking up the
+    default indoctrinatedrecluse code-signing certificate.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -Offline
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -Offline -Sign
 #>
 param(
     [string]$Version = "",
     [string]$OutDir = "dist",
     [string]$Target = "",
     [switch]$Offline,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Sign,
+    [switch]$NoSign,
+    [string]$SigningCertThumbprint = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -135,6 +157,58 @@ Write-Host "==> staging $stageName"
 $exeDst = Join-Path $stageDir "anuket.exe"
 Copy-Item -Path $exePath -Destination $exeDst -Force
 
+# ---------------------------------------------------------------------------
+# Code signing (self-signed indoctrinatedrecluse CA -> code-signing cert)
+# ---------------------------------------------------------------------------
+
+$signingDir = Join-Path $repoRoot "assets\signing"
+$signedExe = $false
+if ($NoSign)
+{
+    Write-Host "   code signing: skipped (-NoSign)"
+}
+else
+{
+    $certScript = Join-Path $PSScriptRoot "new-signing-cert.ps1"
+    $signScript = Join-Path $PSScriptRoot "sign.ps1"
+    if ($Sign -and -not $SigningCertThumbprint)
+    {
+        Write-Host "==> preparing self-signed code-signing certificate (indoctrinatedrecluse)"
+        $LASTEXITCODE = 0
+        & $certScript -OutDir $signingDir
+        if ($LASTEXITCODE -ne 0) { throw "self-signed certificate generation failed" }
+    }
+
+    $haveCert = [bool]$SigningCertThumbprint
+    if (-not $haveCert)
+    {
+        $leafSubject = "CN=indoctrinatedrecluse, O=indoctrinatedrecluse"
+        foreach ($candidate in @(Get-ChildItem -Path Cert:\CurrentUser\My -CodeSigningCert -ErrorAction SilentlyContinue))
+        {
+            if ($candidate.HasPrivateKey -and $candidate.Subject -eq $leafSubject -and $candidate.NotAfter -gt (Get-Date).AddDays(1))
+            {
+                $haveCert = $true
+                break
+            }
+        }
+    }
+
+    if ($haveCert)
+    {
+        Write-Host "==> signing anuket.exe with the self-signed indoctrinatedrecluse certificate"
+        $signParams = @{ Path = $exeDst }
+        if ($SigningCertThumbprint) { $signParams.Thumbprint = $SigningCertThumbprint }
+        $LASTEXITCODE = 0
+        & $signScript @signParams
+        if ($LASTEXITCODE -ne 0) { throw "code signing failed" }
+        $signedExe = $true
+    }
+    else
+    {
+        Write-Host "   code signing: skipped (no indoctrinatedrecluse code-signing certificate; pass -Sign to create one)"
+    }
+}
+
 # Icon assets (also embedded in the exe; shipped alongside for shortcuts,
 # Explorer associations and documentation).
 Copy-Packaged "assets\icons\anuket.ico"
@@ -145,6 +219,18 @@ Copy-Packaged "LICENSE"
 Copy-Packaged "LICENSE.GPL-3.0"
 Copy-Packaged "README.md"
 if (Test-Path (Join-Path $repoRoot "CHANGELOG.md")) { Copy-Packaged "CHANGELOG.md" }
+if (Test-Path (Join-Path $repoRoot "docs\SIGNING.md")) { Copy-Packaged "docs\SIGNING.md" }
+
+# Public certificates for the self-signed code-signing chain (never private keys).
+if ($signedExe -and (Test-Path $signingDir))
+{
+    $stageSigning = Join-Path $stageDir "signing"
+    New-Item -ItemType Directory -Force -Path $stageSigning | Out-Null
+    foreach ($certFile in @(Get-ChildItem -Path $signingDir -File | Where-Object { $_.Extension -in @(".cer", ".pem") }))
+    {
+        Copy-Item -Path $certFile.FullName -Destination (Join-Path $stageSigning $certFile.Name) -Force
+    }
+}
 
 # Demo workspace so the portable build can be tried without any setup:
 #   anuket.exe examples\demo-workspace --provider demo --prompt "..." --ui
