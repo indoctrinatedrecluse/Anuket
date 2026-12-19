@@ -135,6 +135,12 @@ impl GitService {
     /// (created from `base`, or `HEAD` when omitted); if the branch already
     /// exists it is attached instead of re-created. With `branch = None` the
     /// worktree is detached at `base` (default `HEAD`).
+    ///
+    /// The returned [`WorktreeInfo::path`] is always the `path` that was
+    /// requested, never git's rendering of it: `git worktree list` reports
+    /// resolved paths, which on Windows can differ from the caller's spelling
+    /// (expanded 8.3 components, forward slashes), and callers build further
+    /// paths from it.
     pub fn worktree_add(
         &self,
         path: &Path,
@@ -168,15 +174,18 @@ impl GitService {
                 anyhow::bail!("git worktree add failed: {}", stderr.trim());
             }
         }
+        // Match on the filesystem identity, then keep the caller's spelling so
+        // the path stays a child of the project root it was derived from.
         let list = self.worktree_list().unwrap_or_default();
-        Ok(list
+        let mut info = list
             .into_iter()
             .find(|info| same_path(&info.path, path))
-            .unwrap_or_else(|| WorktreeInfo {
-                path: path.to_path_buf(),
-                branch: branch.map(ToOwned::to_owned),
-                ..WorktreeInfo::default()
-            }))
+            .unwrap_or_default();
+        info.path = path.to_path_buf();
+        if info.branch.is_none() {
+            info.branch = branch.map(ToOwned::to_owned);
+        }
+        Ok(info)
     }
 
     /// Remove a linked worktree. Missing or already-pruned worktrees are not
@@ -338,6 +347,9 @@ prunable gitdir file points to non-existent location
             .worktree_add(&wt_path, Some("anuket/task-one"), None)
             .unwrap();
         assert_eq!(info.branch.as_deref(), Some("anuket/task-one"));
+        // The reported path is the requested one, so callers can keep joining
+        // paths under the project root they started from.
+        assert_eq!(info.path, wt_path);
         assert!(wt_path.join("README.md").is_file());
         assert_eq!(service.worktree_list().unwrap().len(), 2);
 

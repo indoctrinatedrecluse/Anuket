@@ -15,8 +15,10 @@ anyhow.workspace = true
 serde.workspace = true
 
 # Spike #1: enable to render the real GPUI shell (primary, §19.3).
+# `x11`/`wayland` turn on the Linux display backends; they are no-ops on
+# Windows and macOS, where the platform crate is selected by target instead.
 gpui = { workspace = true, optional = true }
-gpui_platform = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true, features = ["x11", "wayland"] }
 
 [features]
 default = []

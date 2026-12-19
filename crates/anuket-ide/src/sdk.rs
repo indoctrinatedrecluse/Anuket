@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -341,26 +342,70 @@ fn version_of(path: &Path, args: &[&str]) -> String {
     "installed".to_string()
 }
 
+/// Maximum number of version probes that run concurrently during `detect`.
+const PROBE_WORKERS: usize = 12;
+
 /// Probe PATH for every known tool and read manifests/frameworks from `root`.
+///
+/// Version probes spawn real processes with a per-tool timeout, so they run
+/// on a small worker pool: one slow or hanging toolchain must not hold up
+/// detection for every other tool (detection used to take tens of seconds on
+/// machines with many toolchains installed).
 pub fn detect(root: &Path) -> SdkSnapshot {
-    let mut toolchains = Vec::new();
-    for spec in TOOL_SPECS {
-        for command in spec.commands {
-            if let Some(path) = find_executable(command) {
-                let version = version_of(&path, spec.version_args);
-                toolchains.push(DetectedToolchain {
-                    id: spec.id.to_string(),
-                    name: spec.name.to_string(),
-                    kind: spec.kind,
-                    language: spec.language.to_string(),
-                    command: (*command).to_string(),
-                    path: path.display().to_string(),
-                    version,
-                });
-                break;
+    let located: Vec<(&'static ToolSpec, &'static str, PathBuf)> = TOOL_SPECS
+        .iter()
+        .filter_map(|spec| {
+            spec.commands.iter().find_map(|command| {
+                find_executable(command).map(|path| (spec, *command, path))
+            })
+        })
+        .collect();
+
+    let next = AtomicUsize::new(0);
+    let workers = PROBE_WORKERS.min(located.len());
+    let mut collected: Vec<Vec<(usize, DetectedToolchain)>> = Vec::new();
+    std::thread::scope(|scope| {
+        let located = &located;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((spec, command, path)) = located.get(index) else {
+                            break;
+                        };
+                        local.push((
+                            index,
+                            DetectedToolchain {
+                                id: spec.id.to_string(),
+                                name: spec.name.to_string(),
+                                kind: spec.kind,
+                                language: spec.language.to_string(),
+                                command: (*command).to_string(),
+                                path: path.display().to_string(),
+                                version: version_of(path, spec.version_args),
+                            },
+                        ));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                collected.push(local);
             }
         }
+    });
+
+    let mut ordered: Vec<Option<DetectedToolchain>> = vec![None; located.len()];
+    for (index, toolchain) in collected.into_iter().flatten() {
+        ordered[index] = Some(toolchain);
     }
+    let toolchains: Vec<DetectedToolchain> = ordered.into_iter().flatten().collect();
+
     let manifests = detect_manifests(root);
     let frameworks = detect_frameworks(root);
     SdkSnapshot {

@@ -74,17 +74,33 @@ pub fn handled_fs_mask(abi: u32) -> u64 {
     mask
 }
 
-/// Access mask granted by a single rule.
+/// Access rights that the kernel accepts on a rule whose parent is not a
+/// directory (a regular file, device node, ...). Directory-only rights
+/// (`READ_DIR`, `REMOVE_*`, `MAKE_*`, `REFER`) on a file parent are rejected
+/// with `EINVAL`, so they are filtered out for such rules.
+pub const LANDLOCK_ACCESS_FILE_MASK: u64 = LANDLOCK_ACCESS_FS_EXECUTE
+    | LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_READ_FILE
+    | LANDLOCK_ACCESS_FS_TRUNCATE;
+
+/// Access mask granted by a single rule. `is_dir` must describe the file type
+/// of `rule.path`: the returned mask never contains directory-only rights for
+/// a non-directory parent.
 pub fn rule_allowed_access(rule: &LandlockRule, is_dir: bool, abi: u32) -> u64 {
     let handled = handled_fs_mask(abi);
-    if rule.write {
-        return handled;
-    }
-    let mut read = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE;
+    let mut allowed = if rule.write {
+        handled
+    } else {
+        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE
+    };
     if is_dir {
-        read |= LANDLOCK_ACCESS_FS_READ_DIR;
+        if !rule.write {
+            allowed |= LANDLOCK_ACCESS_FS_READ_DIR;
+        }
+    } else {
+        allowed &= LANDLOCK_ACCESS_FILE_MASK;
     }
-    read & handled
+    allowed & handled
 }
 
 /// Runtime/system paths appended to every sandboxed launch on Linux.

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anuket_platform::sandbox::{
     active_backend, is_secret_env_name, seatbelt_profile, self_test, windows_quote_arg,
-    LandlockRule, SandboxBackend, SandboxPlan, SandboxPolicy,
+    LandlockRule, SandboxBackend, SandboxPolicy,
 };
 
 struct TempDir(PathBuf);
@@ -59,7 +59,16 @@ fn seatbelt_profile_denies_by_default_and_scopes_writes() {
     assert!(profile.starts_with("(version 1)\n(deny default)\n"));
     assert!(!profile.contains("(allow network*)"));
     assert!(profile.contains("(allow file-read* file-write* (subpath \"/tmp/anuket ws\"))"));
-    assert!(profile.contains("(allow file-read* (subpath \"/usr\"))"));
+    assert!(profile.contains("(allow file-read* file-test-existence (subpath \"/usr\"))"));
+    // The loader needs executable mappings for system libraries or the child
+    // is killed by the kernel before main() runs.
+    assert!(profile.contains("(allow file-map-executable (subpath \"/System\"))"));
+    assert!(profile.contains("(allow file-map-executable (subpath \"/usr\"))"));
+    assert!(profile.contains("(allow process-info* (target same-sandbox))"));
+    assert!(profile.contains("(allow file-read* file-test-existence (literal \"/\"))"));
+    // The deny-default rule stays first so later grants are the only allowances.
+    assert_eq!(profile.matches("(deny default)").count(), 1);
+    assert!(!profile.contains("(allow default)"));
 
     let networked = policy.clone().with_network(true);
     assert!(seatbelt_profile(&networked).contains("(allow network*)"));
@@ -83,6 +92,56 @@ fn landlock_merge_promotes_shared_paths_to_write() {
                 write: false
             },
         ]
+    );
+}
+
+#[test]
+fn landlock_file_rules_use_only_file_access_rights() {
+    use anuket_platform::sandbox::landlock::{
+        rule_allowed_access, LANDLOCK_ACCESS_FILE_MASK, LANDLOCK_ACCESS_FS_READ_DIR,
+        LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
+        LANDLOCK_ACCESS_FS_WRITE_FILE,
+    };
+
+    // A writable device node (e.g. `/dev/null`) is a non-directory parent: the
+    // kernel rejects directory-only rights on it with EINVAL.
+    let write_file = LandlockRule {
+        path: PathBuf::from("/dev/null"),
+        write: true,
+    };
+    let allowed = rule_allowed_access(&write_file, false, 4);
+    assert_ne!(allowed & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+    assert_ne!(allowed & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+    assert_eq!(allowed & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+    assert_eq!(allowed & !LANDLOCK_ACCESS_FILE_MASK, 0);
+
+    let read_file = LandlockRule {
+        path: PathBuf::from("/etc/hosts"),
+        write: false,
+    };
+    let allowed = rule_allowed_access(&read_file, false, 4);
+    assert_ne!(allowed & LANDLOCK_ACCESS_FS_READ_FILE, 0);
+    assert_eq!(allowed & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+    assert_eq!(allowed & !LANDLOCK_ACCESS_FILE_MASK, 0);
+
+    // `TRUNCATE` only exists from ABI 3 onwards.
+    assert_eq!(
+        rule_allowed_access(&write_file, false, 2) & LANDLOCK_ACCESS_FS_TRUNCATE,
+        0
+    );
+    assert_ne!(
+        rule_allowed_access(&write_file, false, 3) & LANDLOCK_ACCESS_FS_TRUNCATE,
+        0
+    );
+
+    // Directories keep the directory-only rights.
+    let write_dir = LandlockRule {
+        path: PathBuf::from("/work"),
+        write: true,
+    };
+    assert_eq!(
+        rule_allowed_access(&write_dir, true, 4) & LANDLOCK_ACCESS_FS_READ_DIR,
+        LANDLOCK_ACCESS_FS_READ_DIR
     );
 }
 
@@ -135,6 +194,7 @@ fn self_test_runs_when_backend_available() {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use anuket_platform::sandbox::SandboxPlan;
 
     fn helper_path() -> &'static Path {
         Path::new(env!("CARGO_BIN_EXE_anuket-sandbox-helper"))
