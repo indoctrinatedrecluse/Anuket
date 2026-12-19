@@ -28,8 +28,18 @@ impl Workspace {
 
     /// Resolve a workspace-relative path, rejecting anything that escapes root.
     pub fn resolve(&self, relative: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+        let relative = relative.as_ref();
+        // Windows drive-letter and UNC roots must be rejected on every host so
+        // a model-supplied `C:/...` path cannot silently become a relative path
+        // on Linux or macOS.
+        if has_windows_root(relative) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "absolute path not allowed",
+            ));
+        }
         let mut out = PathBuf::new();
-        for comp in relative.as_ref().components() {
+        for comp in relative.components() {
             match comp {
                 Component::Normal(s) => out.push(s),
                 Component::CurDir => {}
@@ -55,6 +65,19 @@ impl Workspace {
     pub fn contains(&self, path: &Path) -> bool {
         path.starts_with(&self.root)
     }
+}
+
+/// True for Windows-style rooted paths (`C:...`, `\\server\share`) regardless
+/// of the host platform's path parser.
+fn has_windows_root(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    text.starts_with("\\\\")
 }
 
 #[cfg(test)]

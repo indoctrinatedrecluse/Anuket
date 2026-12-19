@@ -50,6 +50,14 @@ jobs:
       - name: Cargo test (workspace)
         run: cargo test --workspace --locked
 
+      # If a confined probe is killed by Seatbelt, surface the sandbox denials
+      # from the unified log so the failing operation is visible in CI.
+      - name: Collect macOS sandbox denials
+        if: failure() && runner.os == 'macOS'
+        run: |
+          sudo log show --style syslog --last 5m --predicate \
+            'eventMessage CONTAINS "Sandbox:" OR eventMessage CONTAINS "deny("' 2>/dev/null | tail -n 120 || true
+
       - name: Build desktop shell
         run: cargo build --release -p anuket-app --features gpui-shell --locked
 

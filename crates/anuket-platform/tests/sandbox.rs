@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anuket_platform::sandbox::{
     active_backend, is_secret_env_name, seatbelt_profile, self_test, windows_quote_arg,
-    LandlockRule, SandboxBackend, SandboxPlan, SandboxPolicy,
+    LandlockRule, SandboxBackend, SandboxPolicy,
 };
 
 struct TempDir(PathBuf);
@@ -59,7 +59,16 @@ fn seatbelt_profile_denies_by_default_and_scopes_writes() {
     assert!(profile.starts_with("(version 1)\n(deny default)\n"));
     assert!(!profile.contains("(allow network*)"));
     assert!(profile.contains("(allow file-read* file-write* (subpath \"/tmp/anuket ws\"))"));
-    assert!(profile.contains("(allow file-read* (subpath \"/usr\"))"));
+    assert!(profile.contains("(allow file-read* file-test-existence (subpath \"/usr\"))"));
+    // The loader needs executable mappings for system libraries or the child
+    // is killed by the kernel before main() runs.
+    assert!(profile.contains("(allow file-map-executable (subpath \"/System\"))"));
+    assert!(profile.contains("(allow file-map-executable (subpath \"/usr\"))"));
+    assert!(profile.contains("(allow process-info* (target same-sandbox))"));
+    assert!(profile.contains("(allow file-read* file-test-existence (literal \"/\"))"));
+    // The deny-default rule stays first so later grants are the only allowances.
+    assert_eq!(profile.matches("(deny default)").count(), 1);
+    assert!(!profile.contains("(allow default)"));
 
     let networked = policy.clone().with_network(true);
     assert!(seatbelt_profile(&networked).contains("(allow network*)"));
@@ -185,6 +194,7 @@ fn self_test_runs_when_backend_available() {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use anuket_platform::sandbox::SandboxPlan;
 
     fn helper_path() -> &'static Path {
         Path::new(env!("CARGO_BIN_EXE_anuket-sandbox-helper"))
