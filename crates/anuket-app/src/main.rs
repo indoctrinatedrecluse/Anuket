@@ -23,6 +23,7 @@
 //!   anuket . --recover <session-id> --provider echo --auto-approve
 //!   anuket . --provider demo --auto-approve --ui    (needs `--features gpui-shell`)
 
+mod controller;
 mod viewmodel;
 
 use std::path::{Path, PathBuf};
@@ -1015,10 +1016,10 @@ async fn main() -> Result<()> {
 
     // ---- Desktop shell launch (no arguments: e.g. double-clicking the exe) ----
     if desktop_launch {
-        let (provider_label, model_label) = desktop_provider_labels(&cli);
+        let (provider_label, model_label, live_config) = desktop_provider_config(&cli);
         let view = latest_session_view(&core);
         console_window::release_if_exclusive();
-        launch_ui(&core, &view, &provider_label, &model_label, false);
+        launch_ui(core, view, &provider_label, &model_label, false, live_config);
         drop(live_logger);
         return Ok(());
     }
@@ -1049,11 +1050,12 @@ async fn main() -> Result<()> {
             print_session_view(&view);
             if cli.ui {
                 launch_ui(
-                    &core,
-                    &view,
+                    core,
+                    view,
                     &format!("subscription:{}", kind.as_str()),
                     preset.label,
                     true,
+                    None,
                 );
             }
             return Ok(());
@@ -1085,7 +1087,7 @@ async fn main() -> Result<()> {
         let session_id = run_session_id(&outcome.run)
             .context("subscription run did not produce a session")?;
         let view = core.recover_session(session_id)?;
-        sync_handoff_after_run(
+        viewmodel::sync_handoff_after_run(
             &cli.root,
             &view,
             &format!("subscription:{}", kind.as_str()),
@@ -1097,11 +1099,12 @@ async fn main() -> Result<()> {
         println!("Database:   {}", db_path.display());
         if cli.ui {
             launch_ui(
-                &core,
-                &view,
+                core,
+                view,
                 &format!("subscription:{}", kind.as_str()),
                 preset.label,
                 false,
+                None,
             );
         }
         return Ok(());
@@ -1157,7 +1160,7 @@ async fn main() -> Result<()> {
             print_run(&run);
         }
         let after = core.recover_session(session_id)?;
-        sync_handoff_after_run(
+        viewmodel::sync_handoff_after_run(
             &cli.root,
             &after,
             provider_config.kind.as_str(),
@@ -1166,12 +1169,15 @@ async fn main() -> Result<()> {
         );
         print_session_view(&after);
         if cli.ui {
+            let provider_label = provider_config.kind.as_str().to_string();
+            let model_label = provider_config.effective_model();
             launch_ui(
-                &core,
-                &after,
-                provider_config.kind.as_str(),
-                &provider_config.effective_model(),
+                core,
+                after,
+                &provider_label,
+                &model_label,
                 true,
+                Some(provider_config),
             );
         }
         return Ok(());
@@ -1205,7 +1211,7 @@ async fn main() -> Result<()> {
     print_run(&run);
 
     let view = core.recover_session(session_id)?;
-    sync_handoff_after_run(
+    viewmodel::sync_handoff_after_run(
         &cli.root,
         &view,
         provider_config.kind.as_str(),
@@ -1216,12 +1222,15 @@ async fn main() -> Result<()> {
     println!("\nSession id: {session_id}");
     println!("Database:   {}", db_path.display());
     if cli.ui {
+        let provider_label = provider_config.kind.as_str().to_string();
+        let model_label = provider_config.effective_model();
         launch_ui(
-            &core,
-            &view,
-            provider_config.kind.as_str(),
-            &provider_config.effective_model(),
+            core,
+            view,
+            &provider_label,
+            &model_label,
             false,
+            Some(provider_config),
         );
     }
     drop(live_logger);
@@ -1271,72 +1280,16 @@ fn apply_ide_context(cli: &Cli, root: &Path, prompt: &str) -> String {
     }
 }
 
-/// Fold a finished/continued agent run back into the shared context handoff so
-/// the IDE opens the agent's changed files and pending approvals.
-fn sync_handoff_after_run(
-    root: &Path,
-    view: &SessionView,
-    provider_label: &str,
-    model_label: &str,
-    task_prompt: &str,
-) {
-    let mut handoff = anuket_ide::ContextHandoff::load(root);
-    handoff.set_surface("agent");
-    if let Some(session) = &view.session {
-        handoff.set_agent_session(&session.id.to_string(), Some(provider_label), Some(model_label));
-    }
-    let last_assistant = view
-        .messages
-        .iter()
-        .rev()
-        .find(|message| format!("{:?}", message.role) == "Assistant" && !message.content.trim().is_empty())
-        .map(|message| message.content.clone());
-    let mut changed_files: Vec<String> = view
-        .workspace_changes
-        .iter()
-        .map(|change| change.path.replace('\\', "/"))
-        .collect();
-    changed_files.sort();
-    changed_files.dedup();
-    let task = if task_prompt.trim().is_empty() {
-        handoff.agent.last_task.clone().unwrap_or_default()
-    } else {
-        task_prompt.trim().to_string()
-    };
-    if !task.is_empty() || !changed_files.is_empty() || last_assistant.is_some() {
-        handoff.record_agent_turn(&task, last_assistant.as_deref(), changed_files);
-    }
-    let running = view
-        .session
-        .as_ref()
-        .map(|session| session.status.eq_ignore_ascii_case("running"))
-        .unwrap_or(false);
-    handoff.set_agent_running(running);
-    handoff.set_pending_approval(
-        view.pending_approval
-            .as_ref()
-            .map(|pending| format!("{} — {}", pending.tool, pending.reason)),
-    );
-    let git = anuket_git::GitService::open(root);
-    if git.is_repo() {
-        if let Ok(status) = git.status() {
-            let branch = if status.detached {
-                "HEAD (detached)".to_string()
-            } else {
-                status.branch.clone().unwrap_or_else(|| "main".to_string())
-            };
-            handoff.set_git(Some(branch), Some(status.summary()));
-        }
-    }
-    let _ = handoff.save(root);
-}
-
+/// Launch the desktop shell, attaching a live agent controller when the
+/// caller supplies a BYOK/local provider configuration (subscription runs are
+/// one-shot and open the shell read-only).
 fn launch_ui(
-    core: &AppCore,
-    view: &SessionView,
+    core: AppCore,
+    view: SessionView,
     provider_label: &str,
     model_label: &str,
     recovered: bool,
+    live: Option<ProviderConfig>,
 ) {
     let prompt = view
         .messages
@@ -1345,14 +1298,34 @@ fn launch_ui(
         .map(|message| message.content.clone())
         .unwrap_or_default();
     let model = viewmodel::build_ui_model(
-        core,
-        view,
+        &core,
+        &view,
         provider_label,
         model_label,
         &prompt,
         recovered,
     );
-    if let Err(error) = anuket_ui::run_shell(model) {
+    let controller: Option<std::sync::Arc<dyn anuket_ui::ShellController>> = match live {
+        Some(config) => {
+            let session = view.session.as_ref().map(|session| session.id);
+            match controller::LiveController::spawn(
+                core,
+                session,
+                config,
+                provider_label.to_string(),
+                model_label.to_string(),
+                recovered,
+            ) {
+                Ok(controller) => Some(controller),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to start the live agent controller; opening a read-only shell");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if let Err(error) = anuket_ui::run_shell_with(model, controller) {
         // Open a fresh console if the desktop launch released the original one
         // so startup errors stay visible instead of vanishing.
         console_window::reclaim_if_released();
@@ -1361,24 +1334,29 @@ fn launch_ui(
 }
 
 /// Provider/model labels shown by the desktop shell when launched without
-/// running a task. Falls back to the built-in defaults when `anuket.toml` is
-/// missing or invalid so the window still opens.
-fn desktop_provider_labels(cli: &Cli) -> (String, String) {
+/// running a task, plus the live controller config (None for subscription
+/// presets, which are one-shot). Falls back to the built-in defaults when
+/// `anuket.toml` is missing or invalid so the window still opens.
+fn desktop_provider_config(cli: &Cli) -> (String, String, Option<ProviderConfig>) {
     match load_config(cli) {
         Ok(loaded) => match loaded.subscription_kind {
             Some(kind) => (
                 format!("subscription:{}", kind.as_str()),
                 kind.preset().label.to_string(),
+                None,
             ),
-            None => (
-                loaded.provider.kind.as_str().to_string(),
-                loaded.provider.effective_model(),
-            ),
+            None => {
+                let label = loaded.provider.kind.as_str().to_string();
+                let model = loaded.provider.effective_model();
+                (label, model, Some(loaded.provider))
+            }
         },
         Err(error) => {
             tracing::warn!(%error, "failed to load config for the desktop shell; using defaults");
             let fallback = ProviderConfig::default();
-            (fallback.kind.as_str().to_string(), fallback.effective_model())
+            let label = fallback.kind.as_str().to_string();
+            let model = fallback.effective_model();
+            (label, model, Some(fallback))
         }
     }
 }

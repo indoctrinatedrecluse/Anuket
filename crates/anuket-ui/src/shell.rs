@@ -15,6 +15,7 @@ mod git_view;
 mod ide;
 mod ide_view;
 mod intelligence;
+mod live;
 mod models;
 mod notifications;
 mod palette;
@@ -25,6 +26,7 @@ mod widgets;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anuket_ide::NotificationCategory;
 use gpui::{
@@ -35,7 +37,7 @@ use gpui::{
 };
 
 use crate::theme;
-use crate::{FunctionInfo, Surface, UiModel, intelligence::functions_for_file};
+use crate::{FunctionInfo, ShellController, Surface, UiModel, intelligence::functions_for_file};
 use widgets::{dot, mono_font, status_colors, surface_dot, truncate, ui_font};
 
 actions!(
@@ -67,6 +69,7 @@ actions!(
         PinContext,
         ToggleNotifications,
         ToggleCommandPalette,
+        SubmitAgentPrompt,
     ]
 );
 
@@ -102,11 +105,20 @@ pub(crate) struct Shell {
     pub(crate) palette: palette::PaletteState,
     pub(crate) show_notifications: bool,
     pub(crate) notification_filter: Option<NotificationCategory>,
+    pub(crate) controller: Option<Arc<dyn ShellController>>,
+    pub(crate) prompt_draft: String,
+    pub(crate) prompt_focused: bool,
+    pub(crate) agent_status: Option<String>,
     focus_handle: FocusHandle,
 }
 
 impl Shell {
-    fn new(window: &mut Window, cx: &mut Context<Self>, model: UiModel) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        model: UiModel,
+        controller: Option<Arc<dyn ShellController>>,
+    ) -> Self {
         let selected_node = model.scan.selected_file.clone();
         let selected_functions = model.scan.selected_functions.clone();
         let selected_task = model
@@ -141,6 +153,10 @@ impl Shell {
             palette: palette::PaletteState::new(),
             show_notifications: false,
             notification_filter: None,
+            controller,
+            prompt_draft: String::new(),
+            prompt_focused: false,
+            agent_status: None,
             focus_handle,
         };
         shell.spawn_terminal_poller(cx);
@@ -888,6 +904,9 @@ impl Render for Shell {
                     this.handle_palette_key(event, cx);
                     return;
                 }
+                if this.prompt_focused && this.handle_agent_key(event, cx) {
+                    return;
+                }
                 if this.show_notifications && event.keystroke.key == "escape" {
                     this.show_notifications = false;
                     cx.notify();
@@ -1006,6 +1025,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, _window, cx| {
                 this.palette_toggle(cx);
             }))
+            .on_action(cx.listener(|this, _: &SubmitAgentPrompt, _window, cx| {
+                this.submit_agent_prompt(cx);
+            }))
             .on_action(cx.listener(|this, _: &NextSurface, _window, cx| {
                 this.cycle_surface(1, cx);
             }))
@@ -1040,6 +1062,7 @@ impl Render for Shell {
                         el.child(self.render_activity_panel(cx))
                     }),
             )
+            .when_some(self.render_agent_bar(cx), |el, bar| el.child(bar))
             .child(self.render_status_bar())
             .when_some(self.render_notifications_drawer(cx), |el, drawer| {
                 el.child(drawer)
@@ -1069,7 +1092,7 @@ impl gpui::AssetSource for AnuketAssets {
     }
 }
 
-pub fn run(model: UiModel) -> anyhow::Result<()> {
+pub fn run(model: UiModel, controller: Option<Arc<dyn ShellController>>) -> anyhow::Result<()> {
     gpui_platform::application()
         .with_assets(AnuketAssets)
         .run(move |cx: &mut App| {
@@ -1100,6 +1123,7 @@ pub fn run(model: UiModel) -> anyhow::Result<()> {
             KeyBinding::new("ctrl-shift-h", FocusContext, None),
             KeyBinding::new("ctrl-shift-n", ToggleNotifications, None),
             KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
+            KeyBinding::new("ctrl-enter", SubmitAgentPrompt, None),
             KeyBinding::new("f1", ToggleCommandPalette, None),
         ]);
         let bounds = initial_bounds(cx);
@@ -1114,7 +1138,7 @@ pub fn run(model: UiModel) -> anyhow::Result<()> {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Shell::new(window, cx, model)),
+            |window, cx| cx.new(|cx| Shell::new(window, cx, model, controller)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

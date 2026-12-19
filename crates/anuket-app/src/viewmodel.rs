@@ -1684,3 +1684,65 @@ fn truncate(value: &str, max: usize) -> String {
         out
     }
 }
+
+/// Fold a finished/continued agent run back into the shared context handoff so
+/// the IDE opens the agent's changed files and pending approvals.
+pub fn sync_handoff_after_run(
+    root: &Path,
+    view: &SessionView,
+    provider_label: &str,
+    model_label: &str,
+    task_prompt: &str,
+) {
+    let mut handoff = ContextHandoff::load(root);
+    handoff.set_surface("agent");
+    if let Some(session) = &view.session {
+        handoff.set_agent_session(&session.id.to_string(), Some(provider_label), Some(model_label));
+    }
+    let last_assistant = view
+        .messages
+        .iter()
+        .rev()
+        .find(|message| {
+            format!("{:?}", message.role) == "Assistant" && !message.content.trim().is_empty()
+        })
+        .map(|message| message.content.clone());
+    let mut changed_files: Vec<String> = view
+        .workspace_changes
+        .iter()
+        .map(|change| change.path.replace('\\', "/"))
+        .collect();
+    changed_files.sort();
+    changed_files.dedup();
+    let task = if task_prompt.trim().is_empty() {
+        handoff.agent.last_task.clone().unwrap_or_default()
+    } else {
+        task_prompt.trim().to_string()
+    };
+    if !task.is_empty() || !changed_files.is_empty() || last_assistant.is_some() {
+        handoff.record_agent_turn(&task, last_assistant.as_deref(), changed_files);
+    }
+    let running = view
+        .session
+        .as_ref()
+        .map(|session| session.status.eq_ignore_ascii_case("running"))
+        .unwrap_or(false);
+    handoff.set_agent_running(running);
+    handoff.set_pending_approval(
+        view.pending_approval
+            .as_ref()
+            .map(|pending| format!("{} — {}", pending.tool, pending.reason)),
+    );
+    let git = GitService::open(root);
+    if git.is_repo() {
+        if let Ok(status) = git.status() {
+            let branch = if status.detached {
+                "HEAD (detached)".to_string()
+            } else {
+                status.branch.clone().unwrap_or_else(|| "main".to_string())
+            };
+            handoff.set_git(Some(branch), Some(status.summary()));
+        }
+    }
+    let _ = handoff.save(root);
+}

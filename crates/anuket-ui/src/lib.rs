@@ -10,6 +10,8 @@
 //! 3. Project Intelligence (health, stats, dependency graph, blast radius)
 //! 4. Task Review (task list, plan/checklist thread, side-by-side diff)
 
+use std::sync::Arc;
+
 use anuket_events::{Event, EventKind};
 use anuket_ide::{
     ActionKind, ContextHandoff, ExtensionManager, IdeFocusPlan, NotificationCenter,
@@ -759,16 +761,67 @@ pub fn minimized(text: &str, limit: usize) -> String {
     }
 }
 
+/// Commands the desktop shell sends to the live agent controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellCommand {
+    /// Run (or continue) the active session with this prompt.
+    SendPrompt(String),
+    /// Approve the pending gated tool call and resume the run.
+    ApprovePending,
+    /// Deny the pending gated tool call and resume the run.
+    DenyPending,
+    /// Cancel the in-flight run, if any.
+    CancelRun,
+}
+
+/// Messages pushed from the controller thread into the shell UI.
+#[derive(Debug, Clone)]
+pub enum ShellUpdate {
+    /// Full refreshed view model after a state change.
+    Model(Box<UiModel>),
+    /// Transient controller status or error line for the agent bar.
+    Status(String),
+}
+
+/// Bridge between the GPUI shell and the agent runtime. Implemented in the
+/// application crate so the UI crate stays independent of storage/agents.
+pub trait ShellController: Send + Sync {
+    /// Queue a command for the runtime thread.
+    fn dispatch(&self, command: ShellCommand);
+    /// Non-blocking drain of pending model/status updates.
+    fn drain_updates(&self) -> Vec<ShellUpdate>;
+}
+
 /// Entry point for the native shell. With `gpui-shell` enabled this opens the
 /// GPUI application; otherwise it returns an explanatory error.
 #[cfg(feature = "gpui-shell")]
 pub fn run_shell(model: UiModel) -> anyhow::Result<()> {
-    shell::run(model)
+    shell::run(model, None)
+}
+
+/// Entry point for the native shell with a live agent controller attached.
+#[cfg(feature = "gpui-shell")]
+pub fn run_shell_with(
+    model: UiModel,
+    controller: Option<Arc<dyn ShellController>>,
+) -> anyhow::Result<()> {
+    shell::run(model, controller)
 }
 
 #[cfg(not(feature = "gpui-shell"))]
 pub fn run_shell(model: UiModel) -> anyhow::Result<()> {
     let _ = model;
+    anyhow::bail!(
+        "anuket-ui was built without the gpui-shell feature; rebuild with `--features gpui-shell`"
+    )
+}
+
+#[cfg(not(feature = "gpui-shell"))]
+pub fn run_shell_with(
+    model: UiModel,
+    controller: Option<Arc<dyn ShellController>>,
+) -> anyhow::Result<()> {
+    let _ = (model, controller);
     anyhow::bail!(
         "anuket-ui was built without the gpui-shell feature; rebuild with `--features gpui-shell`"
     )

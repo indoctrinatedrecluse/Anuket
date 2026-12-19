@@ -1912,11 +1912,12 @@ impl Shell {
                     let terminal = shell.drain_ide_terminals();
                     let git = shell.drain_git_jobs();
                     let api = shell.drain_api();
+                    let live = shell.drain_controller_updates();
                     let changed = match shell.model.active {
-                        Surface::Ide => terminal,
-                        Surface::GitStudio => git,
-                        Surface::ApiClient => api,
-                        _ => false,
+                        Surface::Ide => terminal || live,
+                        Surface::GitStudio => git || live,
+                        Surface::ApiClient => api || live,
+                        _ => live,
                     };
                     if changed {
                         cx.notify();
