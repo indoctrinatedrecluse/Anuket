@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-LGPL--3.0--only-7c5cff.svg" alt="License: LGPL-3.0-only" /></a>
+  <a href="https://github.com/indoctrinatedrecluse/Anuket/actions/workflows/ci.yml"><img src="https://github.com/indoctrinatedrecluse/Anuket/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/indoctrinatedrecluse/Anuket/releases"><img src="https://img.shields.io/github/v/release/indoctrinatedrecluse/Anuket?color=7c5cff&label=release" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/rust-1.100%2B%20%C2%B7%20edition%202024-f74c00.svg" alt="Rust 1.100+ edition 2024" />
   <img src="https://img.shields.io/badge/platform-Windows%20portable-22d3ee.svg" alt="Windows portable" />
