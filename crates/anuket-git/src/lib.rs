@@ -10,6 +10,8 @@ use std::process::Command;
 
 mod studio;
 pub use studio::*;
+mod worktree;
+pub use worktree::*;
 
 pub struct GitService {
     root: PathBuf,

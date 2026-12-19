@@ -204,6 +204,7 @@ dependencies = [
  "anuket-project",
  "anuket-storage",
  "anuket-tools",
+ "anuket-workspace",
  "anyhow",
  "serde_json",
  "tokio",

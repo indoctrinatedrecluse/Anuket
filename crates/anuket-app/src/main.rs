@@ -22,6 +22,7 @@
 //!   anuket . --subscription codex --accept-subscription-risk --prompt "summarize the repo"
 //!   anuket . --recover <session-id> --provider echo --auto-approve
 //!   anuket . --provider demo --auto-approve --ui    (needs `--features gpui-shell`)
+//!   anuket . --tasks examples/parallel-tasks.toml --parallel 2 --provider demo --auto-approve
 
 mod controller;
 mod viewmodel;
@@ -79,6 +80,8 @@ struct Cli {
     subscription_args: Vec<String>,
     accept_subscription_risk: bool,
     allow_subscription_writes: bool,
+    tasks: Option<PathBuf>,
+    parallel: Option<usize>,
     // Usage-safety guardrail overrides (apply to whichever path is active).
     rate_limit_rpm: Option<u32>,
     max_model_calls: Option<u32>,
@@ -125,6 +128,10 @@ fn print_help() {
             "  --ui                         open the GPUI shell with the resulting session\n",
             "  --ide-context                inject the IDE context handoff into the prompt (uses the starter prompt when --prompt is omitted)\n",
             "  --db <PATH>                  SQLite database path (default: temp dir)\n",
+            "\n",
+            "Parallel agents (git worktree isolation):\n",
+            "  --tasks <FILE>               TOML task list ([[tasks]] with id, prompt; optional title, depends_on, priority, max_steps)\n",
+            "  --parallel <N>               maximum tasks running at once (default 4)\n",
             "\n",
             "Usage-safety guardrails (override [provider]/[subscription] config):\n",
             "  --rate-limit-rpm <N>         client-side model request pacing (0 disables)\n",
@@ -312,6 +319,8 @@ fn parse_cli() -> Result<Option<Cli>> {
         subscription_args: Vec::new(),
         accept_subscription_risk: false,
         allow_subscription_writes: false,
+        tasks: None,
+        parallel: None,
         rate_limit_rpm: None,
         max_model_calls: None,
         max_tool_calls: None,
@@ -387,6 +396,19 @@ fn parse_cli() -> Result<Option<Cli>> {
             ),
             "--accept-subscription-risk" => cli.accept_subscription_risk = true,
             "--allow-subscription-writes" => cli.allow_subscription_writes = true,
+            "--tasks" => {
+                cli.tasks = Some(PathBuf::from(
+                    args.next().context("--tasks requires a file path")?,
+                ))
+            }
+            "--parallel" => {
+                cli.parallel = Some(
+                    args.next()
+                        .context("--parallel requires a number")?
+                        .parse()
+                        .context("invalid --parallel")?,
+                )
+            }
             "--rate-limit-rpm" => {
                 cli.rate_limit_rpm = Some(
                     args.next()
@@ -794,6 +816,96 @@ async fn settle_approvals(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TasksFile {
+    #[serde(default)]
+    tasks: Vec<TaskEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskEntry {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    prompt: String,
+    #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
+    priority: i32,
+    #[serde(default)]
+    max_steps: Option<usize>,
+}
+
+fn load_tasks_file(path: &Path) -> Result<Vec<anuket_core::scheduler::TaskSpec>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read tasks file {}", path.display()))?;
+    let file: TasksFile = toml::from_str(&text)
+        .with_context(|| format!("parse tasks file {}", path.display()))?;
+    if file.tasks.is_empty() {
+        anyhow::bail!("tasks file {} defines no [[tasks]] entries", path.display());
+    }
+    Ok(file
+        .tasks
+        .into_iter()
+        .map(|entry| {
+            let mut spec = anuket_core::scheduler::TaskSpec::new(entry.id, entry.prompt);
+            if let Some(title) = entry.title {
+                spec.title = title;
+            }
+            spec.depends_on = entry.depends_on;
+            spec.priority = entry.priority;
+            spec.max_steps = entry.max_steps;
+            spec
+        })
+        .collect())
+}
+
+fn print_parallel_report(report: &anuket_core::scheduler::ParallelRunReport) {
+    println!(
+        "\nParallel run finished in {} ms: {} succeeded, {} failed, {} skipped, {} cancelled",
+        report.elapsed_ms,
+        report.succeeded(),
+        report.failed(),
+        report.skipped(),
+        report.cancelled()
+    );
+    for outcome in &report.outcomes {
+        println!(
+            "\n[{}] {} ({})",
+            outcome.state.as_str(),
+            outcome.id,
+            outcome.title
+        );
+        if let Some(task_id) = outcome.task_id {
+            println!("  task:    {task_id}");
+        }
+        if let Some(session_id) = outcome.session_id {
+            println!("  session: {session_id}");
+        }
+        if outcome.isolated {
+            if let Some(path) = &outcome.worktree {
+                println!("  worktree: {}", path.display());
+            }
+            if let Some(branch) = &outcome.branch {
+                println!("  branch:  {branch}");
+            }
+        } else {
+            println!("  worktree: (shared project root)");
+        }
+        if !outcome.changed_files.is_empty() {
+            println!("  changed: {}", outcome.changed_files.join(", "));
+        }
+        if let Some(error) = &outcome.error {
+            println!("  error:   {error}");
+        }
+        if !outcome.text.trim().is_empty() {
+            for line in outcome.text.lines() {
+                println!("    {line}");
+            }
+        }
+    }
+}
+
 fn print_run(run: &AgentRun) {
     match run {
         AgentRun::Completed {
@@ -992,6 +1104,12 @@ async fn main() -> Result<()> {
             "--provider selects a BYOK provider while --subscription selects an account-tied CLI; use one or the other"
         );
     }
+    if cli.parallel.is_some() && cli.tasks.is_none() {
+        anyhow::bail!("--parallel requires --tasks <FILE>");
+    }
+    if cli.tasks.is_some() && (cli.recover.is_some() || cli.session.is_some()) {
+        anyhow::bail!("--tasks cannot be combined with --recover or --session");
+    }
 
     let sandbox = anuket_platform::detect();
     tracing::info!(os = %sandbox.os, wasm = sandbox.wasm, "anuket POC");
@@ -1029,6 +1147,12 @@ async fn main() -> Result<()> {
         subscription: subscription_config,
         subscription_kind,
     } = load_config(&cli)?;
+
+    if cli.tasks.is_some() && subscription_kind.is_some() {
+        anyhow::bail!(
+            "--tasks requires a BYOK or local provider (e.g. --provider demo); subscription CLIs are single-task"
+        );
+    }
 
     // ---- Subscription CLI path (account-tied, separate from BYOK) ----
     if let Some(kind) = subscription_kind {
@@ -1118,6 +1242,59 @@ async fn main() -> Result<()> {
     );
     let guardrails = provider_config.guardrails();
     print_guardrails(&guardrails);
+
+    // ---- Parallel agent path (worktree-isolated tasks) ----
+    if let Some(tasks_path) = &cli.tasks {
+        let tasks = load_tasks_file(tasks_path)?;
+        let config = anuket_core::scheduler::SchedulerConfig {
+            max_parallel: cli
+                .parallel
+                .unwrap_or(anuket_core::scheduler::DEFAULT_MAX_PARALLEL)
+                .max(1),
+        };
+        println!(
+            "Parallel run: {} task(s), max_parallel={}",
+            tasks.len(),
+            config.max_parallel
+        );
+        let factory_config = provider_config.clone();
+        let factory: anuket_core::scheduler::ProviderFactory =
+            std::sync::Arc::new(move |_spec| build_provider(&factory_config));
+        let root = core
+            .project
+            .as_ref()
+            .map(|project| project.root.clone())
+            .unwrap_or_else(|| cli.root.clone());
+        let mut request = anuket_core::scheduler::ParallelRunRequest::new(
+            root,
+            tasks,
+            factory,
+            core.policy.clone(),
+            core.editor.clone(),
+            core.events.clone(),
+            core.storage.clone(),
+            guardrails,
+        )
+        .with_config(config)
+        .with_auto_approve(cli.auto_approve)
+        .with_cancel(cancel.clone());
+        if let Some(project_id) = core.project_id() {
+            request = request.with_project_id(project_id);
+        }
+        let report = anuket_core::scheduler::run_parallel(request).await?;
+        print_parallel_report(&report);
+        drop(live_logger);
+        return if report.is_success() {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "parallel run finished with {} failed and {} skipped task(s)",
+                report.failed(),
+                report.skipped()
+            )
+        };
+    }
+
     let provider = build_provider(&provider_config)?;
 
     // Restart recovery path: rehydrate an existing session from SQLite.

@@ -3,6 +3,7 @@
 //! this object.
 
 pub mod provider;
+pub mod scheduler;
 
 use std::path::Path;
 use std::sync::Arc;

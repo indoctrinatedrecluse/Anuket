@@ -1,0 +1,24 @@
+# Example task list for parallel agent runs with git worktree isolation:
+#   anuket . --tasks examples/parallel-tasks.toml --parallel 2 --provider demo --auto-approve
+#
+# Each task runs in its own worktree under .anuket/worktrees/<id> on branch
+# anuket/task-<id> (or directly in the project root when it is not a git repo).
+# Tasks listed in depends_on start only after those tasks succeed.
+
+[[tasks]]
+id = "docs"
+title = "Update documentation"
+prompt = "Inspect the workspace and summarize what you find."
+priority = 2
+
+[[tasks]]
+id = "tests"
+title = "Draft tests"
+prompt = "Inspect the workspace and summarize what you find."
+priority = 1
+
+[[tasks]]
+id = "changelog"
+title = "Draft changelog entry"
+prompt = "Inspect the workspace and summarize what you find."
+depends_on = ["docs"]

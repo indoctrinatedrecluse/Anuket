@@ -15,8 +15,10 @@ anuket-policy.workspace = true
 anuket-project.workspace = true
 anuket-storage.workspace = true
 anuket-tools.workspace = true
+anuket-workspace.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -24,6 +26,3 @@ uuid.workspace = true
 [features]
 default = []
 rig = ["anuket-models/rig"]
-
-[dev-dependencies]
-tokio.workspace = true
