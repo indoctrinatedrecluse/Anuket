@@ -311,8 +311,12 @@ dependencies = [
 name = "anuket-project"
 version = "1.0.1"
 dependencies = [
+ "anuket-editor",
  "anuket-policy",
  "anuket-workspace",
+ "anyhow",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -353,6 +357,7 @@ dependencies = [
  "anuket-models",
  "anuket-platform",
  "anuket-policy",
+ "anuket-project",
  "anuket-terminal",
  "anuket-workspace",
  "anyhow",

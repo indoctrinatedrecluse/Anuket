@@ -329,6 +329,46 @@ On Windows the helper logic lives inside `anuket` itself (re-executed as
 without shipping extra files; the `anuket-sandbox-helper` binary is built for
 tests and can also be shipped next to the executable.
 
+### 10. Project intelligence (`--index`, symbols, search, graph, context)
+
+Anuket can build a local project index (symbols, dependency graph and
+full-text search) over the workspace, persist it as numbered generations in
+SQLite, and assemble bounded context packages for prompts. The same engine
+is exposed to the agent as the read-only `find_symbol`, `symbol_graph`,
+`text_search` and `project_context` tools.
+
+```powershell
+# Build and persist a fresh index generation (files, symbols, edges, summary)
+cargo run -p anuket-app -- examples/demo-workspace --index
+
+# Find symbols (substring match, or --symbol-exact for the full name)
+cargo run -p anuket-app -- examples/demo-workspace --symbol check
+cargo run -p anuket-app -- examples/demo-workspace --symbol check_workspace --symbol-exact
+
+# Full-text search with scored snippets
+cargo run -p anuket-app -- examples/demo-workspace --text-search "workspace" --text-limit 5
+
+# Callers / callees / tests / dependencies report for one symbol
+cargo run -p anuket-app -- examples/demo-workspace --symbol-graph main
+
+# Assemble a bounded context package (recorded as retrieval provenance)
+cargo run -p anuket-app -- examples/demo-workspace `
+  --context "how does the workspace check work" `
+  --context-focus scripts/check.py --context-max-items 4 --context-max-chars 4000
+
+# Merge an external SCIP index (JSON) into the index as a new generation
+cargo run -p anuket-app -- examples/demo-workspace --scip-ingest index.scip.json
+```
+
+`--index` prints a per-language breakdown (files, lines of code, symbols)
+and the symbol/edge counts; the read-only queries (`--symbol`, `--text-search`,
+`--symbol-graph`, `--context`) use the latest persisted generation when one
+exists and fall back to an in-memory build otherwise. `--context-focus` biases
+ranking towards one file, and recent git changes are folded into the package
+when the workspace is a git repository. `--index` and the queries cannot be
+combined with `--tasks`, `--verify`, `--fix`, `--recover`, `--session`, `--ui`
+or `--acp-serve`.
+
 ## Provider config
 
 `examples/demo-workspace/anuket.toml`:

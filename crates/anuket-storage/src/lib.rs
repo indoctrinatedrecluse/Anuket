@@ -42,6 +42,10 @@ mod migrations {
                 "V3__runtime_safety.sql",
                 include_str!("../../../migrations/V3__runtime_safety.sql"),
             ),
+            migration(
+                "V4__project_intelligence.sql",
+                include_str!("../../../migrations/V4__project_intelligence.sql"),
+            ),
         ])
         // Windows builds that checked out migrations with CRLF recorded
         // different checksums for the same SQL; tolerate that historical
@@ -144,6 +148,63 @@ pub struct RunReviewRow {
     pub total_tokens: u64,
     pub duration_ms: u64,
     pub guardrails: Vec<String>,
+    pub created_at_ms: i64,
+}
+
+/// One indexed project symbol persisted in `project_symbols`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSymbolRow {
+    pub symbol_id: String,
+    pub name: String,
+    pub qualified_name: Option<String>,
+    pub kind: String,
+    pub file: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub col: usize,
+    pub detail: Option<String>,
+    pub parent: Option<String>,
+    pub language: String,
+    pub is_test: bool,
+    pub is_public: bool,
+    pub doc: Option<String>,
+    pub source: String,
+}
+
+/// One symbol / file graph edge persisted in `project_edges`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEdgeRow {
+    pub from_node: String,
+    pub to_node: String,
+    pub kind: String,
+    pub file: String,
+    pub line: Option<usize>,
+}
+
+/// One index build generation persisted in `index_generations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexGenerationRow {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub generation: u64,
+    pub root: String,
+    pub files_indexed: usize,
+    pub symbol_count: usize,
+    pub edge_count: usize,
+    pub scip_documents: usize,
+    pub created_at_ms: i64,
+}
+
+/// Provenance record for one assembled context package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRetrievalRow {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub generation: u64,
+    pub query: String,
+    pub item_count: usize,
+    pub total_chars: usize,
+    pub package_json: String,
     pub created_at_ms: i64,
 }
 
@@ -961,6 +1022,329 @@ impl Storage {
         Ok(version.map(|value| value.max(0) as u32))
     }
 
+    // ---- project intelligence index / context provenance ----
+
+    pub fn latest_index_generation(&self, project_id: Uuid) -> Result<Option<IndexGenerationRow>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT id, project_id, generation, root, files_indexed, symbol_count, \
+                        edge_count, scip_documents, created_at_ms FROM index_generations \
+                 WHERE project_id = ?1 ORDER BY generation DESC, created_at_ms DESC LIMIT 1",
+                params![project_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((
+                id,
+                project_id,
+                generation,
+                root,
+                files_indexed,
+                symbol_count,
+                edge_count,
+                scip_documents,
+                created_at_ms,
+            )) => Ok(Some(IndexGenerationRow {
+                id: Uuid::parse_str(&id)?,
+                project_id: Uuid::parse_str(&project_id)?,
+                generation: generation.max(0) as u64,
+                root,
+                files_indexed: files_indexed.max(0) as usize,
+                symbol_count: symbol_count.max(0) as usize,
+                edge_count: edge_count.max(0) as usize,
+                scip_documents: scip_documents.max(0) as usize,
+                created_at_ms,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_index_generations(&self, project_id: Uuid) -> Result<Vec<IndexGenerationRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, generation, root, files_indexed, symbol_count, \
+                    edge_count, scip_documents, created_at_ms FROM index_generations \
+             WHERE project_id = ?1 ORDER BY generation DESC, created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                project_id,
+                generation,
+                root,
+                files_indexed,
+                symbol_count,
+                edge_count,
+                scip_documents,
+                created_at_ms,
+            ) = row?;
+            out.push(IndexGenerationRow {
+                id: Uuid::parse_str(&id)?,
+                project_id: Uuid::parse_str(&project_id)?,
+                generation: generation.max(0) as u64,
+                root,
+                files_indexed: files_indexed.max(0) as usize,
+                symbol_count: symbol_count.max(0) as usize,
+                edge_count: edge_count.max(0) as usize,
+                scip_documents: scip_documents.max(0) as usize,
+                created_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Persist one index generation atomically, replacing the symbol and edge
+    /// snapshot for the project (older generation rows stay as history).
+    pub fn record_index_generation(
+        &self,
+        row: &IndexGenerationRow,
+        symbols: &[ProjectSymbolRow],
+        edges: &[ProjectEdgeRow],
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let project = row.project_id.to_string();
+        tx.execute(
+            "DELETE FROM project_symbols WHERE project_id = ?1",
+            params![project],
+        )?;
+        tx.execute(
+            "DELETE FROM project_edges WHERE project_id = ?1",
+            params![project],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO index_generations \
+             (id, project_id, generation, root, files_indexed, symbol_count, edge_count, \
+              scip_documents, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id.to_string(),
+                project,
+                row.generation as i64,
+                row.root,
+                row.files_indexed as i64,
+                row.symbol_count as i64,
+                row.edge_count as i64,
+                row.scip_documents as i64,
+                if row.created_at_ms > 0 {
+                    row.created_at_ms
+                } else {
+                    now_ms()
+                }
+            ],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO project_symbols \
+                 (project_id, generation, symbol_id, name, qualified_name, kind, file, line, \
+                  end_line, col, detail, parent, language, is_test, is_public, doc, source) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            )?;
+            for symbol in symbols {
+                stmt.execute(params![
+                    project,
+                    row.generation as i64,
+                    symbol.symbol_id,
+                    symbol.name,
+                    symbol.qualified_name,
+                    symbol.kind,
+                    symbol.file,
+                    symbol.line as i64,
+                    symbol.end_line as i64,
+                    symbol.col as i64,
+                    symbol.detail,
+                    symbol.parent,
+                    symbol.language,
+                    symbol.is_test as i64,
+                    symbol.is_public as i64,
+                    symbol.doc,
+                    symbol.source,
+                ])?;
+            }
+        }
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO project_edges \
+                 (project_id, generation, from_node, to_node, kind, file, line) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for edge in edges {
+                stmt.execute(params![
+                    project,
+                    row.generation as i64,
+                    edge.from_node,
+                    edge.to_node,
+                    edge.kind,
+                    edge.file,
+                    edge.line.map(|line| line as i64),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the symbol snapshot of the latest persisted index generation.
+    pub fn load_project_symbols(&self, project_id: Uuid) -> Result<Vec<ProjectSymbolRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT symbol_id, name, qualified_name, kind, file, line, end_line, col, \
+                    detail, parent, language, is_test, is_public, doc, source \
+             FROM project_symbols WHERE project_id = ?1 AND generation = \
+               (SELECT COALESCE(MAX(generation), 0) FROM index_generations WHERE project_id = ?1) \
+             ORDER BY file ASC, line ASC, symbol_id ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id.to_string()], |row| {
+            Ok(ProjectSymbolRow {
+                symbol_id: row.get(0)?,
+                name: row.get(1)?,
+                qualified_name: row.get(2)?,
+                kind: row.get(3)?,
+                file: row.get(4)?,
+                line: row.get::<_, i64>(5)?.max(0) as usize,
+                end_line: row.get::<_, i64>(6)?.max(0) as usize,
+                col: row.get::<_, i64>(7)?.max(0) as usize,
+                detail: row.get(8)?,
+                parent: row.get(9)?,
+                language: row.get(10)?,
+                is_test: row.get::<_, i64>(11)? != 0,
+                is_public: row.get::<_, i64>(12)? != 0,
+                doc: row.get(13)?,
+                source: row.get(14)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Load the edge snapshot of the latest persisted index generation.
+    pub fn load_project_edges(&self, project_id: Uuid) -> Result<Vec<ProjectEdgeRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT from_node, to_node, kind, file, line FROM project_edges \
+             WHERE project_id = ?1 AND generation = \
+               (SELECT COALESCE(MAX(generation), 0) FROM index_generations WHERE project_id = ?1) \
+             ORDER BY file ASC, kind ASC, from_node ASC, to_node ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id.to_string()], |row| {
+            Ok(ProjectEdgeRow {
+                from_node: row.get(0)?,
+                to_node: row.get(1)?,
+                kind: row.get(2)?,
+                file: row.get(3)?,
+                line: row.get::<_, Option<i64>>(4)?.map(|line| line.max(0) as usize),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_context_retrieval(&self, row: &ContextRetrievalRow) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO context_retrievals \
+             (id, project_id, generation, query, item_count, total_chars, package_json, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.id.to_string(),
+                row.project_id.to_string(),
+                row.generation as i64,
+                row.query,
+                row.item_count as i64,
+                row.total_chars as i64,
+                row.package_json,
+                if row.created_at_ms > 0 {
+                    row.created_at_ms
+                } else {
+                    now_ms()
+                }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_context_retrievals(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<ContextRetrievalRow>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, generation, query, item_count, total_chars, package_json, \
+                    created_at_ms FROM context_retrievals \
+             WHERE project_id = ?1 ORDER BY created_at_ms DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id.to_string(), limit.max(1) as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                project_id,
+                generation,
+                query,
+                item_count,
+                total_chars,
+                package_json,
+                created_at_ms,
+            ) = row?;
+            out.push(ContextRetrievalRow {
+                id: Uuid::parse_str(&id)?,
+                project_id: Uuid::parse_str(&project_id)?,
+                generation: generation.max(0) as u64,
+                query,
+                item_count: item_count.max(0) as usize,
+                total_chars: total_chars.max(0) as usize,
+                package_json,
+                created_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
     // ---- event log ----
 
     /// Append one durable event for a session.
@@ -1186,6 +1570,99 @@ mod tests {
         storage.record_subscription_ack("codex", 1).unwrap();
         storage.record_subscription_ack("codex", 2).unwrap();
         assert_eq!(storage.load_subscription_ack("codex").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn project_intelligence_index_and_context_retrievals_roundtrip() {
+        let storage = Storage::in_memory().unwrap();
+        let project = Uuid::new_v4();
+        assert!(storage.latest_index_generation(project).unwrap().is_none());
+        assert!(storage.load_project_symbols(project).unwrap().is_empty());
+        assert!(storage.load_project_edges(project).unwrap().is_empty());
+
+        let symbol = ProjectSymbolRow {
+            symbol_id: "src/lib.rs:1:entry".into(),
+            name: "entry".into(),
+            qualified_name: Some("crate::entry".into()),
+            kind: "function".into(),
+            file: "src/lib.rs".into(),
+            line: 1,
+            end_line: 3,
+            col: 0,
+            detail: Some("pub fn entry()".into()),
+            parent: None,
+            language: "rust".into(),
+            is_test: false,
+            is_public: true,
+            doc: Some("Entry point.".into()),
+            source: "tree-sitter".into(),
+        };
+        let edge = ProjectEdgeRow {
+            from_node: "file:src/main.rs".into(),
+            to_node: "symbol:src/lib.rs:1:entry".into(),
+            kind: "calls".into(),
+            file: "src/main.rs".into(),
+            line: Some(4),
+        };
+        let first = IndexGenerationRow {
+            id: Uuid::new_v4(),
+            project_id: project,
+            generation: 1,
+            root: "D:/demo".into(),
+            files_indexed: 2,
+            symbol_count: 1,
+            edge_count: 1,
+            scip_documents: 0,
+            created_at_ms: 0,
+        };
+        storage
+            .record_index_generation(&first, std::slice::from_ref(&symbol), std::slice::from_ref(&edge))
+            .unwrap();
+        let latest = storage.latest_index_generation(project).unwrap().unwrap();
+        assert_eq!(latest.generation, 1);
+        assert_eq!(latest.symbol_count, 1);
+        let loaded_symbols = storage.load_project_symbols(project).unwrap();
+        assert_eq!(loaded_symbols, vec![symbol.clone()]);
+        let loaded_edges = storage.load_project_edges(project).unwrap();
+        assert_eq!(loaded_edges, vec![edge]);
+
+        // A second generation replaces the snapshot but keeps history rows.
+        let mut renamed = symbol.clone();
+        renamed.name = "entry_v2".into();
+        let second = IndexGenerationRow {
+            id: Uuid::new_v4(),
+            project_id: project,
+            generation: 2,
+            root: "D:/demo".into(),
+            files_indexed: 3,
+            symbol_count: 1,
+            edge_count: 0,
+            scip_documents: 2,
+            created_at_ms: 0,
+        };
+        storage
+            .record_index_generation(&second, &[renamed.clone()], &[])
+            .unwrap();
+        assert_eq!(storage.latest_index_generation(project).unwrap().unwrap().generation, 2);
+        assert_eq!(storage.list_index_generations(project).unwrap().len(), 2);
+        assert_eq!(storage.load_project_symbols(project).unwrap()[0].name, "entry_v2");
+        assert!(storage.load_project_edges(project).unwrap().is_empty());
+
+        let retrieval = ContextRetrievalRow {
+            id: Uuid::new_v4(),
+            project_id: project,
+            generation: 2,
+            query: "entry point".into(),
+            item_count: 1,
+            total_chars: 42,
+            package_json: "{\"items\":[]}".into(),
+            created_at_ms: 0,
+        };
+        storage.record_context_retrieval(&retrieval).unwrap();
+        let retrievals = storage.load_context_retrievals(project, 4).unwrap();
+        assert_eq!(retrievals.len(), 1);
+        assert_eq!(retrievals[0].query, "entry point");
+        assert_eq!(retrievals[0].generation, 2);
     }
 
     #[test]

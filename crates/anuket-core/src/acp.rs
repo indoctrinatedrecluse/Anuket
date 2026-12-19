@@ -629,8 +629,13 @@ fn acp_tool_kind(call: &ToolCall) -> &'static str {
         ToolCall::ReadFile { .. }
         | ToolCall::GetEditorContext
         | ToolCall::GitStatus
-        | ToolCall::GitDiff { .. } => "read",
-        ToolCall::ListFiles { .. } | ToolCall::SearchFiles { .. } => "search",
+        | ToolCall::GitDiff { .. }
+        | ToolCall::FindSymbol { .. }
+        | ToolCall::SymbolGraph { .. }
+        | ToolCall::ProjectContext { .. } => "read",
+        ToolCall::ListFiles { .. }
+        | ToolCall::SearchFiles { .. }
+        | ToolCall::TextSearch { .. } => "search",
         ToolCall::WriteFile { .. } | ToolCall::EditFile { .. } => "edit",
         ToolCall::RunCommand { .. } => "execute",
     }

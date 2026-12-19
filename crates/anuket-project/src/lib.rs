@@ -2,6 +2,13 @@
 //!
 //! A project owns a main workspace (human editing + integration). Task
 //! workspaces (git worktrees) arrive in a later phase.
+//!
+//! [`intelligence`] implements the Phase 9 project intelligence service
+//! (§4.4 / §7.5): tree-sitter symbol indexing, a symbol/dependency graph,
+//! SCIP JSON ingestion, an in-memory full-text index, and a bounded context
+//! assembler with retrieval provenance.
+
+pub mod intelligence;
 
 use std::path::PathBuf;
 

@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anuket-editor = { workspace = true, features = ["native-editor"] }
 anuket-policy.workspace = true
 anuket-workspace.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true

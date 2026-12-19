@@ -5,10 +5,13 @@
 //! exposed to the model gateway as JSON Schema; model function calls are
 //! validated back into typed `ToolCall` values here.
 
+use std::sync::{Arc, Mutex};
+
 use anuket_editor::DocumentService;
 use anuket_git::{GitService, unified_diff};
 use anuket_models::ToolSchema;
 use anuket_policy::{Capability, Decision, PolicyEngine, RiskLevel};
+use anuket_project::intelligence::{self, ContextRequest, ProjectIndex, format_symbol_hits};
 use anuket_terminal::ProcessSupervisor;
 use anuket_workspace::Workspace;
 use serde::{Deserialize, Serialize};
@@ -75,6 +78,26 @@ pub enum ToolCall {
     GitDiff {
         path: String,
     },
+    FindSymbol {
+        query: String,
+        #[serde(default)]
+        exact: bool,
+    },
+    SymbolGraph {
+        symbol: String,
+    },
+    TextSearch {
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ProjectContext {
+        query: String,
+        #[serde(default)]
+        max_items: Option<usize>,
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
 }
 
 impl ToolCall {
@@ -89,6 +112,10 @@ impl ToolCall {
             ToolCall::RunCommand { .. } => "run_command",
             ToolCall::GitStatus => "git_status",
             ToolCall::GitDiff { .. } => "git_diff",
+            ToolCall::FindSymbol { .. } => "find_symbol",
+            ToolCall::SymbolGraph { .. } => "symbol_graph",
+            ToolCall::TextSearch { .. } => "text_search",
+            ToolCall::ProjectContext { .. } => "project_context",
         }
     }
 
@@ -97,7 +124,11 @@ impl ToolCall {
             ToolCall::ReadFile { .. }
             | ToolCall::ListFiles { .. }
             | ToolCall::SearchFiles { .. }
-            | ToolCall::GetEditorContext => Capability::ReadFile,
+            | ToolCall::GetEditorContext
+            | ToolCall::FindSymbol { .. }
+            | ToolCall::SymbolGraph { .. }
+            | ToolCall::TextSearch { .. }
+            | ToolCall::ProjectContext { .. } => Capability::ReadFile,
             ToolCall::WriteFile { .. } | ToolCall::EditFile { .. } => Capability::WriteFile,
             ToolCall::RunCommand { .. } => Capability::RunProcess,
             ToolCall::GitStatus | ToolCall::GitDiff { .. } => Capability::Git,
@@ -113,7 +144,11 @@ impl ToolCall {
             | ToolCall::EditFile { .. }
             | ToolCall::GetEditorContext
             | ToolCall::GitStatus
-            | ToolCall::GitDiff { .. } => RiskLevel::Low,
+            | ToolCall::GitDiff { .. }
+            | ToolCall::FindSymbol { .. }
+            | ToolCall::SymbolGraph { .. }
+            | ToolCall::TextSearch { .. }
+            | ToolCall::ProjectContext { .. } => RiskLevel::Low,
             ToolCall::RunCommand { program, args } => classify_command(program, args),
         }
     }
@@ -133,6 +168,10 @@ impl ToolCall {
             ToolCall::RunCommand { program, args } => format!("{program} {}", args.join(" ")),
             ToolCall::GitStatus => "git status".to_string(),
             ToolCall::GitDiff { path } => format!("git diff {path}"),
+            ToolCall::FindSymbol { query, .. } => format!("find symbol {query}"),
+            ToolCall::SymbolGraph { symbol } => format!("symbol graph {symbol}"),
+            ToolCall::TextSearch { query, .. } => format!("text search \"{query}\""),
+            ToolCall::ProjectContext { query, .. } => format!("project context \"{query}\""),
         }
     }
 
@@ -255,6 +294,58 @@ impl ToolCall {
                     "additionalProperties": false
                 }),
             },
+            ToolSchema {
+                name: "find_symbol".to_string(),
+                description: "Find symbols (functions, structs, classes, methods, …) in the project index by name, qualified name, signature, doc or file.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Symbol name or fragment"},
+                        "exact": {"type": "boolean", "description": "Only return exact name / qualified-name matches (default false)"}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSchema {
+                name: "symbol_graph".to_string(),
+                description: "Show the symbol-centric graph for one symbol: callers, callees, related tests and file dependencies/dependents.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string", "description": "Symbol name or qualified name"}
+                    },
+                    "required": ["symbol"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSchema {
+                name: "text_search".to_string(),
+                description: "Ranked lexical full-text search over indexed project files (identifiers, comments, docs) with snippets and line numbers.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search terms (identifiers, words or phrases)"},
+                        "limit": {"type": "integer", "description": "Maximum hits to return (default 20)"}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSchema {
+                name: "project_context".to_string(),
+                description: "Assemble a bounded context package for a query: relevant symbol definitions, callers/callees, tests, module headers, architecture notes, text hits and recent changes with provenance.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Question or task describing what context is needed"},
+                        "max_items": {"type": "integer", "description": "Maximum context items (default 12)"},
+                        "max_chars": {"type": "integer", "description": "Approximate character budget (default 14000)"}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            },
         ]
     }
 
@@ -304,6 +395,22 @@ impl ToolCall {
             "git_status" => Ok(ToolCall::GitStatus),
             "git_diff" => Ok(ToolCall::GitDiff {
                 path: required_str(args, "path")?,
+            }),
+            "find_symbol" => Ok(ToolCall::FindSymbol {
+                query: required_str(args, "query")?,
+                exact: args.get("exact").and_then(Value::as_bool).unwrap_or(false),
+            }),
+            "symbol_graph" => Ok(ToolCall::SymbolGraph {
+                symbol: required_str(args, "symbol")?,
+            }),
+            "text_search" => Ok(ToolCall::TextSearch {
+                query: required_str(args, "query")?,
+                limit: args.get("limit").and_then(Value::as_u64).map(|v| v as usize),
+            }),
+            "project_context" => Ok(ToolCall::ProjectContext {
+                query: required_str(args, "query")?,
+                max_items: args.get("max_items").and_then(Value::as_u64).map(|v| v as usize),
+                max_chars: args.get("max_chars").and_then(Value::as_u64).map(|v| v as usize),
             }),
             other => anyhow::bail!("unknown tool '{other}'"),
         }
@@ -414,6 +521,8 @@ pub struct ToolExecutor {
     pub supervisor: ProcessSupervisor,
     /// Optional OS sandbox applied to `run_command` tool executions.
     pub sandbox: Option<anuket_platform::sandbox::SandboxPolicy>,
+    /// Lazily built project intelligence index; cleared after workspace mutations.
+    index_cache: Mutex<Option<Arc<ProjectIndex>>>,
 }
 
 impl ToolExecutor {
@@ -430,6 +539,7 @@ impl ToolExecutor {
             git,
             supervisor: ProcessSupervisor,
             sandbox: None,
+            index_cache: Mutex::new(None),
         }
     }
 
@@ -495,6 +605,7 @@ impl ToolExecutor {
             }
             ToolCall::WriteFile { path, content } => {
                 let record = self.editor.replace_all(&self.workspace, path, content)?;
+                self.invalidate_index();
                 let diff = unified_diff(&record.old_text, &record.new_text);
                 file_changes.push(FileChange {
                     path: path.clone(),
@@ -520,6 +631,7 @@ impl ToolExecutor {
                 let record = self
                     .editor
                     .replace_once(&self.workspace, path, old_text, new_text)?;
+                self.invalidate_index();
                 let diff = unified_diff(&record.old_text, &record.new_text);
                 file_changes.push(FileChange {
                     path: path.clone(),
@@ -542,6 +654,7 @@ impl ToolExecutor {
                     }
                 };
                 let ok = !out.timed_out && !out.cancelled;
+                self.invalidate_index();
                 let formatted = format!(
                     "exit={} timed_out={} cancelled={}\n--stdout--\n{}--stderr--\n{}",
                     out.status, out.timed_out, out.cancelled, out.stdout, out.stderr
@@ -563,6 +676,47 @@ impl ToolExecutor {
                 }
             }
             ToolCall::GitDiff { path } => self.git.file_diff(path)?,
+            ToolCall::FindSymbol { query, exact } => {
+                let index = self.project_index()?;
+                let hits = index.find_symbols(query, *exact);
+                truncate_output(&format_symbol_hits(&hits), MAX_TOOL_OUTPUT_CHARS)
+            }
+            ToolCall::SymbolGraph { symbol } => {
+                let index = self.project_index()?;
+                match index.symbol_graph(symbol) {
+                    Some(report) => truncate_output(
+                        &intelligence::graph::format_graph_report(&report),
+                        MAX_TOOL_OUTPUT_CHARS,
+                    ),
+                    None => format!("(no symbol found for \"{symbol}\")"),
+                }
+            }
+            ToolCall::TextSearch { query, limit } => {
+                let index = self.project_index()?;
+                let hits = index.search_text(query, limit.unwrap_or(20));
+                truncate_output(
+                    &intelligence::search::format_hits(&hits),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::ProjectContext {
+                query,
+                max_items,
+                max_chars,
+            } => {
+                let index = self.project_index()?;
+                let mut request = ContextRequest::new(query.clone());
+                if let Some(max_items) = max_items {
+                    request = request.with_max_items(*max_items);
+                }
+                if let Some(max_chars) = max_chars {
+                    request = request.with_max_chars(*max_chars);
+                }
+                truncate_output(
+                    &index.assemble_context(&request).render(),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
         };
 
         Ok(ToolOutcome {
@@ -572,6 +726,29 @@ impl ToolExecutor {
             needs_approval: None,
             file_changes,
         })
+    }
+
+    /// Lazily build and cache the in-memory intelligence index for the
+    /// workspace. Mutating tools clear the cache.
+    fn project_index(&self) -> anyhow::Result<Arc<ProjectIndex>> {
+        let mut guard = self
+            .index_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = guard.as_ref() {
+            return Ok(index.clone());
+        }
+        let index = Arc::new(ProjectIndex::build(&self.workspace.root)?);
+        *guard = Some(index.clone());
+        Ok(index)
+    }
+
+    fn invalidate_index(&self) {
+        let mut guard = self
+            .index_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
     }
 
     fn list_files(&self, relative: &str) -> anyhow::Result<String> {
@@ -797,6 +974,10 @@ mod tests {
             "run_command",
             "git_status",
             "git_diff",
+            "find_symbol",
+            "symbol_graph",
+            "text_search",
+            "project_context",
         ] {
             assert!(names.contains(&expected.to_string()), "missing {expected}");
         }
@@ -886,6 +1067,160 @@ mod tests {
             .unwrap();
         assert!(context.output.contains("src/lib.rs"), "{}", context.output);
         assert!(context.output.contains("Active document excerpt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_intelligence_tools() {
+        let find = ToolCall::from_function("find_symbol", &json!({"query": "add", "exact": true})).unwrap();
+        assert_eq!(find.name(), "find_symbol");
+        assert_eq!(find.capability(), Capability::ReadFile);
+        assert_eq!(find.risk(), RiskLevel::Low);
+        assert_eq!(
+            find,
+            ToolCall::FindSymbol {
+                query: "add".into(),
+                exact: true,
+            }
+        );
+        let graph = ToolCall::from_function("symbol_graph", &json!({"symbol": "add"})).unwrap();
+        assert_eq!(graph, ToolCall::SymbolGraph { symbol: "add".into() });
+        let search = ToolCall::from_function(
+            "text_search",
+            &json!({"query": "needle", "limit": 5}),
+        )
+        .unwrap();
+        assert_eq!(
+            search,
+            ToolCall::TextSearch {
+                query: "needle".into(),
+                limit: Some(5),
+            }
+        );
+        let context = ToolCall::from_function(
+            "project_context",
+            &json!({"query": "q", "max_items": 3, "max_chars": 900}),
+        )
+        .unwrap();
+        assert_eq!(
+            context,
+            ToolCall::ProjectContext {
+                query: "q".into(),
+                max_items: Some(3),
+                max_chars: Some(900),
+            }
+        );
+        assert!(ToolCall::from_function("find_symbol", &json!({})).is_err());
+        assert!(ToolCall::from_function("symbol_graph", &json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn intelligence_tools_work_through_executor() {
+        let root = std::env::temp_dir().join(format!("anuket-tools-intel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "/// Adds numbers.\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn total(x: i32) -> i32 {\n    add(x, 1)\n}\n",
+        )
+        .unwrap();
+        let workspace = Workspace::new(root.clone(), anuket_policy::PermissionProfile::Supervised);
+        let policy = PolicyEngine::new(anuket_policy::PermissionProfile::Supervised);
+        let editor = DocumentService::new();
+        let git = GitService::open(&root);
+        let executor = ToolExecutor::new(workspace, policy, editor, git);
+        let cancel = CancellationToken::new();
+
+        let found = executor
+            .execute(
+                &ToolCall::FindSymbol {
+                    query: "add".into(),
+                    exact: true,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(found.ok, "{}", found.output);
+        assert!(
+            found.output.contains("add [function] src/lib.rs"),
+            "{}",
+            found.output
+        );
+        assert!(found.output.contains("Adds numbers."), "{}", found.output);
+
+        let graph = executor
+            .execute(&ToolCall::SymbolGraph { symbol: "add".into() }, &cancel)
+            .await
+            .unwrap();
+        assert!(graph.ok, "{}", graph.output);
+        assert!(graph.output.contains("symbol: add"), "{}", graph.output);
+        assert!(graph.output.contains("total"), "{}", graph.output);
+
+        let text = executor
+            .execute(
+                &ToolCall::TextSearch {
+                    query: "adds numbers".into(),
+                    limit: Some(5),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(text.ok, "{}", text.output);
+        assert!(text.output.contains("src/lib.rs:1"), "{}", text.output);
+
+        let context = executor
+            .execute(
+                &ToolCall::ProjectContext {
+                    query: "add numbers".into(),
+                    max_items: Some(4),
+                    max_chars: Some(2000),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(context.ok, "{}", context.output);
+        assert!(context.output.contains("# Context package"), "{}", context.output);
+        assert!(context.output.contains("reason: "), "{}", context.output);
+
+        // A workspace edit invalidates the cached index so new symbols appear.
+        let edit = executor
+            .execute(
+                &ToolCall::EditFile {
+                    path: "src/lib.rs".into(),
+                    old_text: "pub fn total(x: i32) -> i32 {\n    add(x, 1)\n}".into(),
+                    new_text: "pub fn total(x: i32) -> i32 {\n    add(x, 1)\n}\n\npub fn newly_added() -> i32 {\n    7\n}".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(edit.ok, "{}", edit.output);
+
+        let found_new = executor
+            .execute(
+                &ToolCall::FindSymbol {
+                    query: "newly_added".into(),
+                    exact: true,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(found_new.output.contains("newly_added"), "{}", found_new.output);
+
+        let missing = executor
+            .execute(
+                &ToolCall::SymbolGraph {
+                    symbol: "no_such_symbol_here".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(missing.output.contains("(no symbol found"), "{}", missing.output);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

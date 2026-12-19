@@ -3,6 +3,7 @@
 //! this object.
 
 pub mod acp;
+pub mod intelligence;
 pub mod provider;
 pub mod scheduler;
 pub mod verification;

@@ -30,6 +30,11 @@
 //!   anuket . --browser-check
 //!   anuket . --browser-screenshot http://localhost:3000 --browser-output shot.png
 //!   anuket . --sandbox --auto-approve --provider demo
+//!   anuket . --index
+//!   anuket . --symbol add --symbol-exact
+//!   anuket . --text-search "token index"
+//!   anuket . --symbol-graph assemble_context
+//!   anuket . --context "how does indexing work" --context-focus crates/anuket-project/src/lib.rs
 //!   anuket . --sandbox-check
 
 mod controller;
@@ -107,6 +112,18 @@ struct Cli {
     sandbox_network: bool,
     sandbox_max_processes: Option<u32>,
     sandbox_check: bool,
+    // Project intelligence (--index / --scip-ingest / --symbol / --text-search / --symbol-graph / --context).
+    index: bool,
+    scip_ingest: Option<PathBuf>,
+    symbol: Option<String>,
+    symbol_exact: bool,
+    text_search: Option<String>,
+    text_limit: Option<usize>,
+    symbol_graph: Option<String>,
+    context: Option<String>,
+    context_focus: Option<String>,
+    context_max_items: Option<usize>,
+    context_max_chars: Option<usize>,
     // Usage-safety guardrail overrides (apply to whichever path is active).
     rate_limit_rpm: Option<u32>,
     max_model_calls: Option<u32>,
@@ -179,6 +196,19 @@ fn print_help() {
             "  --sandbox-network            allow network access inside the sandbox (default denied)\n",
             "  --sandbox-max-processes <N>  process limit for sandboxed commands (default 64)\n",
             "  --sandbox-check              probe sandbox capabilities and run a confined self-test\n",
+            "\n",
+            "Project intelligence (symbols, full-text search, graph, context):\n",
+            "  --index                      build and persist a new project index generation\n",
+            "  --scip-ingest <FILE>         merge a SCIP JSON index export into a new generation\n",
+            "  --symbol <QUERY>             find symbols by name, qualified name, signature, doc or file\n",
+            "  --symbol-exact               restrict --symbol to exact name/qualified-name matches\n",
+            "  --text-search <QUERY>        ranked lexical full-text search with snippets\n",
+            "  --text-limit <N>             maximum --text-search hits (default 20)\n",
+            "  --symbol-graph <SYMBOL>      callers, callees, tests and file dependencies for a symbol\n",
+            "  --context <QUERY>            assemble a bounded context package with per-item provenance\n",
+            "  --context-focus <FILE>       prioritise one workspace-relative file for --context\n",
+            "  --context-max-items <N>      maximum --context items (default 12)\n",
+            "  --context-max-chars <N>      character budget for --context (default 14000)\n",
             "\n",
             "Usage-safety guardrails (override [provider]/[subscription] config):\n",
             "  --rate-limit-rpm <N>         client-side model request pacing (0 disables)\n",
@@ -384,6 +414,17 @@ fn parse_cli() -> Result<Option<Cli>> {
         sandbox_network: false,
         sandbox_max_processes: None,
         sandbox_check: false,
+        index: false,
+        scip_ingest: None,
+        symbol: None,
+        symbol_exact: false,
+        text_search: None,
+        text_limit: None,
+        symbol_graph: None,
+        context: None,
+        context_focus: None,
+        context_max_items: None,
+        context_max_chars: None,
         rate_limit_rpm: None,
         max_model_calls: None,
         max_tool_calls: None,
@@ -523,6 +564,49 @@ fn parse_cli() -> Result<Option<Cli>> {
                 )
             }
             "--sandbox-check" => cli.sandbox_check = true,
+            "--index" => cli.index = true,
+            "--scip-ingest" => {
+                cli.scip_ingest = Some(PathBuf::from(
+                    args.next().context("--scip-ingest requires a file path")?,
+                ))
+            }
+            "--symbol" => cli.symbol = Some(args.next().context("--symbol requires a query")?),
+            "--symbol-exact" => cli.symbol_exact = true,
+            "--text-search" => {
+                cli.text_search = Some(args.next().context("--text-search requires a query")?)
+            }
+            "--text-limit" => {
+                cli.text_limit = Some(
+                    args.next()
+                        .context("--text-limit requires a number")?
+                        .parse()
+                        .context("invalid --text-limit")?,
+                )
+            }
+            "--symbol-graph" => {
+                cli.symbol_graph = Some(args.next().context("--symbol-graph requires a symbol")?)
+            }
+            "--context" => cli.context = Some(args.next().context("--context requires a query")?),
+            "--context-focus" => {
+                cli.context_focus =
+                    Some(args.next().context("--context-focus requires a file path")?)
+            }
+            "--context-max-items" => {
+                cli.context_max_items = Some(
+                    args.next()
+                        .context("--context-max-items requires a number")?
+                        .parse()
+                        .context("invalid --context-max-items")?,
+                )
+            }
+            "--context-max-chars" => {
+                cli.context_max_chars = Some(
+                    args.next()
+                        .context("--context-max-chars requires a number")?
+                        .parse()
+                        .context("invalid --context-max-chars")?,
+                )
+            }
             "--rate-limit-rpm" => {
                 cli.rate_limit_rpm = Some(
                     args.next()
@@ -1457,6 +1541,86 @@ fn run_sandbox_check(cli: &Cli) -> Result<()> {
     }
 }
 
+fn has_intelligence_action(cli: &Cli) -> bool {
+    cli.index
+        || cli.scip_ingest.is_some()
+        || cli.symbol.is_some()
+        || cli.text_search.is_some()
+        || cli.symbol_graph.is_some()
+        || cli.context.is_some()
+}
+
+fn run_intelligence_command(core: &AppCore, cli: &Cli) -> Result<()> {
+    use anuket_core::intelligence::{
+        ContextRequest, format_symbol_hits, graph, recent_git_changes, search,
+    };
+    if cli.index {
+        let summary = core.reindex_project()?;
+        println!("{}", summary.render().trim_end());
+        return Ok(());
+    }
+    if let Some(path) = &cli.scip_ingest {
+        let path = if path.is_absolute() || path.exists() {
+            path.clone()
+        } else {
+            cli.root.join(path)
+        };
+        let json = std::fs::read_to_string(&path)
+            .with_context(|| format!("read SCIP file {}", path.display()))?;
+        let summary = core.ingest_scip_index(&json)?;
+        println!(
+            "Ingested SCIP JSON: {} document(s), {} occurrence(s), {} new symbol(s), {} new edge(s), {} skipped",
+            summary.documents,
+            summary.occurrences,
+            summary.new_symbols,
+            summary.new_edges,
+            summary.skipped
+        );
+        if let Some(index) = core.load_persisted_project_index()? {
+            println!();
+            println!("{}", index.summary().render().trim_end());
+        }
+        return Ok(());
+    }
+    let index = core.project_index_for_queries()?;
+    if let Some(query) = &cli.symbol {
+        let hits = index.find_symbols(query, cli.symbol_exact);
+        println!("{}", format_symbol_hits(&hits).trim_end());
+        return Ok(());
+    }
+    if let Some(query) = &cli.text_search {
+        let hits = index.search_text(query, cli.text_limit.unwrap_or(20));
+        println!("{}", search::format_hits(&hits).trim_end());
+        return Ok(());
+    }
+    if let Some(symbol) = &cli.symbol_graph {
+        match index.symbol_graph(symbol) {
+            Some(report) => println!("{}", graph::format_graph_report(&report).trim_end()),
+            None => println!("(no symbol found for \"{symbol}\")"),
+        }
+        return Ok(());
+    }
+    if let Some(query) = &cli.context {
+        let mut request = ContextRequest::new(query.clone());
+        if let Some(file) = &cli.context_focus {
+            request = request.with_focus_file(file.clone());
+        }
+        if let Some(max_items) = cli.context_max_items {
+            request = request.with_max_items(max_items);
+        }
+        if let Some(max_chars) = cli.context_max_chars {
+            request = request.with_max_chars(max_chars);
+        }
+        request = request.with_recent_changes(recent_git_changes(&cli.root, 8));
+        let package = index.assemble_context(&request);
+        println!("{}", package.render().trim_end());
+        let retrieval_id = core.record_context_retrieval(&package)?;
+        eprintln!("recorded context retrieval {retrieval_id}");
+        return Ok(());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Sandbox helper re-exec: when the OS sandbox launches this executable as
@@ -1569,6 +1733,50 @@ async fn main() -> Result<()> {
     {
         anyhow::bail!("--sandbox-network/--sandbox-max-processes require --sandbox or --sandbox-check");
     }
+    if cli.symbol_exact && cli.symbol.is_none() {
+        anyhow::bail!("--symbol-exact requires --symbol <QUERY>");
+    }
+    if cli.text_limit.is_some() && cli.text_search.is_none() {
+        anyhow::bail!("--text-limit requires --text-search <QUERY>");
+    }
+    if (cli.context_focus.is_some()
+        || cli.context_max_items.is_some()
+        || cli.context_max_chars.is_some())
+        && cli.context.is_none()
+    {
+        anyhow::bail!(
+            "--context-focus/--context-max-items/--context-max-chars require --context <QUERY>"
+        );
+    }
+    let intelligence_actions = [
+        cli.index,
+        cli.scip_ingest.is_some(),
+        cli.symbol.is_some(),
+        cli.text_search.is_some(),
+        cli.symbol_graph.is_some(),
+        cli.context.is_some(),
+    ]
+    .into_iter()
+    .filter(|action| *action)
+    .count();
+    if intelligence_actions > 1 {
+        anyhow::bail!(
+            "choose a single project intelligence action (--index, --scip-ingest, --symbol, --text-search, --symbol-graph or --context)"
+        );
+    }
+    if intelligence_actions > 0
+        && (cli.tasks.is_some()
+            || cli.verify
+            || cli.fix
+            || cli.recover.is_some()
+            || cli.session.is_some()
+            || cli.ui
+            || cli.acp_serve)
+    {
+        anyhow::bail!(
+            "project intelligence options cannot be combined with --tasks, --verify, --fix, --recover, --session, --ui or --acp-serve"
+        );
+    }
 
     let sandbox = anuket_platform::detect();
     tracing::info!(os = %sandbox.os, backend = %sandbox.active_backend, wasm = sandbox.wasm, "anuket POC");
@@ -1619,6 +1827,11 @@ async fn main() -> Result<()> {
                 }
             );
         }
+    }
+    // ---- Project intelligence actions (index, SCIP, symbols, search, graph, context) ----
+    if has_intelligence_action(&cli) {
+        run_intelligence_command(&core, &cli)?;
+        return Ok(());
     }
     // ACP serves JSON-RPC on stdout: keep stdout free of event logs.
     let live_logger = (!cli.acp_serve).then(|| spawn_live_event_logger(&core.events));
