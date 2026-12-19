@@ -171,6 +171,39 @@ pub fn analyze_document(path: &str, language: &LanguageDef, text: &str) -> Vec<D
     diagnostics
 }
 
+/// Structural syntax errors from the native tree-sitter grammar. Returns an
+/// empty list for languages without a wired grammar.
+pub fn tree_sitter_diagnostics(path: &str, language_id: &str, text: &str) -> Vec<Diagnostic> {
+    let Some(snapshot) = anuket_editor::syntax::parse(language_id, text) else {
+        return Vec::new();
+    };
+    snapshot
+        .errors
+        .into_iter()
+        .map(|error| {
+            let end_col = if error.end_line == error.line {
+                error.end_col.max(error.col + 1)
+            } else {
+                error.col + 1
+            };
+            Diagnostic::new(
+                DiagnosticSeverity::Error,
+                path,
+                error.line,
+                error.col,
+                end_col,
+                "tree-sitter",
+                error.message,
+            )
+            .with_code(if error.missing {
+                "missing-token"
+            } else {
+                "syntax-error"
+            })
+        })
+        .collect()
+}
+
 /// Built-in + optional external diagnostics for a file.
 pub fn check_text(
     root: Option<&Path>,
@@ -183,6 +216,7 @@ pub fn check_text(
         .or_else(|| Some(detect_language(relative_path, Some(text))))
         .unwrap_or(&crate::languages::LANGUAGES[0]);
     let mut diagnostics = analyze_document(relative_path, language, text);
+    diagnostics.extend(tree_sitter_diagnostics(relative_path, language.id, text));
     if run_external {
         if let Some(root) = root {
             diagnostics.extend(external_diagnostics(root, relative_path, language_id, text));

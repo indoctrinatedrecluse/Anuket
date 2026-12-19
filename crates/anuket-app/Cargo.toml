@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anuket-agent.workspace = true
 anuket-core = { workspace = true, features = ["rig"] }
+anuket-editor = { workspace = true, features = ["native-editor"] }
 anuket-events.workspace = true
 anuket-git.workspace = true
 anuket-ide.workspace = true

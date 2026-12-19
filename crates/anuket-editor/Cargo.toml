@@ -13,10 +13,11 @@ uuid.workspace = true
 # Spike #1: enable to back the document with cosmic-text/tree-sitter.
 cosmic-text = { workspace = true, optional = true }
 tree-sitter = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
 
 [dev-dependencies]
 anuket-policy.workspace = true
 
 [features]
 default = []
-native-editor = ["dep:cosmic-text", "dep:tree-sitter"]
+native-editor = ["dep:cosmic-text", "dep:tree-sitter", "dep:tree-sitter-rust"]

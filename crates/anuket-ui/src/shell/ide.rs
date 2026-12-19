@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 
 use anuket_editor::Document;
 use anuket_ide::{
-    ActionKind, CompletionItem, Diagnostic, DiagnosticSeverity, ExtensionKind, ExtensionManager,
-    FileResolution, HighlightKind, IdeFocusPlan, NotificationCategory, NotificationDraft,
-    NotificationLevel, PinnedContext, SdkSnapshot, Span, TerminalScreen, TextSelection,
-    completion, diagnostics, highlight, languages, sdk,
+    ActionKind, CompletionItem, CompletionKind, Diagnostic, DiagnosticSeverity, ExtensionKind,
+    ExtensionManager, FileResolution, HighlightKind, IdeFocusPlan, LspCompletionItem, LspManager,
+    NotificationCategory, NotificationDraft, NotificationLevel, PinnedContext, SdkSnapshot, Span,
+    TerminalScreen, TextSelection, completion, diagnostics, highlight, languages, sdk,
 };
 use anuket_terminal::{DEFAULT_COLS, DEFAULT_ROWS, PtySession};
 use gpui::{Context, KeyDownEvent, Modifiers, ScrollHandle};
@@ -33,6 +33,7 @@ pub(crate) const SEARCH_FILE_BYTES: u64 = 512 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdePanel {
     Explorer,
+    Outline,
     Search,
     Problems,
     Extensions,
@@ -41,8 +42,9 @@ pub(crate) enum IdePanel {
 }
 
 impl IdePanel {
-    pub(crate) const ALL: [IdePanel; 6] = [
+    pub(crate) const ALL: [IdePanel; 7] = [
         IdePanel::Explorer,
+        IdePanel::Outline,
         IdePanel::Search,
         IdePanel::Problems,
         IdePanel::Extensions,
@@ -53,6 +55,7 @@ impl IdePanel {
     pub(crate) fn label(self) -> &'static str {
         match self {
             IdePanel::Explorer => "Explorer",
+            IdePanel::Outline => "Outline",
             IdePanel::Search => "Search",
             IdePanel::Problems => "Problems",
             IdePanel::Extensions => "Extensions",
@@ -64,6 +67,7 @@ impl IdePanel {
     pub(crate) fn short_label(self) -> &'static str {
         match self {
             IdePanel::Explorer => "FILES",
+            IdePanel::Outline => "SYM",
             IdePanel::Search => "FIND",
             IdePanel::Problems => "PROB",
             IdePanel::Extensions => "EXT",
@@ -75,6 +79,7 @@ impl IdePanel {
     pub(crate) fn glyph(self) -> &'static str {
         match self {
             IdePanel::Explorer => "▤",
+            IdePanel::Outline => "≡",
             IdePanel::Search => "⌕",
             IdePanel::Problems => "!",
             IdePanel::Extensions => "⊞",
@@ -86,6 +91,7 @@ impl IdePanel {
     pub(crate) fn slug(self) -> &'static str {
         match self {
             IdePanel::Explorer => "explorer",
+            IdePanel::Outline => "outline",
             IdePanel::Search => "search",
             IdePanel::Problems => "problems",
             IdePanel::Extensions => "extensions",
@@ -97,6 +103,7 @@ impl IdePanel {
     pub(crate) fn from_slug(slug: &str) -> Option<Self> {
         match slug.trim().to_ascii_lowercase().as_str() {
             "explorer" | "files" => Some(IdePanel::Explorer),
+            "outline" | "symbols" | "symbol" => Some(IdePanel::Outline),
             "search" | "find" => Some(IdePanel::Search),
             "problems" | "diagnostics" => Some(IdePanel::Problems),
             "extensions" | "ext" => Some(IdePanel::Extensions),
@@ -171,6 +178,11 @@ pub(crate) struct EditorTab {
     pub(crate) highlight: Vec<Vec<Span>>,
     pub(crate) highlight_version: u64,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Diagnostics published by the language server for this buffer.
+    pub(crate) lsp_diagnostics: Vec<Diagnostic>,
+    /// Document version already sent to the language server (`u64::MAX` =
+    /// never synced).
+    pub(crate) lsp_synced_version: u64,
     pub(crate) external_checked: bool,
     pub(crate) resolution: Option<FileResolution>,
 }
@@ -235,6 +247,10 @@ pub(crate) struct IdeState {
     pub(crate) ext_status: Option<String>,
     pub(crate) sdk_message: Option<String>,
     pub(crate) initialized: bool,
+    /// Language-server clients for the open workspace (lazy).
+    pub(crate) lsp: Option<LspManager>,
+    /// Last diagnostics generation merged into the editor tabs.
+    pub(crate) lsp_generation: u64,
 }
 
 impl IdeState {
@@ -268,6 +284,8 @@ impl IdeState {
             ext_status: None,
             sdk_message: None,
             initialized: false,
+            lsp: None,
+            lsp_generation: 0,
         }
     }
 }
@@ -361,13 +379,77 @@ fn clamp_cursor(tab: &mut EditorTab) {
     }
 }
 
+fn char_col_to_utf16(line: &str, char_col: usize) -> u32 {
+    line.chars()
+        .take(char_col)
+        .map(|ch| ch.len_utf16() as u32)
+        .sum()
+}
+
+fn lsp_completion_kind(kind: Option<u64>) -> CompletionKind {
+    match kind {
+        Some(2) => CompletionKind::Method,
+        Some(3) => CompletionKind::Function,
+        Some(5) | Some(10) => CompletionKind::Property,
+        Some(6) => CompletionKind::Variable,
+        Some(7) | Some(8) | Some(22) => CompletionKind::Type,
+        Some(9) => CompletionKind::Module,
+        Some(12) | Some(20) | Some(21) => CompletionKind::Constant,
+        Some(14) => CompletionKind::Keyword,
+        Some(15) => CompletionKind::Snippet,
+        _ => CompletionKind::Text,
+    }
+}
+
+fn lsp_completion_item(item: &LspCompletionItem) -> CompletionItem {
+    CompletionItem {
+        label: item.label.clone(),
+        detail: item
+            .detail
+            .clone()
+            .unwrap_or_else(|| "language server".to_string()),
+        kind: lsp_completion_kind(item.kind),
+        insert_text: item.insert_text.clone(),
+        documentation: item.documentation.clone(),
+        priority: 5,
+    }
+}
+
+fn merge_tab_diagnostics(base: &mut Vec<Diagnostic>, extra: &[Diagnostic]) {
+    base.extend(extra.iter().cloned());
+    base.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.col.cmp(&b.col))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    base.dedup_by(|a, b| {
+        a.line == b.line && a.col == b.col && a.message == b.message && a.source == b.source
+    });
+}
+
+fn recompute_tab_diagnostics(tab: &mut EditorTab) {
+    let text = tab.doc.text();
+    let language = languages::language_by_id(&tab.language_id)
+        .unwrap_or_else(|| languages::detect_language(&tab.path, Some(&text)));
+    let mut found = diagnostics::analyze_document(&tab.path, language, &text);
+    found.extend(diagnostics::tree_sitter_diagnostics(
+        &tab.path,
+        language.id,
+        &text,
+    ));
+    merge_tab_diagnostics(&mut found, &tab.lsp_diagnostics);
+    tab.diagnostics = found;
+}
+
 fn recompute_tab(tab: &mut EditorTab) {
     let text = tab.doc.text();
     let language = languages::language_by_id(&tab.language_id)
         .unwrap_or_else(|| languages::detect_language(&tab.path, Some(&text)));
     tab.highlight = highlight::highlight_text(language, &text);
     tab.highlight_version = tab.doc.version;
-    tab.diagnostics = diagnostics::analyze_document(&tab.path, language, &text);
+    recompute_tab_diagnostics(tab);
 }
 
 fn refresh_tab_resolution(tab: &mut EditorTab, extensions: &ExtensionManager, sdk: &SdkSnapshot) {
@@ -788,7 +870,12 @@ impl Shell {
         }
         let doc = Document::from_text(full.clone(), &text);
         let highlight_rows = highlight::highlight_text(language, &text);
-        let tab_diagnostics = diagnostics::analyze_document(&rel, language, &text);
+        let mut tab_diagnostics = diagnostics::analyze_document(&rel, language, &text);
+        tab_diagnostics.extend(diagnostics::tree_sitter_diagnostics(
+            &rel,
+            language.id,
+            &text,
+        ));
         let row = line
             .unwrap_or(1)
             .saturating_sub(1)
@@ -806,6 +893,8 @@ impl Shell {
             highlight: highlight_rows,
             highlight_version,
             diagnostics: tab_diagnostics,
+            lsp_diagnostics: Vec::new(),
+            lsp_synced_version: u64::MAX,
             external_checked,
             resolution: Some(resolution),
         };
@@ -855,6 +944,10 @@ impl Shell {
             ));
             cx.notify();
             return;
+        }
+        let closing_path = tab.path.clone();
+        if let Some(manager) = &self.ide.lsp {
+            manager.close_document(&PathBuf::from(&self.model.project_root).join(&closing_path));
         }
         self.ide.tabs.remove(idx);
         self.ide.active_tab = if self.ide.tabs.is_empty() {
@@ -1051,6 +1144,40 @@ impl Shell {
                 let text = tab.doc.text();
                 let mut items =
                     completion::completions_for(language, &text, row, col, &tab.framework_ids);
+                if explicit {
+                    if let Some(manager) = &self.ide.lsp {
+                        let abs = PathBuf::from(&self.model.project_root).join(&tab.path);
+                        let utf16_col = char_col_to_utf16(line, col);
+                        let lsp_items = manager.completion(
+                            &abs,
+                            &tab.language_id,
+                            row as u32,
+                            utf16_col,
+                        );
+                        if !lsp_items.is_empty() {
+                            let prefix_lower = prefix.to_ascii_lowercase();
+                            for lsp_item in &lsp_items {
+                                let label_lower = lsp_item.label.to_ascii_lowercase();
+                                if !prefix_lower.is_empty()
+                                    && !label_lower.starts_with(&prefix_lower)
+                                    && !label_lower.contains(&prefix_lower)
+                                {
+                                    continue;
+                                }
+                                items.push(lsp_completion_item(lsp_item));
+                            }
+                            items.sort_by(|a, b| {
+                                a.priority.cmp(&b.priority).then_with(|| {
+                                    a.label
+                                        .to_ascii_lowercase()
+                                        .cmp(&b.label.to_ascii_lowercase())
+                                })
+                            });
+                            let mut seen = std::collections::HashSet::new();
+                            items.retain(|item| seen.insert(item.label.clone()));
+                        }
+                    }
+                }
                 if items.len() > 24 {
                     items.truncate(24);
                 }
@@ -1263,13 +1390,14 @@ impl Shell {
         let root = PathBuf::from(&self.model.project_root);
         let computed = self.ide.tabs.get(idx).map(|tab| {
             let text = tab.doc.text();
-            let checked = diagnostics::check_text(
+            let mut checked = diagnostics::check_text(
                 Some(&root),
                 &tab.path,
                 &tab.language_id,
                 &text,
                 true,
             );
+            merge_tab_diagnostics(&mut checked, &tab.lsp_diagnostics);
             (tab.path.clone(), checked)
         });
         let Some((path, checked)) = computed else {
@@ -1902,6 +2030,190 @@ impl Shell {
         cx.notify();
     }
 
+    /// Ask the language server for the definition at the cursor and jump to
+    /// it. Falls back to a status message when no server or symbol is found.
+    pub(crate) fn ide_lsp_definition(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to go to definition".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(tab) = self.ide.tabs.get(idx) else {
+            return;
+        };
+        let root = PathBuf::from(&self.model.project_root);
+        let abs = root.join(&tab.path);
+        let row = tab.cursor_row.min(tab.doc.line_count().saturating_sub(1));
+        let line_text = tab.doc.line(row).to_string();
+        let col = tab.cursor_col.min(line_text.chars().count());
+        let position = char_col_to_utf16(&line_text, col);
+        let locations = manager.definition(&abs, &tab.language_id, row as u32, position);
+        let Some(location) = locations.first().cloned() else {
+            let hint = match manager.status(&tab.language_id) {
+                anuket_ide::LspStatus::Running { program } => {
+                    format!(" ({program} returned no definition)")
+                }
+                anuket_ide::LspStatus::Starting { program } => {
+                    format!(" ({program} is still starting)")
+                }
+                anuket_ide::LspStatus::Unavailable { reason } => {
+                    format!(" ({})", truncate(&reason, 56))
+                }
+                anuket_ide::LspStatus::NotConfigured => {
+                    " (no language server configured)".to_string()
+                }
+            };
+            self.ide.status_flash = Some(format!("No definition at cursor{hint}"));
+            cx.notify();
+            return;
+        };
+        let target = normalize_relative(&self.model.project_root, &location.path);
+        let line = location.range.start.line as usize + 1;
+        let target_col = location.range.start.character as usize;
+        self.ide_open_at(&target, line, target_col, cx);
+        self.ide.status_flash = Some(format!("Definition: {target}:{line}:{}", target_col + 1));
+        cx.notify();
+    }
+
+    /// Ask the language server for hover information at the cursor.
+    pub(crate) fn ide_lsp_hover(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to inspect hover info".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(tab) = self.ide.tabs.get(idx) else {
+            return;
+        };
+        let root = PathBuf::from(&self.model.project_root);
+        let abs = root.join(&tab.path);
+        let row = tab.cursor_row.min(tab.doc.line_count().saturating_sub(1));
+        let line_text = tab.doc.line(row).to_string();
+        let col = tab.cursor_col.min(line_text.chars().count());
+        let position = char_col_to_utf16(&line_text, col);
+        let hover = manager.hover(&abs, &tab.language_id, row as u32, position);
+        let message = match hover {
+            Some(hover) if !hover.contents.trim().is_empty() => {
+                let collapsed = hover
+                    .contents
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("Hover: {}", truncate(&collapsed, 140))
+            }
+            _ => match manager.status(&tab.language_id) {
+                anuket_ide::LspStatus::Running { program } => {
+                    format!("No hover info at cursor ({program} returned nothing)")
+                }
+                anuket_ide::LspStatus::Starting { program } => {
+                    format!("No hover info yet ({program} is still starting)")
+                }
+                anuket_ide::LspStatus::Unavailable { reason } => {
+                    format!("Hover unavailable: {}", truncate(&reason, 80))
+                }
+                anuket_ide::LspStatus::NotConfigured => {
+                    "No language server configured for this language".to_string()
+                }
+            },
+        };
+        self.ide.status_flash = Some(message);
+        cx.notify();
+    }
+
+    /// Ensure the language-server manager exists for the current project root.
+    pub(crate) fn ide_ensure_lsp(&mut self) -> Option<LspManager> {
+        let root = PathBuf::from(&self.model.project_root);
+        if root.as_os_str().is_empty() {
+            return None;
+        }
+        let needs_new = match &self.ide.lsp {
+            Some(manager) => manager.root() != root.as_path(),
+            None => true,
+        };
+        if needs_new {
+            if let Some(old) = self.ide.lsp.take() {
+                old.shutdown_all();
+            }
+            self.ide.lsp = Some(LspManager::new(root));
+            self.ide.lsp_generation = 0;
+            for tab in &mut self.ide.tabs {
+                tab.lsp_synced_version = u64::MAX;
+                tab.lsp_diagnostics.clear();
+            }
+        }
+        self.ide.lsp.clone()
+    }
+
+    /// Sync open buffers with their language servers and merge freshly
+    /// published server diagnostics into the editor tabs. Called from the
+    /// shell poller; returns true when tab diagnostics changed.
+    pub(crate) fn drain_lsp(&mut self) -> bool {
+        if self.ide.tabs.is_empty() {
+            if let Some(manager) = &self.ide.lsp {
+                manager.retain_documents(&[]);
+            }
+            return false;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let Some(manager) = self.ide_ensure_lsp() else {
+            return false;
+        };
+        let mut open_paths = Vec::with_capacity(self.ide.tabs.len());
+        for tab in &mut self.ide.tabs {
+            let abs = root.join(&tab.path);
+            if tab.lsp_synced_version != tab.doc.version {
+                manager.sync_document(&abs, &tab.language_id, &tab.doc.text());
+                tab.lsp_synced_version = tab.doc.version;
+            }
+            open_paths.push(abs);
+        }
+        manager.retain_documents(&open_paths);
+        let generation = manager.generation();
+        if generation == self.ide.lsp_generation {
+            return false;
+        }
+        self.ide.lsp_generation = generation;
+        let mut changed = false;
+        for tab in &mut self.ide.tabs {
+            let abs = root.join(&tab.path);
+            let mut found = manager.diagnostics_for(&abs);
+            for diagnostic in &mut found {
+                diagnostic.path = tab.path.clone();
+            }
+            if tab.lsp_diagnostics != found {
+                tab.lsp_diagnostics = found;
+                recompute_tab_diagnostics(tab);
+                changed = true;
+            }
+        }
+        if changed {
+            self.ide_sync_handoff_diagnostics();
+        }
+        changed
+    }
+
     pub(crate) fn spawn_terminal_poller(&mut self, cx: &mut Context<Self>) {
         let task = cx.spawn(async move |weak, cx| {
             loop {
@@ -1913,8 +2225,13 @@ impl Shell {
                     let git = shell.drain_git_jobs();
                     let api = shell.drain_api();
                     let live = shell.drain_controller_updates();
+                    let lsp = if shell.model.active == Surface::Ide {
+                        shell.drain_lsp()
+                    } else {
+                        false
+                    };
                     let changed = match shell.model.active {
-                        Surface::Ide => terminal || live,
+                        Surface::Ide => terminal || live || lsp,
                         Surface::GitStudio => git || live,
                         Surface::ApiClient => api || live,
                         _ => live,

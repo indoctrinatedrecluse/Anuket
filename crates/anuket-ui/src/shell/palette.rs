@@ -637,6 +637,13 @@ impl Shell {
                 "files panel tree explorer",
             ),
             command_entry(
+                "cmd:panel:outline",
+                "Focus Outline",
+                "List symbols in the active file with tree-sitter",
+                None,
+                "outline symbols structure functions classes tree-sitter",
+            ),
+            command_entry(
                 "cmd:panel:search",
                 "Focus Search",
                 "Search and replace across the workspace",
@@ -670,6 +677,20 @@ impl Shell {
                 "Inspect the shared agent/IDE handoff snapshot",
                 Some("Ctrl+Shift+H"),
                 "handoff pins context agent",
+            ),
+            command_entry(
+                "cmd:lsp-definition",
+                "Go to Definition",
+                "Ask the language server for the definition at the cursor",
+                None,
+                "lsp definition goto symbol language server",
+            ),
+            command_entry(
+                "cmd:lsp-hover",
+                "Show Hover Info",
+                "Ask the language server for hover information at the cursor",
+                None,
+                "lsp hover documentation info type",
             ),
             command_entry(
                 "cmd:notifications",
@@ -1240,6 +1261,14 @@ impl Shell {
             "completions" => {
                 self.palette_ensure_ide(cx);
                 self.ide_trigger_completions(cx);
+            }
+            "lsp-definition" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_definition(cx);
+            }
+            "lsp-hover" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_hover(cx);
             }
             "external-check" => {
                 self.palette_ensure_ide(cx);

@@ -1644,6 +1644,21 @@ mod tests {
     }
 
     #[test]
+    fn workspace_diagnostics_include_tree_sitter_errors() {
+        let root = std::env::temp_dir().join(format!("anuket-vm-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "fn main() {\n    let x = 1\n}\n").unwrap();
+        let diagnostics = collect_workspace_diagnostics(&root, &["src/lib.rs".to_string()]);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.source == "tree-sitter" && d.line == 2),
+            "{diagnostics:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn missing_manifest_tools_maps_mvn_to_maven() {
         use anuket_ide::ManifestInfo;
         let sdk = SdkSnapshot {

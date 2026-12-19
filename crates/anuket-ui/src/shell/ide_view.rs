@@ -1,8 +1,9 @@
-//! IDE surface rendering: activity bar, side panels (Explorer, Search,
-//! Problems, Extensions, SDK & Toolchains, Context Handoff), tabbed editor
-//! with syntax highlighting + completions, context bars and the real PTY
-//! terminal.
+//! IDE surface rendering: activity bar, side panels (Explorer, Outline,
+//! Search, Problems, Extensions, SDK & Toolchains, Context Handoff), tabbed
+//! editor with syntax highlighting + completions, context bars and the real
+//! PTY terminal.
 
+use anuket_editor::syntax;
 use anuket_ide::{
     AnsiColor, AnsiLine, AnsiSpan, CompletionKind, DiagnosticSeverity, ExtensionKind,
     HighlightKind, Span,
@@ -224,6 +225,7 @@ impl Shell {
         let panel = self.ide.panel;
         let body = match panel {
             IdePanel::Explorer => self.ide_explorer_body(cx),
+            IdePanel::Outline => self.ide_outline_body(cx),
             IdePanel::Search => self.ide_search_body(cx),
             IdePanel::Problems => self.ide_problems_body(cx),
             IdePanel::Extensions => self.ide_extensions_body(cx),
@@ -235,7 +237,7 @@ impl Shell {
             IdePanel::Problems => &self.ide.problems_scroll,
             IdePanel::Extensions => &self.ide.ext_scroll,
             IdePanel::Sdk => &self.ide.sdk_scroll,
-            IdePanel::Explorer | IdePanel::Context => &self.ide.explorer_scroll,
+            IdePanel::Explorer | IdePanel::Outline | IdePanel::Context => &self.ide.explorer_scroll,
         };
         let mut header = div()
             .h(px(38.))
@@ -994,6 +996,152 @@ impl Shell {
                 })));
             }
             body = body.child(card);
+        }
+        body
+    }
+
+    // -----------------------------------------------------------------------
+    // Outline
+    // -----------------------------------------------------------------------
+
+    fn ide_outline_body(&self, cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap_1().p_2();
+        if let Some(manager) = &self.ide.lsp {
+            if let Some(tab) = self.ide.active_tab.and_then(|idx| self.ide.tabs.get(idx)) {
+                let status = match manager.status(&tab.language_id) {
+                    anuket_ide::LspStatus::Running { program } => {
+                        format!("LSP: {program} running")
+                    }
+                    anuket_ide::LspStatus::Starting { program } => {
+                        format!("LSP: {program} starting…")
+                    }
+                    anuket_ide::LspStatus::Unavailable { reason } => {
+                        format!("LSP: {}", truncate(&reason, 52))
+                    }
+                    anuket_ide::LspStatus::NotConfigured => "LSP: not configured".to_string(),
+                };
+                body = body.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::CYAN))
+                        .child(status),
+                );
+            }
+        }
+        let Some(tab) = self.ide.active_tab.and_then(|idx| self.ide.tabs.get(idx)) else {
+            return body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Open a file to see its symbol outline."),
+            );
+        };
+        let text = tab.doc.text();
+        let Some(snapshot) = syntax::parse(&tab.language_id, &text) else {
+            return body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(format!(
+                        "No tree-sitter grammar wired for {} yet — outline unavailable.",
+                        tab.language_id
+                    )),
+            );
+        };
+        body = body.child(
+            div()
+                .text_size(px(9.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(format!(
+                    "{} SYMBOLS · {}",
+                    snapshot.outline.len(),
+                    truncate(&tab.path, 26)
+                )),
+        );
+        if snapshot.outline.is_empty() {
+            return body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("No symbols found."),
+            );
+        }
+        for (i, symbol) in snapshot.outline.iter().enumerate() {
+            let mut depth = 0usize;
+            let mut parent = symbol.parent;
+            while let Some(p) = parent {
+                depth += 1;
+                if depth >= 12 {
+                    break;
+                }
+                parent = snapshot.outline.get(p).and_then(|s| s.parent);
+            }
+            let kind_color = match symbol.kind {
+                syntax::SymbolKind::Function | syntax::SymbolKind::Method => theme::CYAN,
+                syntax::SymbolKind::Struct
+                | syntax::SymbolKind::Enum
+                | syntax::SymbolKind::Trait
+                | syntax::SymbolKind::TypeAlias => theme::PURPLE,
+                syntax::SymbolKind::Const | syntax::SymbolKind::Static => theme::AMBER,
+                _ => theme::TEXT_MUTED,
+            };
+            let sym_path = tab.path.clone();
+            let line = symbol.line;
+            let col = symbol.col;
+            let mut info = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_SOFT))
+                        .child(truncate(&symbol.name, 30)),
+                );
+            if let Some(detail) = &symbol.detail {
+                info = info.child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(truncate(detail, 42)),
+                );
+            }
+            let row = div()
+                .id(format!("ide-outline-{i}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .pl(px(8.0 + depth as f32 * 12.0))
+                .pr_1()
+                .py(px(2.))
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex_none()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(kind_color))
+                        .child(symbol.kind.glyph()),
+                )
+                .child(info)
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(format!(":{}", symbol.line)),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.ide_open_at(&sym_path, line, col, cx);
+                }));
+            body = body.child(row);
         }
         body
     }

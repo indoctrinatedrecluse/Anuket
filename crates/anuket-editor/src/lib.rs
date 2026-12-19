@@ -14,7 +14,14 @@ use uuid::Uuid;
 #[cfg(feature = "native-editor")]
 pub mod layout;
 #[cfg(feature = "native-editor")]
+pub mod syntax;
+#[cfg(feature = "native-editor")]
 pub use layout::{DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, EditorLayout};
+#[cfg(feature = "native-editor")]
+pub use syntax::{
+    OutlineSymbol, SymbolKind, SyntaxError, SyntaxSnapshot, parse as parse_syntax,
+    parse_rust as parse_rust_syntax, supports_language as supports_syntax_language,
+};
 
 #[derive(Debug, Clone)]
 struct EditSnapshot {
@@ -48,6 +55,22 @@ impl Document {
 
     pub fn text(&self) -> String {
         self.lines.join("\n")
+    }
+
+    /// Parse the current buffer with the native grammar for `language_id`
+    /// (outline + structural syntax errors). Returns `None` for languages
+    /// without a wired grammar.
+    #[cfg(feature = "native-editor")]
+    pub fn syntax_snapshot(&self, language_id: &str) -> Option<SyntaxSnapshot> {
+        syntax::parse(language_id, &self.text())
+    }
+
+    /// Document outline from the native grammar (empty when unsupported).
+    #[cfg(feature = "native-editor")]
+    pub fn outline(&self, language_id: &str) -> Vec<OutlineSymbol> {
+        self.syntax_snapshot(language_id)
+            .map(|snapshot| snapshot.outline)
+            .unwrap_or_default()
     }
 
     pub fn line_count(&self) -> usize {

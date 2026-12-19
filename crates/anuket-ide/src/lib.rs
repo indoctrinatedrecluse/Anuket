@@ -14,6 +14,7 @@ pub mod diagnostics;
 pub mod extensions;
 pub mod highlight;
 pub mod languages;
+pub mod lsp;
 pub mod notifications;
 pub mod sdk;
 
@@ -33,6 +34,10 @@ pub use extensions::{
 };
 pub use highlight::{HighlightKind, LexState, Span};
 pub use languages::{DetectedFramework, LanguageDef, LexerKind};
+pub use lsp::{
+    LspClient, LspCompletionItem, LspHover, LspLaunch, LspLocation, LspManager, LspPosition,
+    LspRange, LspStatus, launch_for_language,
+};
 pub use notifications::{
     ActionKind, Notification, NotificationAction, NotificationCategory, NotificationCenter,
     NotificationDraft, NotificationLevel,
