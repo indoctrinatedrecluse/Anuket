@@ -2,6 +2,7 @@
 //! persisted store, one policy engine. The UI and agents are surfaces over
 //! this object.
 
+pub mod acp;
 pub mod provider;
 pub mod scheduler;
 pub mod verification;

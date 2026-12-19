@@ -175,6 +175,7 @@ dependencies = [
  "anuket-events",
  "anuket-git",
  "anuket-ide",
+ "anuket-interop",
  "anuket-models",
  "anuket-platform",
  "anuket-storage",
@@ -199,6 +200,7 @@ dependencies = [
  "anuket-editor",
  "anuket-events",
  "anuket-git",
+ "anuket-interop",
  "anuket-models",
  "anuket-policy",
  "anuket-project",
@@ -259,6 +261,17 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 1.2.3+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
+name = "anuket-interop"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tokio",
  "uuid",
 ]
 

@@ -25,6 +25,10 @@
 //!   anuket . --tasks examples/parallel-tasks.toml --parallel 2 --provider demo --auto-approve
 //!   anuket . --verify
 //!   anuket . --fix --fix-attempts 2 --provider anthropic --auto-approve
+//!   anuket . --provider anthropic --acp-serve
+//!   anuket . --mcp-list
+//!   anuket . --browser-check
+//!   anuket . --browser-screenshot http://localhost:3000 --browser-output shot.png
 
 mod controller;
 mod viewmodel;
@@ -89,6 +93,14 @@ struct Cli {
     fix: bool,
     fix_attempts: Option<usize>,
     test_timeout: Option<u64>,
+    acp_serve: bool,
+    mcp_list: bool,
+    mcp_call: Option<String>,
+    mcp_input: Option<String>,
+    browser_check: bool,
+    browser_screenshot: Option<String>,
+    browser_output: Option<PathBuf>,
+    browser_size: Option<String>,
     // Usage-safety guardrail overrides (apply to whichever path is active).
     rate_limit_rpm: Option<u32>,
     max_model_calls: Option<u32>,
@@ -145,6 +157,16 @@ fn print_help() {
             "  --fix                        run tests and let the agent fix failures in a loop (initial verification included)\n",
             "  --fix-attempts <N>           maximum agent fix rounds for --fix (default 3)\n",
             "  --test-timeout <SECS>        per-runner test timeout in seconds (default 300)\n",
+            "\n",
+            "Interop (editor protocol, MCP client, browser automation):\n",
+            "  --acp-serve                  serve Agent Client Protocol over stdin/stdout (BYOK/local provider)\n",
+            "  --mcp-list                   list tools from .anuket/mcp.json MCP servers\n",
+            "  --mcp-call <SERVER/TOOL>     call one MCP tool with --mcp-input JSON arguments\n",
+            "  --mcp-input <JSON>           JSON object of arguments for --mcp-call (default {{}})\n",
+            "  --browser-check              detect Playwright and a headless-capable browser\n",
+            "  --browser-screenshot <URL>   capture a headless browser screenshot of URL\n",
+            "  --browser-output <FILE>      screenshot output path (default anuket-screenshot.png)\n",
+            "  --browser-size <WxH>         screenshot viewport (default 1280x800)\n",
             "\n",
             "Usage-safety guardrails (override [provider]/[subscription] config):\n",
             "  --rate-limit-rpm <N>         client-side model request pacing (0 disables)\n",
@@ -338,6 +360,14 @@ fn parse_cli() -> Result<Option<Cli>> {
         fix: false,
         fix_attempts: None,
         test_timeout: None,
+        acp_serve: false,
+        mcp_list: false,
+        mcp_call: None,
+        mcp_input: None,
+        browser_check: false,
+        browser_screenshot: None,
+        browser_output: None,
+        browser_size: None,
         rate_limit_rpm: None,
         max_model_calls: None,
         max_tool_calls: None,
@@ -443,6 +473,28 @@ fn parse_cli() -> Result<Option<Cli>> {
                         .parse()
                         .context("invalid --test-timeout")?,
                 )
+            }
+            "--acp-serve" => cli.acp_serve = true,
+            "--mcp-list" => cli.mcp_list = true,
+            "--mcp-call" => {
+                cli.mcp_call = Some(args.next().context("--mcp-call requires <SERVER/TOOL>")?)
+            }
+            "--mcp-input" => {
+                cli.mcp_input = Some(args.next().context("--mcp-input requires JSON")?)
+            }
+            "--browser-check" => cli.browser_check = true,
+            "--browser-screenshot" => {
+                cli.browser_screenshot =
+                    Some(args.next().context("--browser-screenshot requires a URL")?)
+            }
+            "--browser-output" => {
+                cli.browser_output = Some(PathBuf::from(
+                    args.next()
+                        .context("--browser-output requires a file path")?,
+                ))
+            }
+            "--browser-size" => {
+                cli.browser_size = Some(args.next().context("--browser-size requires <WxH>")?)
             }
             "--rate-limit-rpm" => {
                 cli.rate_limit_rpm = Some(
@@ -1160,12 +1212,159 @@ fn print_session_view(view: &SessionView) {
     }
 }
 
+async fn run_mcp_command(cli: &Cli) -> Result<()> {
+    let config = anuket_interop::mcp::McpConfig::load(&cli.root)?;
+    if config.servers.is_empty() {
+        anyhow::bail!(
+            "no MCP servers configured (create {} with an \"mcpServers\" object)",
+            cli.root
+                .join(anuket_interop::mcp::MCP_CONFIG_RELATIVE)
+                .display()
+        );
+    }
+    if cli.mcp_list {
+        let mut listed = 0usize;
+        let mut failed = 0usize;
+        for server in &config.servers {
+            match list_mcp_server(server).await {
+                Ok(()) => listed += 1,
+                Err(error) => {
+                    failed += 1;
+                    eprintln!("  server '{}': FAILED: {error:#}", server.name);
+                }
+            }
+        }
+        if listed == 0 {
+            anyhow::bail!("all {failed} configured MCP server(s) failed");
+        }
+        return Ok(());
+    }
+    let call = cli.mcp_call.as_deref().expect("validated --mcp-call");
+    let (server_name, tool_name) = call
+        .split_once('/')
+        .context("--mcp-call expects <SERVER/TOOL> (e.g. filesystem/read_file)")?;
+    if server_name.trim().is_empty() || tool_name.trim().is_empty() {
+        anyhow::bail!("--mcp-call expects <SERVER/TOOL> (e.g. filesystem/read_file)");
+    }
+    let server = config
+        .server(server_name)
+        .ok_or_else(|| anyhow::anyhow!("unknown MCP server '{server_name}'"))?;
+    let arguments: serde_json::Value = match &cli.mcp_input {
+        Some(input) => serde_json::from_str(input)
+            .with_context(|| format!("--mcp-input is not valid JSON: {input}"))?,
+        None => serde_json::json!({}),
+    };
+    let mut client = anuket_interop::mcp::McpClient::spawn(server).await?;
+    client.initialize().await?;
+    let result = client.call_tool(tool_name, arguments).await?;
+    let _ = client.close().await;
+    let text = result.text();
+    if !text.is_empty() {
+        println!("{text}");
+    } else if let Some(structured) = &result.structured_content {
+        println!("{}", serde_json::to_string_pretty(structured)?);
+    }
+    if result.is_error {
+        anyhow::bail!("MCP tool '{server_name}/{tool_name}' reported an error");
+    }
+    Ok(())
+}
+
+async fn list_mcp_server(server: &anuket_interop::mcp::McpServerConfig) -> Result<()> {
+    let mut client = anuket_interop::mcp::McpClient::spawn(server).await?;
+    let init = client.initialize().await?;
+    let tools = client.list_tools().await?;
+    let _ = client.close().await;
+    let server_name = init
+        .server_info
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap_or(&server.name);
+    let server_version = init
+        .server_info
+        .get("version")
+        .and_then(|value| value.as_str())
+        .unwrap_or("?");
+    println!(
+        "MCP server '{}': {server_name} {server_version} (protocol {})",
+        server.name, init.protocol_version
+    );
+    if tools.is_empty() {
+        println!("  (no tools)");
+    }
+    for tool in tools {
+        let description = tool.description.unwrap_or_default();
+        let first_line = description.lines().next().unwrap_or("").trim();
+        if first_line.is_empty() {
+            println!("  - {}", tool.name);
+        } else {
+            println!("  - {}: {first_line}", tool.name);
+        }
+    }
+    Ok(())
+}
+
+async fn run_browser_command(cli: &Cli) -> Result<()> {
+    let tooling = anuket_interop::browser::detect_browser_tooling(&cli.root);
+    if cli.browser_check {
+        println!("Browser automation tooling:");
+        for line in tooling.summary_lines() {
+            println!("  {line}");
+        }
+        return Ok(());
+    }
+    let url = cli
+        .browser_screenshot
+        .as_deref()
+        .expect("validated --browser-screenshot");
+    let (width, height) = match &cli.browser_size {
+        Some(size) => parse_browser_size(size)?,
+        None => (
+            anuket_interop::browser::DEFAULT_VIEWPORT_WIDTH,
+            anuket_interop::browser::DEFAULT_VIEWPORT_HEIGHT,
+        ),
+    };
+    let browser = tooling.browser_executable.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no headless-capable browser found (install Chrome/Chromium/Edge or set ANUKET_BROWSER)"
+        )
+    })?;
+    let output = cli
+        .browser_output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("anuket-screenshot.png"));
+    let output = if output.is_absolute() {
+        output
+    } else {
+        cli.root.join(output)
+    };
+    let written = anuket_interop::browser::capture_screenshot(
+        &browser, url, &output, width, height, 60,
+    )
+    .await?;
+    println!("Screenshot saved to {}", written.display());
+    Ok(())
+}
+
+fn parse_browser_size(value: &str) -> Result<(u32, u32)> {
+    let (width, height) = value
+        .split_once(['x', 'X'])
+        .context("--browser-size expects <WIDTH>x<HEIGHT>, e.g. 1280x800")?;
+    let width: u32 = width.trim().parse().context("invalid --browser-size width")?;
+    let height: u32 = height.trim().parse().context("invalid --browser-size height")?;
+    if width == 0 || height == 0 {
+        anyhow::bail!("--browser-size dimensions must be greater than zero");
+    }
+    Ok((width, height))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
         )
+        .with_writer(std::io::stderr)
         .init();
 
     let Some(cli) = parse_cli()? else {
@@ -1232,16 +1431,52 @@ async fn main() -> Result<()> {
     {
         anyhow::bail!("--verify/--fix cannot be combined with --tasks, --recover or --session");
     }
+    if cli.mcp_input.is_some() && cli.mcp_call.is_none() {
+        anyhow::bail!("--mcp-input requires --mcp-call <SERVER/TOOL>");
+    }
+    if cli.mcp_list && cli.mcp_call.is_some() {
+        anyhow::bail!("--mcp-list and --mcp-call cannot be combined");
+    }
+    if (cli.browser_output.is_some() || cli.browser_size.is_some())
+        && cli.browser_screenshot.is_none()
+    {
+        anyhow::bail!("--browser-output/--browser-size require --browser-screenshot <URL>");
+    }
+    if cli.browser_check && cli.browser_screenshot.is_some() {
+        anyhow::bail!("--browser-check and --browser-screenshot cannot be combined");
+    }
+    if cli.acp_serve
+        && (cli.tasks.is_some()
+            || cli.verify
+            || cli.fix
+            || cli.recover.is_some()
+            || cli.session.is_some()
+            || cli.ui)
+    {
+        anyhow::bail!(
+            "--acp-serve cannot be combined with --tasks, --verify, --fix, --recover, --session or --ui"
+        );
+    }
 
     let sandbox = anuket_platform::detect();
     tracing::info!(os = %sandbox.os, wasm = sandbox.wasm, "anuket POC");
+
+    // ---- Interop: MCP client and browser automation hooks ----
+    if cli.mcp_list || cli.mcp_call.is_some() {
+        run_mcp_command(&cli).await?;
+        return Ok(());
+    }
+    if cli.browser_check || cli.browser_screenshot.is_some() {
+        run_browser_command(&cli).await?;
+        return Ok(());
+    }
 
     let db_path = resolve_db_path(&cli);
     let storage = Storage::open(&db_path)?;
     let events = EventBus::new(256);
     let mut core = AppCore::new(storage, events);
     core.open_project(Path::new(&cli.root))?;
-    if !desktop_launch {
+    if !desktop_launch && !cli.acp_serve {
         println!(
             "Opened project {:?} at {}",
             core.project.as_ref().map(|p| p.name.clone()),
@@ -1251,7 +1486,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_default()
         );
     }
-    let live_logger = spawn_live_event_logger(&core.events);
+    // ACP serves JSON-RPC on stdout: keep stdout free of event logs.
+    let live_logger = (!cli.acp_serve).then(|| spawn_live_event_logger(&core.events));
     let cancel = CancellationToken::new();
 
     // ---- Desktop shell launch (no arguments: e.g. double-clicking the exe) ----
@@ -1371,6 +1607,32 @@ async fn main() -> Result<()> {
                 summaries.len()
             )
         };
+    }
+
+    // ---- ACP server path (Agent Client Protocol over stdin/stdout) ----
+    if cli.acp_serve {
+        if subscription_kind.is_some() {
+            anyhow::bail!(
+                "--acp-serve uses a BYOK/local provider and cannot be combined with a subscription CLI"
+            );
+        }
+        let acp_config = provider_config.clone();
+        let models: anuket_core::acp::AcpModelFactory =
+            std::sync::Arc::new(move || build_provider(&acp_config));
+        let options = anuket_core::acp::AcpServerOptions {
+            auto_approve: cli.auto_approve,
+            ..Default::default()
+        };
+        anuket_core::acp::serve_stdio(
+            &core,
+            models,
+            provider_config.guardrails(),
+            options,
+            cancel.clone(),
+        )
+        .await?;
+        drop(live_logger);
+        return Ok(());
     }
 
     // ---- Subscription CLI path (account-tied, separate from BYOK) ----

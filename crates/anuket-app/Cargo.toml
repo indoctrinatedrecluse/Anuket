@@ -16,6 +16,7 @@ anuket-editor = { workspace = true, features = ["native-editor"] }
 anuket-events.workspace = true
 anuket-git.workspace = true
 anuket-ide.workspace = true
+anuket-interop.workspace = true
 anuket-models.workspace = true
 anuket-platform.workspace = true
 anuket-storage = { workspace = true, features = ["keyring-store"] }
