@@ -1,11 +1,63 @@
+# --- build & release output ---
 /target
 /dist
 /assets/signing
+
+# --- generated package manifests ---
+# Rendered per build by scripts/update-package-manifests.ps1 and published as
+# GitHub release assets, so the committed copy would always be stale.
+/packaging/scoop/
+/packaging/winget/
+
+# --- local design & planning material (not shipped) ---
+/local_first_agentic_ide_architecture.md
+/agentic_ide_visual_design_reference_brief.docx
+/agentic_ide_visual_design_reference_brief*.docx
+/assets/ui-references/
+
+# --- IDE & workspace state ---
 /.idea
 /.anuket
-**/*.rs.bk
+/anuket.toml
+*.iml
+
+# --- runtime state, logs & crash reports ---
+/logs/
+*.log
+crash-*.txt
+*.part
+
+# --- local databases ---
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
+*.sqlite3
+
+# --- signing material ---
+*.pfx
+*.p12
+
+# --- Rust leftovers ---
+**/*.rs.bk
+
+# --- OS, editor & office junk ---
 .DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+*.tmp
+*.swp
+*.swo
+*~
+~$*
+
+# --- third-party tooling leftovers ---
+__pycache__/
+*.py[cod]
+/venv
+/.venv
+node_modules/
+/playwright-report/
+/test-results/

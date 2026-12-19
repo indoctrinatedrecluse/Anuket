@@ -4,7 +4,9 @@ Generated files for installing the portable Windows archive with Scoop or
 winget. They are produced by
 [`scripts/update-package-manifests.ps1`](../scripts/update-package-manifests.ps1)
 from the exact zip uploaded to a GitHub release, so the checksums always match
-the published asset.
+the published asset. The manifests are **build output** (`/packaging/scoop/` and
+`/packaging/winget/` are gitignored); the published copies live on each release
+as assets.
 
 ```text
 packaging/
@@ -40,7 +42,8 @@ Scoop (manifest fetched straight from the release):
 scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.2.0/anuket.json
 ```
 
-winget (from this repository's manifests or a local checkout):
+winget (from a local build's generated manifests, or the `*.yaml` assets
+downloaded from the release into one folder):
 
 ```powershell
 winget install --manifest packaging\winget\1.2.0
@@ -60,6 +63,6 @@ extracted folder.
   `indoctrinatedrecluse` certificate; package managers do not verify
   Authenticode by default, but see
   [`docs/SIGNING.md`](../docs/SIGNING.md) if you want Windows to trust it.
-- Manifests are regenerated with every release; commit the updated `packaging/`
-  tree when preparing a version bump so the repository matches the published
-  assets.
+- Manifests are regenerated with every release and are not committed; the
+  `anuket.json` and `indoctrinatedrecluse.Anuket*.yaml` files attached to the
+  release are the authoritative published copies.

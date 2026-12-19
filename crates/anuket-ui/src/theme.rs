@@ -1,5 +1,5 @@
-//! Shared palette derived from the four UI reference mockups
-//! (`assets/ui-references/01..04`). Raw RGB values so this module stays
+//! Shared palette derived from the four UI reference mockups (Oboro IDE,
+//! Cursor 3, Codeflow, TRAE). Raw RGB values so this module stays
 //! independent of the GPUI feature.
 
 pub const BG_DEEP: u32 = 0x0b0f12;

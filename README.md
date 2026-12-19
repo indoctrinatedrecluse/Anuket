@@ -21,14 +21,18 @@
 
 ## What is Anuket?
 
-**Anuket** is a native, local-first agentic IDE written in Rust. It replaces the usual stack of a chat window, a code editor, a Git client, an API client and a project graph with **one desktop shell** driven by **one local event log** and **one policy gate**.
+**Anuket** is a native, local-first **Agentic Development Environment** written in Rust — one desktop application in which agents plan, edit, run, test and review alongside you, rather than an editor with a chat sidebar or an agent manager bolted onto an editor. It replaces the usual stack of a chat window, a code editor, a Git client, an API client and a project graph with **one desktop shell**, **one shared workspace model**, **one local event log** and **one policy gate**.
 
 Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — the bringer of fertile abundance — Anuket's agent works *with* you on your machine: read-only tools run immediately, anything that mutates your workspace asks first, and every action is journaled in SQLite you own.
 
-- **Local-first** — sessions, tasks, approvals, tool runs, notifications and API collections live in a local SQLite database and `.anuket/` folder. Nothing leaves your machine except model calls to the provider *you* configure.
-- **BYOK and local runtimes** — ~40 provider presets (OpenAI, Anthropic, Gemini, Azure OpenAI, DeepSeek, Groq, Mistral, OpenRouter, Ollama, llama.cpp, LM Studio, vLLM, …) plus optional wrapping of account-tied CLI agents (Codex, Copilot, Qoder, Antigravity), all behind one `ModelProvider` boundary.
-- **Real IDE, not a mockup** — syntax-highlighted editor, explorer, search, problems, IntelliSense-style completions, integrated PTY terminal, extension registry with parser-conflict resolution, SDK toolchain detection, Git Studio (changes, history, branches, stashes, tags, tree, workflows) and an HTTP API Client.
-- **Agent-native surfaces** — agent command center with parallel agents, project intelligence with dependency graph & blast-radius analysis, task checklist review with diff views, structured notifications and a fuzzy command palette over everything.
+- **Local-first** — sessions, tasks, approvals, tool runs, notifications, project index and API collections live in a local SQLite database and the `.anuket/` folder. Nothing leaves your machine except model calls to the provider *you* configure.
+- **One shared runtime** — all seven surfaces are views over the same `anuket-core` services, and agents edit through the shared `Document`/`Workspace` API, never through UI widgets.
+- **Durable execution** — every event, message, diff and *pending approval* is persisted, so a restart reconstructs the run and an unanswered gate can still be approved after relaunch.
+- **BYOK and local runtimes** — 43 provider presets (OpenAI, Anthropic, Gemini, Azure OpenAI, DeepSeek, Groq, Mistral, OpenRouter, Ollama, llama.cpp, LM Studio, vLLM, …) plus optional wrapping of account-tied CLI agents (Codex, Copilot, Qoder, Antigravity), all behind one `ModelProvider` boundary. The active provider never switches silently.
+- **Interoperable, not captive** — Anuket is an **ACP server** (Zed or any ACP client can drive it), an **MCP client** (external tools from `.anuket/mcp.json`), and it can drive a local headless browser for visual verification.
+- **Real IDE, not a mockup** — syntax-highlighted editor, explorer, search, problems, IntelliSense-style completions, an LSP client (`rust-analyzer`, `clangd`, `gopls`, `pyright`, `typescript-language-server`, …), integrated PTY terminal, extension registry with parser-conflict resolution, SDK toolchain detection, Git Studio (changes, history, branches, stashes, tags, tree, workflows) and an HTTP API Client.
+- **Agent-native surfaces** — agent command center with parallel agents in isolated worktrees, project intelligence with dependency graph & blast-radius analysis, task checklist review with diff and test evidence, structured notifications and a fuzzy command palette over everything.
+- **Capability-based execution** — a policy profile gates every typed tool call, and confined commands actually run inside OS primitives (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt) rather than only being logged.
 
 ---
 
@@ -36,20 +40,27 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 
 | Layer | Choice |
 | :--- | :--- |
-| **Language** | Rust 2024 edition · MSRV 1.100 |
-| **Desktop shell** | [GPUI](https://gpui.rs) `0.3` + `gpui_platform` (GPU-rendered native Windows window, custom app-drawn titlebar) |
-| **Agent runtime** | First-party plan/act loop in `anuket-agent` — state machine, tool dispatch, approval gate, cancellation, event emission |
-| **Model gateway** | `anuket-models` behind a `ModelProvider` trait · OpenAI-compatible/Anthropic/Gemini adapters via `rig-core` · deterministic `demo` & `echo` providers · ACP/headless adapters for subscription CLIs |
-| **Persistence** | SQLite (WAL) + `refinery` migrations · append-only event log · OS keyring (`keyring`) for API keys |
-| **Policy & tools** | `anuket-policy` profile engine (Supervised default) · typed `ToolCall` registry · `Workspace::resolve` path sandboxing |
-| **Editor & language** | Shared `Document` model · custom lexer-based highlighting · diagnostics, snippets, completions · optional `cosmic-text` + `tree-sitter` backend |
-| **Terminal** | `portable-pty` + PowerShell/PTY process supervision |
-| **Git** | Native `git` CLI service (optional in-process `git2` backend) · `similar` unified diffs |
+| **Language** | Rust 2024 edition · MSRV 1.100 · 17-crate workspace (≈68k lines) |
+| **Desktop shell** | [GPUI](https://gpui.rs) `0.3` + `gpui_platform` (GPU-rendered native Windows window, custom app-drawn titlebar) with an own widget/token layer — no third-party GPUI kit |
+| **Agent runtime** | First-party plan/act loop in `anuket-agent` — state machine, tool dispatch, approval gate, cancellation, event emission (`codex-rs` studied as reference, not vendored) |
+| **Orchestration** | `anuket-core::scheduler` — dependency / priority / concurrency graph, one Git worktree and branch per parallel task |
+| **Verification** | `anuket-core::verification` — test-runner detection for 16+ ecosystems, result parsing, verify → fix → re-verify loop |
+| **Model gateway** | `anuket-models` behind a `ModelProvider` trait · 43 presets via `rig-core` adapters (OpenAI-compatible/Anthropic/Gemini) · deterministic `demo` & `echo` providers · ACP/headless adapters for subscription CLIs |
+| **Persistence** | SQLite (WAL) + `refinery` migrations (V1–V4) · append-only event log · content-addressed artifacts (`sha2`) · OS keyring (`keyring`) for API keys |
+| **Policy & tools** | `anuket-policy` profile engine (Supervised default) · 13 typed `ToolCall` tools · `Workspace::resolve` path sandboxing |
+| **OS sandbox** | First-party adapters in `anuket-platform::sandbox`: Windows job objects + `CreateRestrictedToken` (raw Win32, via a helper process), Linux Landlock syscalls, macOS Seatbelt profiles |
+| **Editor & language** | Shared `Document` model · lexer-based highlighting, diagnostics, snippets, completions · `tree-sitter` (Rust grammar) outlines · own stdio **LSP client** · `cosmic-text` buffer bridge (`native-editor`) |
+| **Project intelligence** | First-party index in `anuket-project` — symbols, dependency graph, ranked inverted lexical search, SCIP JSON ingestion, bounded context assembler with retrieval provenance · **no vector database** |
+| **Graph views** | Own deterministic layout, clustering and hit-testing drawn on the GPUI scene graph (no `petgraph`/`lyon` dependency) |
+| **Terminal** | `portable-pty` sessions + own bounded process supervisor and ANSI screen model; tree-reaping on timeout/cancel |
+| **Git** | Native `git` CLI service (optional in-process `git2` backend) · worktree manager · `similar` unified diffs |
+| **Interop** | Own newline-delimited JSON-RPC 2.0 in `anuket-interop` / `anuket-core::acp`: **MCP** stdio client, **ACP** server, Playwright/headless-browser hooks (no protocol SDK crates) |
 | **HTTP client** | `reqwest` (rustls) for API requests, remote providers and the self-updater |
 | **Updates & diagnostics** | Built-in GitHub release checker + checksum-verified downloader (`sha2`, `reqwest`) · rolling log files · panic crash reports · redacted diagnostic bundles |
+| **Packaging** | Inno Setup 6 Windows installer + portable zip, both self-signed · generated Scoop/winget manifests published as release assets |
 | **UI** | `anuket-ui`: GPUI-independent view model + `gpui-shell` feature for the rendered shell · dark *Oboro* theme (violet `#7c5cff`, cyan, orange) |
 
-Feature flags: `gpui-shell` (GPUI renderer), `rig` (remote model adapters), `pty` (interactive terminal), `libgit2` (in-process Git reads), `keyring-store` (OS keychain), `native-editor` (cosmic-text + tree-sitter).
+Feature flags: `gpui-shell` (GPUI renderer), `rig` (remote model adapters), `pty` (interactive terminal), `libgit2` (in-process Git reads), `keyring-store` (OS keychain), `native-editor` (cosmic-text + tree-sitter). `rig`, `native-editor`, `keyring-store` and `pty` are already enabled through the binary crate, the release build adds `--features gpui-shell`, and `libgit2` stays opt-in — the shipped executable carries no libgit2 dependency.
 
 ---
 
@@ -66,6 +77,7 @@ flowchart TB
         S5["IDE + Palette"]
         S6["Git Studio"]
         S7["API Client"]
+        S8["Updater"]
     end
 
     Shell --> MODEL["UiModel — view state derived from events"]
@@ -78,20 +90,34 @@ flowchart TB
         POLICY["Policy engine · approvals"]
         STORE["SQLite store · event log · tasks · sessions"]
         PROV["Model gateway · providers"]
+        SCHED["Scheduler · parallel worktree runs"]
+        VERIFY["Verification · fix loop"]
+        INTELL["Project index facade"]
+        ACPS["ACP server (stdio)"]
     end
 
-    CORE --> AGENT["anuket-agent\nplan/act loop · tool dispatch"]
-    AGENT --> TOOLS["anuket-tools\nnative tool registry + executor"]
+    CORE --> AGENT["anuket-agent\nplan/act loop · tool dispatch · run review"]
+    AGENT --> TOOLS["anuket-tools\n13 typed tools + policy-gated executor"]
     TOOLS --> POLICY
     TOOLS --> WS
-    TOOLS --> DOC["anuket-editor\nshared Document API"]
-    TOOLS --> TERM["anuket-terminal\nPTY + process supervisor"]
+    TOOLS --> DOC["anuket-editor\nshared Document API · tree-sitter"]
+    TOOLS --> TERM["anuket-terminal\nPTY + bounded process supervisor"]
     TOOLS --> GIT["anuket-git\nstatus · diff · history · worktrees"]
+    TOOLS --> INTELL
+    INTELL --> PROJ["anuket-project\nsymbols · dependency graph · lexical search · SCIP"]
+    TERM --> PLAT["anuket-platform\nOS sandbox adapters · update logic"]
+    VERIFY --> TERM
+    SCHED --> GIT
     AGENT --> PROV
     AGENT --> BUS
     BUS --> STORE
-    CORE --> IDE["anuket-ide\nlanguage registry · diagnostics · extensions · SDK · notifications"]
-    CORE --> PLAT["anuket-platform\nexecution policy adapters"]
+    CORE --> IDE["anuket-ide\nlanguage registry · LSP client · diagnostics · extensions · SDK · notifications"]
+    ACPS --> AGENT
+    INTEROP["anuket-interop\nMCP client · JSON-RPC 2.0 · browser hooks"] --> TOOLS
+
+    CLIENT["Zed / any ACP client"] --> ACPS
+    INTEROP -->|stdio| MCPS["MCP servers"]
+    PLAT --> GH["GitHub Releases\nsetup · zip · SHA256SUMS.txt"]
 ```
 
 ```mermaid
@@ -102,6 +128,7 @@ sequenceDiagram
     participant P as ModelProvider
     participant T as ToolExecutor
     participant G as Policy gate
+    participant V as Verification loop
     participant E as Event log (SQLite)
     participant UI as UiModel / surfaces
 
@@ -124,7 +151,9 @@ sequenceDiagram
     E-->>UI: Rebuild activity, tasks, review, graph
     A->>P: Next turn …
     P-->>A: Final summary
-    A->>E: Run + review records
+    A->>V: Verify (detect test runners, run, parse)
+    V-->>A: Failures → fix prompt → re-verify
+    A->>E: Run + review records + test evidence
 ```
 
 ### Workspace in one picture
@@ -142,20 +171,21 @@ flowchart LR
     subgraph CRATES["crates/"]
         direction TB
         UI["anuket-ui — view model + GPUI shell"]
-        CORE["anuket-core — services"]
+        CORE["anuket-core — services, scheduler, verification, ACP"]
         AGENT["anuket-agent — loop"]
         MODELS["anuket-models — gateway"]
         TOOLS["anuket-tools — tool registry"]
         EVENTS["anuket-events — event vocabulary"]
-        STORAGE["anuket-storage — SQLite"]
-        WS["anuket-workspace + anuket-project"]
+        STORAGE["anuket-storage — SQLite + keyring"]
+        WS["anuket-workspace — path sandbox"]
+        PROJ["anuket-project — intelligence index"]
         POLICY["anuket-policy — approvals"]
         EDITOR["anuket-editor — documents"]
         TERM["anuket-terminal — PTY"]
-        GIT["anuket-git — VCS"]
+        GIT["anuket-git — VCS + worktrees"]
         IDE["anuket-ide — IDE domain services"]
-        PLAT["anuket-platform — OS adapters"]
-        INTEROP["anuket-interop — MCP client · browser hooks"]
+        PLAT["anuket-platform — OS sandbox · updater"]
+        INTEROP["anuket-interop — MCP · JSON-RPC · browser"]
     end
 ```
 
@@ -199,8 +229,32 @@ flowchart LR
 **Agent runtime**
 - First-party plan/act loop with approval gating, cancellation, step & task tracking, and end-of-run reviews persisted to SQLite.
 - Read-only calls run immediately; mutating calls require approval (or `--auto-approve` / `--leave-pending`), with policy verdicts surfaced as `APPROVAL · tool` badges and notifications.
+- Thirteen typed native tools: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `get_editor_context`, `run_command`, `git_status`, `git_diff`, `find_symbol`, `symbol_graph`, `text_search`, `project_context`.
 - Scripted deterministic `demo` provider exercises the whole loop offline (`list → write → gated run_command → summary`) — used by the bundled demo and screenshot pipeline.
 - Usage guardrails: request pacing, max model/tool calls, wall-clock and token budgets, history compaction.
+
+**Live in the shell**
+- A `LiveController` worker thread runs prompts from the composer (`Enter` / `Ctrl+Enter`), streams view-model updates off the event bus, answers approval gates with Approve / Deny, and cancels in-flight runs without leaving the window.
+- Agent handoff: the IDE can pin the active file, selection and problems into the next prompt as bounded context.
+
+**Editor & language intelligence**
+- Lexer highlighting for the shipped languages plus a `tree-sitter` Rust grammar for outlines and structural syntax errors.
+- Own stdio LSP client (`Content-Length` framing, `didOpen`/`didChange`, publishDiagnostics, hover, definition, completion, UTF-16 columns) with per-language servers started in the background and a graceful *unavailable* state.
+- Extensions registry with active-file resolution and parser-conflict resolution; SDK toolchain detection; external compiler/linter checks (`Ctrl+Shift+I`).
+
+**Project intelligence**
+- Repository index with tree-sitter/lexical symbol extraction (Rust, Python, TypeScript/JavaScript, SQL, CSS, TOML/JSON, Markdown), a bounded symbol/dependency graph (calls, references, imports, implements, contains), ranked inverted-index search, and **SCIP JSON ingestion** from external indexers.
+- Context assembler returns a bounded, provenance-carrying package (definitions, callers, callees, tests, recent commits, architecture notes) and logs every retrieval.
+- Deliberately **no vector database**: lexical + symbolic retrieval is measured first, per the project's own complexity rule.
+
+**Orchestration & verification**
+- Dependency/priority/concurrency scheduler (`--tasks <TOML> --parallel <N>`) that runs agents concurrently, each in its own Git worktree and `anuket/task-<id>` branch, with transitive skip on failed dependencies and changed-file reporting.
+- Test-runner detection and parsing across 16+ ecosystems (Cargo, npm/jest/vitest, pytest/Django, Go, RSpec, Maven/Gradle, .NET, PHPUnit, Swift, Mix, Zig, Flutter, Deno, CTest, Make) and a verify → fix → re-verify loop (`--verify`, `--fix`, `--fix-attempts`, `--test-timeout`).
+
+**Protocols & execution safety**
+- **ACP server** (`--acp-serve`): Zed or any ACP client drives Anuket's agent — `initialize`, `session/new`, `session/prompt`, `session/cancel`, streamed `session/update`, and `session/request_permission` for gated calls.
+- **MCP client** (`--mcp-list`, `--mcp-call <server/tool> --mcp-input <JSON>`) reading `.anuket/mcp.json`, plus headless browser hooks (`--browser-check`, `--browser-screenshot`) for visual verification.
+- **OS sandbox enforcement** (`--sandbox`, `--sandbox-check`): Windows job objects with process/memory/CPU limits, `KILL_ON_JOB_CLOSE` and a `CreateRestrictedToken` launch with credential environment variables stripped; Linux Landlock rulesets applied in the child; macOS Seatbelt profiles. Worktrees isolate *work*, not *trust* — the OS boundary is the security boundary.
 
 **Unified surfaces** (one window — `Ctrl+1…7`)
 | # | Surface | What it does |
@@ -278,6 +332,45 @@ anuket --list-subscriptions
 
 Drop an `anuket.toml` in the workspace root to pin `[provider]` defaults — see [`examples/demo-workspace/anuket.toml`](examples/demo-workspace/anuket.toml) for the fully commented reference.
 
+### Index, verify and parallelize
+
+```powershell
+# Build the project index, then query it (also available to the agent as tools)
+anuket . --index
+anuket . --symbol run_task --symbol-graph run_task
+anuket . --text-search "approval gate" --text-limit 10
+anuket . --context "storage schema" --context-focus crates/anuket-storage/src/lib.rs
+anuket . --scip-ingest index.scip.json          # merge external indexer output
+
+# Run the project's own tests, then let the agent fix and re-verify
+anuket . --verify
+anuket . --provider anthropic --fix --fix-attempts 3 --test-timeout 300
+
+# Several agents at once, each in its own git worktree
+anuket . --tasks examples\parallel-tasks.toml --parallel 3 --auto-approve
+
+# Confine the agent's commands in the OS sandbox and probe what is available
+anuket . --sandbox --sandbox-max-processes 64
+anuket --sandbox-check
+```
+
+### Protocols
+
+```powershell
+# Let Zed (or any ACP client) drive Anuket's agent over stdio
+anuket . --provider ollama --acp-serve
+
+# External MCP servers declared in .anuket/mcp.json
+anuket --mcp-list
+anuket --mcp-call filesystem/read_file --mcp-input '{"path":"README.md"}'
+
+# Headless-browser evidence for UI work
+anuket --browser-check
+anuket --browser-screenshot http://localhost:5173 --browser-output shot.png
+```
+
+See [`examples/README.md`](examples/README.md) for the walkthrough of each workflow against the bundled demo workspace.
+
 ### Updating, logs and diagnostics
 
 ```powershell
@@ -300,6 +393,8 @@ Inside the desktop shell the updater runs automatically on launch: the titlebar 
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous surface |
 | `Ctrl+Shift+P` | Command palette |
 | `Ctrl+B` / `Ctrl+M` / `Ctrl+Shift+N` | Toggle activity · models · notifications |
+| `Enter` / `Ctrl+Enter` | Send agent prompt · send API request |
+| `Esc` | Close palette · updater · overlay panels |
 | `Ctrl+S` `Ctrl+Z` `Ctrl+Y` | Save · undo · redo (editor) |
 | `Ctrl+Space` | Completions |
 | `` Ctrl+` `` | Toggle terminal |
@@ -313,35 +408,53 @@ Inside the desktop shell the updater runs automatically on launch: the titlebar 
 ```text
 Anuket/
 ├─ crates/
-│  ├─ anuket-app/        # binary `anuket`: CLI, `--ui` launcher, embedded icon + version resource
-│  ├─ anuket-core/       # shared services: workspace, events, store, policy, model gateway
-│  ├─ anuket-agent/      # plan/act loop, approval gate, tool dispatch
-│  ├─ anuket-models/     # provider presets + adapters (demo, echo, local, BYOK, subscriptions)
-│  ├─ anuket-tools/      # typed tool registry + executor
+│  ├─ anuket-app/        # binary `anuket`: CLI, `--ui` launcher, live controller, updater worker, logs & diagnostics
+│  ├─ anuket-core/       # shared services + scheduler, verification loop, ACP server, index facade
+│  ├─ anuket-agent/      # plan/act loop, approval gate, tool dispatch, history compaction, run review
+│  ├─ anuket-models/     # 43 provider presets + adapters (demo, echo, local, BYOK, subscription CLIs)
+│  ├─ anuket-tools/      # 13 typed tools + policy-gated executor
 │  ├─ anuket-events/     # immutable event vocabulary
-│  ├─ anuket-storage/    # SQLite (WAL) + refinery migrations, keyring
-│  ├─ anuket-workspace/  # path sandboxing, permissions
-│  ├─ anuket-project/    # project root
-│  ├─ anuket-policy/     # execution policy & approvals
-│  ├─ anuket-editor/     # shared Document model
-│  ├─ anuket-terminal/   # bounded process supervisor + PTY
-│  ├─ anuket-git/        # git service (CLI / libgit2), diffs
-│  ├─ anuket-platform/   # OS/sandbox adapters, updater logic (release parsing, version compare, SHA-256)
-│  ├─ anuket-ide/        # language registry, diagnostics, completions, extensions, SDK, notifications
-│  ├─ anuket-interop/    # MCP client, JSON-RPC helpers, browser automation hooks
-│  └─ anuket-ui/         # view model + GPUI shell (7 surfaces)
+│  ├─ anuket-storage/    # SQLite (WAL) + refinery migrations, keyring secrets
+│  ├─ anuket-workspace/  # path sandboxing, traversal rejection
+│  ├─ anuket-project/    # intelligence index: symbols, graph, lexical search, SCIP, context assembly
+│  ├─ anuket-policy/     # execution policy profiles & approvals
+│  ├─ anuket-editor/     # shared Document model, cosmic-text bridge, tree-sitter syntax
+│  ├─ anuket-terminal/   # bounded process supervisor (sandbox-aware) + PTY
+│  ├─ anuket-git/        # git service (CLI / libgit2), Git Studio queries, worktree manager
+│  ├─ anuket-platform/   # OS sandbox adapters, update logic (release parsing, version compare, SHA-256)
+│  ├─ anuket-ide/        # language registry, LSP client, diagnostics, completions, extensions, SDK, notifications, API model
+│  ├─ anuket-interop/    # JSON-RPC 2.0 helpers, MCP client, browser automation hooks
+│  └─ anuket-ui/         # view model + GPUI shell (7 surfaces, palette, updater)
 ├─ assets/icons/         # Anuket mark: source, 1024px PNG master, multi-size .ico
-├─ examples/demo-workspace/
+├─ examples/             # demo workspace, mcp.json, parallel-tasks.toml, walkthrough
 ├─ installer/            # anuket.iss — Inno Setup 6 Windows installer script
-├─ packaging/            # generated Scoop and winget manifests (scripts/update-package-manifests.ps1)
 ├─ migrations/           # V1 init · V2 agent hardening · V3 runtime safety · V4 project intelligence
+├─ packaging/            # README.md; Scoop/winget manifests are generated per build (not committed)
 ├─ scripts/              # build-portable · update-package-manifests · new-signing-cert · sign · capture-screenshots · demo-api-server · make-icon
 ├─ docs/                 # screenshots · SIGNING.md · TROUBLESHOOTING.md
 ├─ .github/workflows/    # ci.yml · release.yml
-├─ local_first_agentic_ide_architecture.md
+├─ deny.toml             # cargo-deny license/advisory policy
 ├─ LICENSE · LICENSE.GPL-3.0
 └─ CHANGELOG.md
 ```
+
+Design and planning material (the architecture note and the visual reference brief with its product mockups) is kept locally and is not shipped with the repository. Crate-level docs still cite `§…` section numbers from that note as the research trail behind each choice.
+
+---
+
+## Status & scope
+
+Shipped: v1.2.0 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 43 provider presets plus subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters, Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. `cargo test --workspace` runs 203 unit and integration tests (including the cross-platform sandbox suite) and CI builds the shell on Windows and Linux.
+
+Deliberately not there yet:
+
+- **Debugger support** — the DAP client is still unimplemented; `Ctrl+Shift+I` runs external compiler/linter checks instead.
+- **Windows-first packaging** — the installer is Inno Setup (per-user, self-signed); MSI/MSIX, macOS `.app`/`.dmg` with notarization, Linux AppImage/deb and an SBOM with third-party notices are open work, so `cargo-dist`/WiX from the original plan were not adopted.
+- **CI gates** — `ci.yml` runs tests and the shell build; `cargo fmt`/`clippy`/`cargo-deny` (policy file already present) are not enforced yet.
+- **Trust chain** — signatures are self-signed `indoctrinatedrecluse` certificates; see [`docs/SIGNING.md`](docs/SIGNING.md) for the opt-in root trust steps. A commercial or EV code-signing identity would remove that prompt.
+- **Retrieval ceiling** — no embeddings/vector store until lexical + symbolic context measurably falls short.
+- **Graph stack** — dependency/task graphs are laid out and drawn in-house; `petgraph`/`lyon`/`graphviz` remain unused rather than half-wired.
+- **Local inference** — models run through HTTP providers (Ollama, llama.cpp, LM Studio, vLLM, …); in-process weights are not bundled.
 
 ---
 

@@ -199,7 +199,8 @@ to remove the trust again.
 ## Scoop and winget
 
 Each release publishes generated manifests produced by
-`scripts/update-package-manifests.ps1`:
+`scripts/update-package-manifests.ps1` (they are build output, not committed
+files, and are attached to the release as assets):
 
 - Scoop: `packaging/scoop/anuket.json`
 - winget: `packaging/winget/<version>/` (version, installer and default locale
@@ -211,8 +212,9 @@ Install the portable zip with Scoop using the manifest from the release:
 scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.2.0/anuket.json
 ```
 
-or with winget once the manifests are available from a source or a local
-manifest directory:
+or with winget from a local build's manifest directory (running
+`scripts/build-portable.ps1` regenerates `packaging\winget\<version>\`), or from
+the release's `*.yaml` assets collected in one folder:
 
 ```powershell
 winget install --manifest packaging\winget\1.2.0

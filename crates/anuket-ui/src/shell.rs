@@ -1,8 +1,9 @@
 //! GPUI native shell (enabled by the `gpui-shell` feature).
 //!
 //! Renders a top command bar, the active surface (Development, Agent Command
-//! Center, Project Intelligence, Task Review), a persistent activity panel and
-//! a bottom status bar, styled after `assets/ui-references/01..04`.
+//! Center, Project Intelligence, Task Review, IDE, Git Studio, API Client), a
+//! persistent activity panel and a bottom status bar, styled after the four
+//! design-brief mockups (Oboro IDE, Cursor 3, Codeflow, TRAE).
 
 mod activity;
 mod api_client;

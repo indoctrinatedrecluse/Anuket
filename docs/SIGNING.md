@@ -62,7 +62,8 @@ Get-ChildItem Cert:\CurrentUser\Root |
 
 ```powershell
 # 1. Create (or reuse) the local CA + code-signing certificate and export the
-#    public certificates into assets/signing/.
+#    public certificates into assets/signing/ (generated output; gitignored,
+#    and the release workflow recreates its own chain on the runner).
 powershell -ExecutionPolicy Bypass -File scripts/new-signing-cert.ps1
 
 # 2. Sign an executable from Cert:\CurrentUser\My (signtool.exe preferred,

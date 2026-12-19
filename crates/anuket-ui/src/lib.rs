@@ -1,14 +1,18 @@
-//! Native UI shell (§19.3 / design reference brief).
+//! Native UI shell (visual direction: design reference brief).
 //!
 //! The crate exposes a GPUI-independent view model (`UiModel`) that the
 //! application layer populates from persisted sessions, workspace scans and
 //! the event bus. Enabling the `gpui-shell` feature wires the real GPUI
-//! renderer over the four surfaces plus the persistent activity panel:
+//! renderer over the seven surfaces plus the persistent activity panel,
+//! command palette and updater:
 //!
 //! 1. Development (Oboro-style workspace / explorer / preview / CLI cards)
 //! 2. Agent Command Center (multi-agent overview + logs)
 //! 3. Project Intelligence (health, stats, dependency graph, blast radius)
 //! 4. Task Review (task list, plan/checklist thread, side-by-side diff)
+//! 5. IDE (editor, explorer, terminal, extensions, SDK, notifications)
+//! 6. Git Studio (changes, history, branches, stashes, tags, tree, workflows)
+//! 7. API Client (collections, environments, requests, history)
 
 use std::sync::Arc;
 

@@ -1,6 +1,7 @@
-# Anuket — Local-First Unified Agentic IDE (POC workspace)
-# Finalized stack reference: local_first_agentic_ide_architecture.md §19.
-# POC cut (build-now vs defer): §19.19.
+# Anuket — Local-First Unified Agentic IDE
+# Stack decisions follow §19 of the architecture note (local design material,
+# not shipped with the repository). The §19.19 POC boundary is historical:
+# capability now follows the crate contents, not the original defer list.
 
 [workspace]
 resolver = "3"
