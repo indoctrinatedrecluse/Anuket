@@ -10,9 +10,11 @@
 #>
 param(
     [string]$ShotsDir = "docs\screenshots",
+    [string]$FramesDir = "",
     [string]$OutFile = "docs\screenshots\anuket-showcase.gif",
-    [int]$Width = 1040,
-    [int]$DelayCs = 160
+    [int]$Width = 960,
+    [int]$DelayCs = 160,
+    [int]$MaxFrames = 90
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,33 +22,48 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName PresentationCore,WindowsBase
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$inDir = Join-Path $repoRoot $ShotsDir
 $outPath = Join-Path $repoRoot $OutFile
 
-$ordered = @(
-    "01-development.png",
-    "02-command-center.png",
-    "03-intelligence.png",
-    "04-task-review.png",
-    "05-ide.png",
-    "08-command-palette.png",
-    "10-ide-extensions.png",
-    "11-ide-terminal.png",
-    "06-git-studio.png",
-    "12-git-history.png",
-    "07-api-client.png",
-    "09-notifications.png"
-)
-
 $frames = New-Object System.Collections.Generic.List[string]
-foreach ($name in $ordered) {
-    $full = Join-Path $inDir $name
-    if (Test-Path $full) {
-        $frames.Add($full)
+if ($FramesDir) {
+    $all = Get-ChildItem -Path $FramesDir -Filter "frame-*.png" | Sort-Object Name
+    if ($all.Count -eq 0) {
+        throw "No frame-*.png files found in $FramesDir"
     }
-}
-if ($frames.Count -eq 0) {
-    throw "No screenshot PNGs found in $inDir"
+    # Evenly sample down to MaxFrames so the GIF stays compact and fast on GitHub
+    # while preserving the full start-to-finish interactive flow.
+    $total = $all.Count
+    $keep = [Math]::Min($total, $MaxFrames)
+    for ($k = 0; $k -lt $keep; $k++) {
+        $idx = [int][Math]::Floor($k * ($total / [double]$keep))
+        $frames.Add($all[$idx].FullName)
+    }
+    Write-Host "==> sampled $($frames.Count) of $total live frames from $FramesDir"
+} else {
+    $inDir = Join-Path $repoRoot $ShotsDir
+    $ordered = @(
+        "01-development.png",
+        "02-command-center.png",
+        "03-intelligence.png",
+        "04-task-review.png",
+        "05-ide.png",
+        "08-command-palette.png",
+        "10-ide-extensions.png",
+        "11-ide-terminal.png",
+        "06-git-studio.png",
+        "12-git-history.png",
+        "07-api-client.png",
+        "09-notifications.png"
+    )
+    foreach ($name in $ordered) {
+        $full = Join-Path $inDir $name
+        if (Test-Path $full) {
+            $frames.Add($full)
+        }
+    }
+    if ($frames.Count -eq 0) {
+        throw "No screenshot PNGs found in $inDir"
+    }
 }
 
 Write-Host "==> encoding $($frames.Count) frames at ${Width}px wide -> $outPath"

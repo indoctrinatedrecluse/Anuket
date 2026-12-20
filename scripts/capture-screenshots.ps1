@@ -29,7 +29,10 @@ param(
     [int]$MaxWidth = 1800,
     [switch]$KeepApp,
     [switch]$SkipGitSetup,
-    [switch]$KeepGit
+    [switch]$KeepGit,
+    [string]$RecordFramesDir = "",
+    [int]$RecordIntervalMs = 250,
+    [int]$RecordMaxWidth = 960
 )
 
 $ErrorActionPreference = "Stop"
@@ -291,6 +294,77 @@ public static class AnuketCapture
             }
         }
         return w + "x" + h;
+    }
+
+    private static volatile bool _recording = false;
+    private static Thread _recThread = null;
+    private static int _recCount = 0;
+
+    public static void StartRecording(IntPtr hwnd, string dir, int intervalMs, int maxWidth)
+    {
+        if (_recording) return;
+        System.IO.Directory.CreateDirectory(dir);
+        _recCount = 0;
+        _recording = true;
+        _recThread = new Thread(delegate()
+        {
+            while (_recording)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    RECT r = VisibleRect(hwnd);
+                    int w = r.Right - r.Left;
+                    int h = r.Bottom - r.Top;
+                    if (w > 100 && h > 100)
+                    {
+                        using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(bmp))
+                            {
+                                g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                            }
+                            int idx = Interlocked.Increment(ref _recCount);
+                            string path = System.IO.Path.Combine(dir, string.Format("frame-{0:D5}.png", idx));
+                            if (maxWidth > 0 && w > maxWidth)
+                            {
+                                int nh = (int)Math.Round(h * (double)maxWidth / w);
+                                using (Bitmap scaled = new Bitmap(maxWidth, nh, PixelFormat.Format24bppRgb))
+                                {
+                                    using (Graphics g = Graphics.FromImage(scaled))
+                                    {
+                                        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                                        g.DrawImage(bmp, 0, 0, maxWidth, nh);
+                                    }
+                                    scaled.Save(path, ImageFormat.Png);
+                                }
+                            }
+                            else
+                            {
+                                bmp.Save(path, ImageFormat.Png);
+                            }
+                        }
+                    }
+                }
+                catch { }
+                sw.Stop();
+                int wait = intervalMs - (int)sw.ElapsedMilliseconds;
+                if (wait > 10) Thread.Sleep(wait);
+            }
+        });
+        _recThread.IsBackground = true;
+        _recThread.Start();
+    }
+
+    public static int StopRecording()
+    {
+        _recording = false;
+        if (_recThread != null)
+        {
+            _recThread.Join(3000);
+            _recThread = null;
+        }
+        return _recCount;
     }
 }
 '@ -Language CSharp -ReferencedAssemblies @("System.Drawing")
@@ -659,6 +733,12 @@ try
     Write-Host "   placed at $placed"
     Start-Sleep -Milliseconds 2200
     Ensure-Focus
+    if ($RecordFramesDir)
+    {
+        if (Test-Path $RecordFramesDir) { Remove-Item -Recurse -Force $RecordFramesDir }
+        Write-Host "==> recording live frames to $RecordFramesDir every ${RecordIntervalMs}ms"
+        [AnuketCapture]::StartRecording($script:hwnd, $RecordFramesDir, $RecordIntervalMs, $RecordMaxWidth)
+    }
 
     # 5. Capture surfaces -----------------------------------------------------
 
@@ -790,6 +870,11 @@ try
 }
 finally
 {
+    if ($RecordFramesDir)
+    {
+        $recTotal = [AnuketCapture]::StopRecording()
+        Write-Host "==> recorded $recTotal live frames in $RecordFramesDir"
+    }
     if ($script:proc -and -not $script:proc.HasExited)
     {
         if ($KeepApp)
