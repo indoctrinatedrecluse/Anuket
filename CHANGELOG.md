@@ -5,6 +5,21 @@ All notable changes to Anuket are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-20
+
+Worktree-scoped intelligence isolation in the parallel scheduler and 12 new built-in IDE, build-bridge, backend/infra, and agentic extensions.
+
+### Added
+
+- **Scoped parallel worktree intelligence (`anuket-core::scheduler`)**: each parallel worktree agent now initializes its own `ExecutionContext` (`workspace_root`, `worktree_path`, `branch`, `agent_id`, `session_id`) and `EventSubscription`, persisting scoped state to `<worktree>/.anuket/intelligence.json` so concurrent agents never confuse one another's diagnostics or builds.
+- **12 new built-in extensions (`anuket-ide::extensions`)**:
+  - Build & backend/infra: `cmake-bridge` (CMake Diagnostics), `gradle-bridge` (Gradle Diagnostics), `terraform` (Terraform / OpenTofu), `graphql` (GraphQL), `prisma` (Prisma ORM), `protobuf` (Protocol Buffers & gRPC), `prettier` (Prettier), `clang-tools` (Clang Format & Tidy).
+  - Agentic & IDE bridge: `ide-intelligence-bridge`, `capability-matrix`, `event-subscriptions`, `notification-diagnostics`.
+
+### Changed
+
+- Workspace metadata, installer, packaging docs, README, and helper scripts bumped to `1.4.0`.
+
 ## [1.3.1] - 2026-12-20
 
 Hardening hotfix for the IDE-to-agent intelligence bridge, notifications diagnostic suite, and GitHub-compatible showcase GIF encoding.
@@ -167,6 +182,7 @@ First public release of Anuket — a local-first, unified agentic IDE written in
 
 - Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
 
+[1.4.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.4.0
 [1.3.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.1
 [1.3.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.0
 [1.2.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.2.1

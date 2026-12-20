@@ -888,6 +888,26 @@ async fn run_task_worker(
     }
     outcome.session_id = Some(agent.session_id);
 
+    // Seed a worktree-scoped intelligence snapshot so this agent's bridge
+    // queries and diagnostic subscriptions stay isolated from sibling tasks.
+    let exec_ctx = anuket_ide::bridge::ExecutionContext {
+        workspace_root: crate::verification::plain_path(&ctx.project_root)
+            .display()
+            .to_string(),
+        worktree_path: Some(crate::verification::plain_path(&root).display().to_string()),
+        branch: branch.clone(),
+        build_id: None,
+        agent_id: Some(spec.id.clone()),
+        session_id: Some(agent.session_id.to_string()),
+    };
+    let _subscription = anuket_ide::bridge::EventSubscription::for_execution(exec_ctx.clone());
+    let mut scoped_snap = anuket_ide::bridge::IdeIntelligenceSnapshot::load(&root);
+    scoped_snap.execution = exec_ctx;
+    if let Some(ref b) = branch {
+        scoped_snap.vcs.branch = Some(b.clone());
+    }
+    let _ = scoped_snap.save(&root);
+
     let title = if spec.title.trim().is_empty() {
         spec.id.as_str()
     } else {

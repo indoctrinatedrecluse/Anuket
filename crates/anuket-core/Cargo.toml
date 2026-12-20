@@ -10,6 +10,7 @@ anuket-agent.workspace = true
 anuket-editor.workspace = true
 anuket-events.workspace = true
 anuket-git.workspace = true
+anuket-ide.workspace = true
 anuket-interop.workspace = true
 anuket-models.workspace = true
 anuket-platform.workspace = true
