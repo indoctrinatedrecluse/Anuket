@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Builds an animated README showcase GIF from the real screenshots in
@@ -112,16 +112,16 @@ try {
     [byte[]]$raw = $ms.ToArray()
     $ms.Dispose()
 
-    # Patch GIF header: inject Netscape 2.0 infinite loop block right after the
-    # Global Color Table, and set per-frame delay in every Graphic Control Ext.
+    # Proper GIF89a block-level walker: inject Netscape 2.0 infinite loop
+    # right after the Global Color Table, and patch ONLY real Graphic Control
+    # Extensions (never bytes inside LZW compressed pixel data!).
     $delayLo = [byte]($DelayCs -band 0xFF)
     $delayHi = [byte](($DelayCs -shr 8) -band 0xFF)
 
-    # Compute GCT end offset from packed byte at offset 10.
     $packed = $raw[10]
     $hasGct = ($packed -band 0x80) -ne 0
     $gctSize = if ($hasGct) { 3 * (1 -shl (($packed -band 0x07) + 1)) } else { 0 }
-    $insertPos = 13 + $gctSize
+    $pos = 13 + $gctSize
 
     [byte[]]$netscape = @(
         0x21, 0xFF, 0x0B,
@@ -129,39 +129,74 @@ try {
         0x03, 0x01, 0x00, 0x00, 0x00
     )
 
-    # Inject delay + disposal into every Graphic Control Extension (21 F9 04)
-    # found in the encoded stream.
     $out = New-Object System.IO.MemoryStream
-    $out.Write($raw, 0, $insertPos)
+    $out.Write($raw, 0, $pos)
     $out.Write($netscape, 0, $netscape.Length)
 
-    $i = $insertPos
     $gceCount = 0
-    while ($i -lt $raw.Length) {
-        if ($i + 7 -lt $raw.Length -and $raw[$i] -eq 0x21 -and $raw[$i + 1] -eq 0xF9 -and $raw[$i + 2] -eq 0x04) {
-            $out.WriteByte(0x21)
-            $out.WriteByte(0xF9)
-            $out.WriteByte(0x04)
-            $out.WriteByte(0x04) # disposal = do not dispose
-            $out.WriteByte($delayLo)
-            $out.WriteByte($delayHi)
-            $out.WriteByte($raw[$i + 6])
-            $out.WriteByte(0x00)
-            $i += 8
-            $gceCount++
+    $frameCount = 0
+    while ($pos -lt $raw.Length) {
+        $intro = $raw[$pos]
+        if ($intro -eq 0x3B) {
+            # Trailer
+            $out.WriteByte(0x3B)
+            break
+        } elseif ($intro -eq 0x21) {
+            # Extension block
+            $label = $raw[$pos + 1]
+            if ($label -eq 0xF9 -and $raw[$pos + 2] -eq 0x04) {
+                # Graphic Control Extension (fixed 8 bytes)
+                $out.WriteByte(0x21)
+                $out.WriteByte(0xF9)
+                $out.WriteByte(0x04)
+                $out.WriteByte(0x04) # disposal = do not dispose
+                $out.WriteByte($delayLo)
+                $out.WriteByte($delayHi)
+                $out.WriteByte($raw[$pos + 6])
+                $out.WriteByte(0x00)
+                $pos += 8
+                $gceCount++
+            } else {
+                # Copy other extension + its sub-blocks verbatim
+                $start = $pos
+                $pos += 2
+                while ($pos -lt $raw.Length) {
+                    $blockLen = [int]$raw[$pos]
+                    $pos++
+                    if ($blockLen -eq 0) { break }
+                    $pos += $blockLen
+                }
+                $out.Write($raw, $start, $pos - $start)
+            }
+        } elseif ($intro -eq 0x2C) {
+            # Image descriptor (10 bytes) + optional LCT + LZW min code + sub-blocks
+            $start = $pos
+            $lPacked = $raw[$pos + 9]
+            $hasLct = ($lPacked -band 0x80) -ne 0
+            $lctSize = if ($hasLct) { 3 * (1 -shl (($lPacked -band 0x07) + 1)) } else { 0 }
+            $pos += 10 + $lctSize
+            # LZW minimum code size byte
+            $pos++
+            while ($pos -lt $raw.Length) {
+                $blockLen = [int]$raw[$pos]
+                $pos++
+                if ($blockLen -eq 0) { break }
+                $pos += $blockLen
+            }
+            $out.Write($raw, $start, $pos - $start)
+            $frameCount++
         } else {
-            $out.WriteByte($raw[$i])
-            $i++
+            # Unexpected byte — copy remainder safely and stop
+            $out.Write($raw, $pos, $raw.Length - $pos)
+            break
         }
     }
 
-    # If WPF didn't emit GCE blocks before image descriptors (0x2C), fall back
-    # cleanly to writing the patched loop GIF as-is.
     $bytes = $out.ToArray()
     $out.Dispose()
     [System.IO.File]::WriteAllBytes($outPath, $bytes)
     $mb = [Math]::Round($bytes.Length / 1MB, 2)
-    Write-Host "==> saved $outPath ($mb MB, $gceCount GCE blocks patched)"
+    Write-Host "==> saved $outPath ($mb MB, $frameCount frames, $gceCount GCE blocks patched)"
 }
 finally {
     foreach ($tmp in $tempPngs) {
