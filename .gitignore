@@ -10,6 +10,7 @@
 /packaging/winget/
 
 # --- local design & planning material (not shipped) ---
+/AGENTS.md
 /local_first_agentic_ide_architecture.md
 /agentic_ide_visual_design_reference_brief.docx
 /agentic_ide_visual_design_reference_brief*.docx

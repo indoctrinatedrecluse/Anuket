@@ -13,6 +13,7 @@ anuket-ide.workspace = true
 anuket-terminal = { workspace = true, features = ["pty"] }
 anyhow.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 # Spike #1: enable to render the real GPUI shell (primary, §19.3).
 # `x11`/`wayland` turn on the Linux display backends; they are no-ops on

@@ -694,6 +694,84 @@ impl Shell {
         self.model.ide_handoff.update_diagnostics(all);
     }
 
+    /// Normalize updated LSP diagnostics into `.anuket/intelligence.json` and
+    /// push `EventKind::DiagnosticsUpdated` to the UI event stream.
+    fn ide_publish_bridge_diagnostics(&mut self, changed_paths: &[String]) {
+        use anuket_ide::bridge::{ExecutionContext, IdeIntelligenceSnapshot, NormalizedDiagnostic};
+
+        if changed_paths.is_empty() || self.model.project_root.trim().is_empty() {
+            return;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let exec = ExecutionContext {
+            workspace_root: self.model.project_root.clone(),
+            branch: (!self.model.branch.trim().is_empty()).then(|| self.model.branch.clone()),
+            ..ExecutionContext::default()
+        };
+        let mut snap = IdeIntelligenceSnapshot::load(&root);
+        snap.execution = exec.clone();
+
+        let changed_norm: HashSet<String> = changed_paths
+            .iter()
+            .map(|p| p.replace('\\', "/"))
+            .collect();
+        snap.diagnostics
+            .retain(|d| !changed_norm.contains(&d.location.file.replace('\\', "/")));
+
+        let mut total_errors = 0usize;
+        let mut total_warnings = 0usize;
+        for tab in &self.ide.tabs {
+            let norm = tab.path.replace('\\', "/");
+            if !changed_norm.contains(&norm) {
+                continue;
+            }
+            let mut file_errors = 0usize;
+            let mut file_warnings = 0usize;
+            for diag in &tab.lsp_diagnostics {
+                match diag.severity {
+                    DiagnosticSeverity::Error => file_errors += 1,
+                    DiagnosticSeverity::Warning => file_warnings += 1,
+                    _ => {}
+                }
+                snap.diagnostics.push(NormalizedDiagnostic::from_ide_diagnostic(
+                    diag,
+                    "lsp",
+                    None,
+                    exec.clone(),
+                ));
+            }
+            total_errors += file_errors;
+            total_warnings += file_warnings;
+            self.model
+                .push_event(anuket_events::Event::now(anuket_events::EventKind::DiagnosticsUpdated {
+                    source: "lsp".to_string(),
+                    file: Some(tab.path.clone()),
+                    errors: file_errors,
+                    warnings: file_warnings,
+                    build_id: None,
+                    payload: serde_json::json!({
+                        "language": tab.language_id,
+                        "count": tab.lsp_diagnostics.len(),
+                        "branch": exec.branch,
+                    }),
+                }));
+        }
+
+        if let Some(active) = self.ide.active_tab.and_then(|idx| self.ide.tabs.get(idx)) {
+            snap.editor.active_path = Some(active.path.clone());
+        }
+        snap.editor.open_files = self.ide.tabs.iter().map(|t| t.path.clone()).collect();
+        snap.editor.dirty_files = self
+            .ide
+            .tabs
+            .iter()
+            .filter(|t| t.doc.dirty)
+            .map(|t| t.path.clone())
+            .collect();
+        let _ = snap.save(&root);
+        let _ = (total_errors, total_warnings);
+    }
+
     /// Entering the IDE: spawn the terminal, restore/open the focus plan files
     /// and jump to the first problem (or the saved cursor).
     pub(crate) fn prepare_ide_focus(&mut self, cx: &mut Context<Self>) {
@@ -2195,7 +2273,7 @@ impl Shell {
             return false;
         }
         self.ide.lsp_generation = generation;
-        let mut changed = false;
+        let mut changed_paths = Vec::new();
         for tab in &mut self.ide.tabs {
             let abs = root.join(&tab.path);
             let mut found = manager.diagnostics_for(&abs);
@@ -2205,11 +2283,13 @@ impl Shell {
             if tab.lsp_diagnostics != found {
                 tab.lsp_diagnostics = found;
                 recompute_tab_diagnostics(tab);
-                changed = true;
+                changed_paths.push(tab.path.clone());
             }
         }
+        let changed = !changed_paths.is_empty();
         if changed {
             self.ide_sync_handoff_diagnostics();
+            self.ide_publish_bridge_diagnostics(&changed_paths);
         }
         changed
     }
