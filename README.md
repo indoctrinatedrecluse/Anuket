@@ -28,7 +28,7 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 - **Local-first** — sessions, tasks, approvals, tool runs, notifications, project index and API collections live in a local SQLite database and the `.anuket/` folder. Nothing leaves your machine except model calls to the provider *you* configure.
 - **One shared runtime** — all seven surfaces are views over the same `anuket-core` services, and agents edit through the shared `Document`/`Workspace` API, never through UI widgets.
 - **Durable execution** — every event, message, diff and *pending approval* is persisted, so a restart reconstructs the run and an unanswered gate can still be approved after relaunch.
-- **BYOK and local runtimes** — 43 provider presets (OpenAI, Anthropic, Gemini, Azure OpenAI, DeepSeek, Groq, Mistral, OpenRouter, Ollama, llama.cpp, LM Studio, vLLM, …) plus optional wrapping of account-tied CLI agents (Codex, Copilot, Qoder, Antigravity), all behind one `ModelProvider` boundary. The active provider never switches silently.
+- **BYOK and local runtimes** — 38 provider presets (OpenAI, Anthropic, Gemini, Azure OpenAI, DeepSeek, Groq, Mistral, OpenRouter, Ollama, llama.cpp, LM Studio, vLLM, …) plus optional wrapping of account-tied CLI agents (Codex, Copilot, Qoder, Antigravity), all behind one `ModelProvider` boundary. The active provider never switches silently.
 - **Interoperable, not captive** — Anuket is an **ACP server** (Zed or any ACP client can drive it), an **MCP client** (external tools from `.anuket/mcp.json`), and it can drive a local headless browser for visual verification.
 - **Real IDE, not a mockup** — syntax-highlighted editor, explorer, search, problems, IntelliSense-style completions, an LSP client (`rust-analyzer`, `clangd`, `gopls`, `pyright`, `typescript-language-server`, …), integrated PTY terminal, extension registry with parser-conflict resolution, SDK toolchain detection, Git Studio (changes, history, branches, stashes, tags, tree, workflows) and an HTTP API Client.
 - **Agent-native surfaces** — agent command center with parallel agents in isolated worktrees, project intelligence with dependency graph & blast-radius analysis, task checklist review with diff and test evidence, structured notifications and a fuzzy command palette over everything.
@@ -45,7 +45,7 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 | **Agent runtime** | First-party plan/act loop in `anuket-agent` — state machine, tool dispatch, approval gate, cancellation, event emission (`codex-rs` studied as reference, not vendored) |
 | **Orchestration** | `anuket-core::scheduler` — dependency / priority / concurrency graph, one Git worktree and branch per parallel task |
 | **Verification** | `anuket-core::verification` — test-runner detection for 16+ ecosystems, result parsing, verify → fix → re-verify loop |
-| **Model gateway** | `anuket-models` behind a `ModelProvider` trait · 43 presets via `rig-core` adapters (OpenAI-compatible/Anthropic/Gemini) · deterministic `demo` & `echo` providers · ACP/headless adapters for subscription CLIs |
+| **Model gateway** | `anuket-models` behind a `ModelProvider` trait · 38 presets via `rig-core` adapters (OpenAI-compatible/Anthropic/Gemini) · deterministic `demo` & `echo` providers · ACP/headless adapters for subscription CLIs |
 | **Persistence** | SQLite (WAL) + `refinery` migrations (V1–V4) · append-only event log · content-addressed artifacts (`sha2`) · OS keyring (`keyring`) for API keys |
 | **Policy & tools** | `anuket-policy` profile engine (Supervised default) · 13 typed `ToolCall` tools · `Workspace::resolve` path sandboxing |
 | **OS sandbox** | First-party adapters in `anuket-platform::sandbox`: Windows job objects + `CreateRestrictedToken` (raw Win32, via a helper process), Linux Landlock syscalls, macOS Seatbelt profiles |
@@ -61,6 +61,77 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 | **UI** | `anuket-ui`: GPUI-independent view model + `gpui-shell` feature for the rendered shell · dark *Oboro* theme (violet `#7c5cff`, cyan, orange) |
 
 Feature flags: `gpui-shell` (GPUI renderer), `rig` (remote model adapters), `pty` (interactive terminal), `libgit2` (in-process Git reads), `keyring-store` (OS keychain), `native-editor` (cosmic-text + tree-sitter). `rig`, `native-editor`, `keyring-store` and `pty` are already enabled through the binary crate, the release build adds `--features gpui-shell`, and `libgit2` stays opt-in — the shipped executable carries no libgit2 dependency.
+
+---
+
+## AI providers
+
+Anuket reaches models through one `ModelProvider` boundary in `crates/anuket-models`. Providers fall into two deliberately separate families: **BYOK and local endpoints**, which Anuket calls directly with a key you supply (or no key for local runtimes), and **subscription-based CLI agents**, where Anuket wraps an official CLI that you installed and signed into with your own account. BYOK credentials are read from environment variables or the OS keyring — never from `anuket.toml` or SQLite — and the active provider never switches silently. Run `anuket --list-providers` or `anuket --list-subscriptions` to print the live catalog.
+
+### BYOK and local providers
+
+All HTTP providers are built in `anuket-models::rig_provider` on top of [`rig-core`](https://github.com/0xPlaygrounds/rig) adapters: the **OpenAI adapter** (with a named vendor dialect or the generic `openai-compat` Chat Completions gateway), the **Anthropic Messages** wire, the **Gemini GenerateContent** wire, or the native **Ollama** client. The default request timeout is 120 s, and keyless local endpoints omit the `Authorization` header.
+
+#### In-process and local runtimes
+
+| `--provider` | Stack | Default endpoint |
+| :--- | :--- | :--- |
+| `echo` | first-party deterministic echo provider (`anuket-models`); no HTTP, no tools | — |
+| `demo` | first-party scripted tool-loop provider; no HTTP | — |
+| `ollama` | `rig-core` `Ollama` client (tolerates trailing `/v1`; optional bearer key) | `http://localhost:11434` |
+| `llama_cpp` | `rig-core` OpenAI adapter · `llamacpp` dialect (optional bearer auth, llama-server routes) | `http://localhost:8080/v1` |
+| `lm_studio` | `rig-core` OpenAI adapter · generic `openai-compat` (Chat Completions) | `http://localhost:1234/v1` |
+| `vllm` | `rig-core` OpenAI adapter · generic `openai-compat` | `http://localhost:8000/v1` |
+| `jan` | `rig-core` OpenAI adapter · generic `openai-compat` | `http://localhost:1337/v1` |
+| `local_ai` | `rig-core` OpenAI adapter · generic `openai-compat` | `http://localhost:8080/v1` |
+
+#### Hosted BYOK providers
+
+| `--provider` | Stack (rig adapter · dialect) | Default endpoint | Key env |
+| :--- | :--- | :--- | :--- |
+| `anthropic` | `rig-core` Anthropic Messages wire (4096-token fallback cap) | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+| `gemini` | `rig-core` Gemini GenerateContent wire | `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` (`GOOGLE_API_KEY`) |
+| `openai` | OpenAI adapter · `openai` dialect (Responses route by default) | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `azure_openai` | OpenAI adapter · `azure.openai` dialect (deployment routing, `api-version` query, `api-key` header; bearer via `AZURE_TOKEN`) | your resource endpoint (required) | `AZURE_API_KEY` (`AZURE_OPENAI_API_KEY`) |
+| `deepseek` | OpenAI adapter · `deepseek` dialect | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
+| `openrouter` | OpenAI adapter · `openrouter` dialect | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `groq` | OpenAI adapter · `groq` dialect | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| `mistral` | OpenAI adapter · `mistral` dialect | `https://api.mistral.ai` | `MISTRAL_API_KEY` |
+| `xai` | OpenAI adapter · `xai` dialect | `https://api.x.ai` | `XAI_API_KEY` |
+| `together` | OpenAI adapter · `together` dialect | `https://api.together.xyz` | `TOGETHER_API_KEY` (`TOGETHER_AI_API_KEY`) |
+| `perplexity` | OpenAI adapter · `perplexity` dialect (tool calling off) | `https://api.perplexity.ai` | `PERPLEXITY_API_KEY` |
+| `moonshot` | OpenAI adapter · `moonshot` dialect | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY` (`KIMI_API_KEY`) |
+| `zai` | OpenAI adapter · `zai` dialect | `https://api.z.ai/api/paas/v4` | `ZAI_API_KEY` (`ZHIPU_API_KEY`, `ZHIPUAI_API_KEY`) |
+| `minimax` | OpenAI adapter · `minimax` dialect | `https://api.minimax.io/v1` | `MINIMAX_API_KEY` |
+| `xiaomi_mimo` | OpenAI adapter · `xiaomimimo` dialect | `https://api.xiaomimimo.com/v1` | `XIAOMI_MIMO_API_KEY` |
+| `cohere` | OpenAI adapter · `cohere` dialect | `https://api.cohere.ai/compatibility/v1` | `COHERE_API_KEY` |
+| `huggingface` | OpenAI adapter · `huggingface` dialect | `https://router.huggingface.co` | `HUGGINGFACE_API_KEY` (`HF_TOKEN`) |
+| `hyperbolic` | OpenAI adapter · `hyperbolic` dialect (tool calling off) | `https://api.hyperbolic.xyz` | `HYPERBOLIC_API_KEY` |
+| `venice` | OpenAI adapter · `venice` dialect | `https://api.venice.ai/api/v1` | `VENICE_API_KEY` |
+| `doubleword` | OpenAI adapter · `doubleword` dialect | `https://api.doubleword.ai/v1` | `DOUBLEWORD_API_KEY` |
+| `fireworks` | OpenAI adapter · generic `openai-compat` (Chat Completions) | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
+| `cerebras` | OpenAI adapter · generic `openai-compat` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` |
+| `sambanova` | OpenAI adapter · generic `openai-compat` | `https://api.sambanova.ai/v1` | `SAMBANOVA_API_KEY` |
+| `nebius` | OpenAI adapter · generic `openai-compat` | `https://api.studio.nebius.ai/v1` | `NEBIUS_API_KEY` |
+| `deepinfra` | OpenAI adapter · generic `openai-compat` | `https://api.deepinfra.com/v1/openai` | `DEEPINFRA_API_KEY` |
+| `novita` | OpenAI adapter · generic `openai-compat` | `https://api.novita.ai/v3/openai` | `NOVITA_API_KEY` |
+| `siliconflow` | OpenAI adapter · generic `openai-compat` | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
+| `dashscope` | OpenAI adapter · generic `openai-compat` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` (`QWEN_API_KEY`) |
+| `github_models` | OpenAI adapter · generic `openai-compat` | `https://models.github.ai/inference` | `GITHUB_TOKEN` (`GH_TOKEN`) |
+| `openai_compat` | OpenAI adapter · generic `openai-compat` (custom base URL) | any endpoint (default `https://api.openai.com/v1`) | `OPENAI_API_KEY` |
+
+### Subscription-based CLI agents
+
+Subscription presets are configured under `[subscription]` (or `--subscription <id>`), separate from `[provider]` so they never masquerade as BYOK endpoints. Each wraps an **official CLI binary** that you installed and authenticated yourself: Anuket never reads, extracts or replays account tokens, and only uses documented ACP or headless entry points. Every preset carries a risk level and notice that must be acknowledged once with `--accept-subscription-risk` (stored per kind and notice version in the local database); ACP permission replies are read-only unless `--allow-subscription-writes` or `--auto-approve` is passed.
+
+| `--subscription` | Wrapped CLI | Transport wrapped | Risk |
+| :--- | :--- | :--- | :--- |
+| `antigravity` | Google Antigravity (`agy`) | **ACP** — `agy acp` (Agent Client Protocol, JSON-RPC 2.0 over stdio) · **headless** — `agy -p <prompt>` | medium |
+| `qoder` | Qoder CLI (`qoder` or `qodercli`) | **ACP** — `qoder acp` · **headless** — `qoder -p <prompt>` | medium |
+| `copilot` | GitHub Copilot CLI (`copilot`, npm `@github/copilot`) | **ACP** — `copilot --acp` (preview) · **headless** — `copilot -p <prompt>` | medium |
+| `codex` | OpenAI Codex CLI (`codex`, npm `@openai/codex`) | **headless** — `codex exec <prompt>`; ACP requires an external adapter (e.g. `codex-acp`) passed via `--subscription-command` plus `--subscription-acp` | low |
+
+ACP is the default mode whenever the preset supports it; `--subscription-headless` forces print mode and `--subscription-acp` forces ACP. Unknown or unsupported ACP requests are rejected with JSON-RPC `-32601` rather than guessed at.
 
 ---
 
@@ -432,7 +503,7 @@ Anuket/
 │  ├─ anuket-app/        # binary `anuket`: CLI, `--ui` launcher, live controller, updater worker, logs & diagnostics
 │  ├─ anuket-core/       # shared services + scheduler, verification loop, ACP server, index facade
 │  ├─ anuket-agent/      # plan/act loop, approval gate, tool dispatch, history compaction, run review
-│  ├─ anuket-models/     # 43 provider presets + adapters (demo, echo, local, BYOK, subscription CLIs)
+│  ├─ anuket-models/     # 38 provider presets + adapters (demo, echo, local, BYOK, subscription CLIs)
 │  ├─ anuket-tools/      # 13 typed tools + policy-gated executor
 │  ├─ anuket-events/     # immutable event vocabulary
 │  ├─ anuket-storage/    # SQLite (WAL) + refinery migrations, keyring secrets
@@ -465,7 +536,7 @@ Design and planning material (the architecture note and the visual reference bri
 
 ## Status & scope
 
-Shipped: v1.2.1 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 43 provider presets plus subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
+Shipped: v1.2.1 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 38 provider presets plus 4 subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
 
 Deliberately not there yet:
 
