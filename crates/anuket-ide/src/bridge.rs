@@ -484,6 +484,316 @@ pub fn bridge_tool_schemas() -> Vec<Value> {
     ]
 }
 
+/// Parse `cargo check/build --message-format=json` output into normalized diagnostics.
+pub fn parse_cargo_json_diagnostics(
+    output: &str,
+    build_id: Option<String>,
+    execution: &ExecutionContext,
+) -> Vec<NormalizedDiagnostic> {
+    let ts = now_ms();
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        let severity = match msg.get("level").and_then(Value::as_str).unwrap_or("error") {
+            "error" => DiagnosticSeverity::Error,
+            "warning" => DiagnosticSeverity::Warning,
+            "help" => DiagnosticSeverity::Hint,
+            _ => DiagnosticSeverity::Info,
+        };
+        let message = msg
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if message.is_empty() {
+            continue;
+        }
+        let code = msg
+            .get("code")
+            .and_then(|c| c.get("code"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let span = msg
+            .get("spans")
+            .and_then(Value::as_array)
+            .and_then(|spans| {
+                spans
+                    .iter()
+                    .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+                    .or_else(|| spans.first())
+            });
+        let location = match span {
+            Some(s) => DiagnosticLocation {
+                file: s
+                    .get("file_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                line: s.get("line_start").and_then(Value::as_u64).unwrap_or(0) as usize,
+                column: s.get("column_start").and_then(Value::as_u64).unwrap_or(0) as usize,
+                end_line: s
+                    .get("line_end")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                end_column: s
+                    .get("column_end")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+            },
+            None => DiagnosticLocation::default(),
+        };
+        out.push(NormalizedDiagnostic {
+            source: "cargo".to_string(),
+            severity,
+            code,
+            message,
+            location,
+            build_id: build_id.clone(),
+            timestamp_ms: ts,
+            stale: false,
+            execution: execution.clone(),
+        });
+    }
+    out
+}
+
+/// Parse CMake configuration/build errors and warnings into normalized diagnostics.
+pub fn parse_cmake_diagnostics(
+    output: &str,
+    build_id: Option<String>,
+    execution: &ExecutionContext,
+) -> Vec<NormalizedDiagnostic> {
+    let ts = now_ms();
+    let lines: Vec<&str> = output.lines().collect();
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        let (severity, rest) = if let Some(r) = trimmed.strip_prefix("CMake Error at ") {
+            (DiagnosticSeverity::Error, r)
+        } else if let Some(r) = trimmed.strip_prefix("CMake Warning at ") {
+            (DiagnosticSeverity::Warning, r)
+        } else {
+            idx += 1;
+            continue;
+        };
+        let loc_part = rest.split(' ').next().unwrap_or("");
+        let (file, line_no) = split_file_line(loc_part);
+        let mut msg_lines = Vec::new();
+        idx += 1;
+        while idx < lines.len() {
+            let next = lines[idx].trim();
+            if next.is_empty()
+                || next.starts_with("CMake Error")
+                || next.starts_with("CMake Warning")
+                || next.starts_with("Call Stack")
+            {
+                break;
+            }
+            msg_lines.push(next);
+            idx += 1;
+        }
+        let message = if msg_lines.is_empty() {
+            trimmed.to_string()
+        } else {
+            msg_lines.join(" ")
+        };
+        out.push(NormalizedDiagnostic {
+            source: "cmake".to_string(),
+            severity,
+            code: None,
+            message,
+            location: DiagnosticLocation {
+                file,
+                line: line_no,
+                column: 0,
+                end_line: None,
+                end_column: None,
+            },
+            build_id: build_id.clone(),
+            timestamp_ms: ts,
+            stale: false,
+            execution: execution.clone(),
+        });
+    }
+    out
+}
+
+/// Parse Gradle / Kotlin / Java compiler diagnostics into normalized diagnostics.
+pub fn parse_gradle_diagnostics(
+    output: &str,
+    build_id: Option<String>,
+    execution: &ExecutionContext,
+) -> Vec<NormalizedDiagnostic> {
+    let ts = now_ms();
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        // Kotlin style: `e: file:///path/App.kt:42:18 Unresolved reference: foo`
+        let kotlin = trimmed
+            .strip_prefix("e: ")
+            .map(|r| (DiagnosticSeverity::Error, r))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("w: ")
+                    .map(|r| (DiagnosticSeverity::Warning, r))
+            });
+        if let Some((severity, rest)) = kotlin {
+            let (loc_token, message) = rest.split_once(' ').unwrap_or((rest, rest));
+            let loc_clean = loc_token.strip_prefix("file://").unwrap_or(loc_token);
+            let (file, line_no, col) = split_file_line_col(loc_clean);
+            out.push(NormalizedDiagnostic {
+                source: "gradle".to_string(),
+                severity,
+                code: Some(if severity == DiagnosticSeverity::Error {
+                    "COMPILATION_ERROR".to_string()
+                } else {
+                    "COMPILATION_WARNING".to_string()
+                }),
+                message: message.trim().to_string(),
+                location: DiagnosticLocation {
+                    file,
+                    line: line_no,
+                    column: col,
+                    end_line: None,
+                    end_column: None,
+                },
+                build_id: build_id.clone(),
+                timestamp_ms: ts,
+                stale: false,
+                execution: execution.clone(),
+            });
+            continue;
+        }
+        // Javac style: `src/App.java:14: error: cannot find symbol`
+        for (marker, severity) in [
+            (": error: ", DiagnosticSeverity::Error),
+            (": warning: ", DiagnosticSeverity::Warning),
+        ] {
+            if let Some((loc_part, msg)) = trimmed.split_once(marker) {
+                let (file, line_no, col) = split_file_line_col(loc_part);
+                out.push(NormalizedDiagnostic {
+                    source: "gradle".to_string(),
+                    severity,
+                    code: None,
+                    message: msg.trim().to_string(),
+                    location: DiagnosticLocation {
+                        file,
+                        line: line_no,
+                        column: col,
+                        end_line: None,
+                        end_column: None,
+                    },
+                    build_id: build_id.clone(),
+                    timestamp_ms: ts,
+                    stale: false,
+                    execution: execution.clone(),
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Parse ESLint `--format json` output into normalized diagnostics.
+pub fn parse_eslint_json_diagnostics(
+    output: &str,
+    build_id: Option<String>,
+    execution: &ExecutionContext,
+) -> Vec<NormalizedDiagnostic> {
+    let ts = now_ms();
+    let Ok(Value::Array(files)) = serde_json::from_str::<Value>(output.trim()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in files {
+        let file = entry
+            .get("filePath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(messages) = entry.get("messages").and_then(Value::as_array) else {
+            continue;
+        };
+        for msg in messages {
+            let severity = match msg.get("severity").and_then(Value::as_u64).unwrap_or(1) {
+                2 => DiagnosticSeverity::Error,
+                _ => DiagnosticSeverity::Warning,
+            };
+            let text = msg
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            out.push(NormalizedDiagnostic {
+                source: "eslint".to_string(),
+                severity,
+                code: msg
+                    .get("ruleId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                message: text,
+                location: DiagnosticLocation {
+                    file: file.clone(),
+                    line: msg.get("line").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    column: msg.get("column").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    end_line: msg
+                        .get("endLine")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize),
+                    end_column: msg
+                        .get("endColumn")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize),
+                },
+                build_id: build_id.clone(),
+                timestamp_ms: ts,
+                stale: false,
+                execution: execution.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn split_file_line(input: &str) -> (String, usize) {
+    let trimmed = input.trim_end_matches(':');
+    if let Some((f, l)) = trimmed.rsplit_once(':') {
+        if let Ok(line) = l.parse::<usize>() {
+            return (f.to_string(), line);
+        }
+    }
+    (trimmed.to_string(), 0)
+}
+
+fn split_file_line_col(input: &str) -> (String, usize, usize) {
+    let trimmed = input.trim_end_matches(':');
+    let parts: Vec<&str> = trimmed.rsplitn(3, ':').collect();
+    if parts.len() == 3 {
+        if let (Ok(col), Ok(line)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+            return (parts[2].to_string(), line, col);
+        }
+    }
+    let (file, line) = split_file_line(trimmed);
+    (file, line, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,5 +878,38 @@ mod tests {
         assert!(xml.starts_with("<ide_intelligence>"));
         assert!(xml.ends_with("</ide_intelligence>"));
         assert_eq!(bridge_tool_schemas().len(), 8);
+    }
+
+    #[test]
+    fn parses_cargo_cmake_gradle_and_eslint_diagnostics() {
+        let exec = sample_exec("/repo", "main");
+
+        let cargo = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","spans":[{"file_name":"src/lib.rs","line_start":12,"column_start":5,"line_end":12,"column_end":10,"is_primary":true}]}}"#;
+        let c_diags = parse_cargo_json_diagnostics(cargo, Some("b1".into()), &exec);
+        assert_eq!(c_diags.len(), 1);
+        assert_eq!(c_diags[0].source, "cargo");
+        assert_eq!(c_diags[0].code.as_deref(), Some("E0308"));
+        assert_eq!(c_diags[0].location.line, 12);
+
+        let cmake = "CMake Error at CMakeLists.txt:42 (find_package):\n  Could not find OpenSSL\n";
+        let cm_diags = parse_cmake_diagnostics(cmake, Some("b2".into()), &exec);
+        assert_eq!(cm_diags.len(), 1);
+        assert_eq!(cm_diags[0].source, "cmake");
+        assert_eq!(cm_diags[0].location.file, "CMakeLists.txt");
+        assert_eq!(cm_diags[0].location.line, 42);
+
+        let gradle = "e: file:///repo/App.kt:19:7 Unresolved reference: init\n";
+        let g_diags = parse_gradle_diagnostics(gradle, Some("b3".into()), &exec);
+        assert_eq!(g_diags.len(), 1);
+        assert_eq!(g_diags[0].source, "gradle");
+        assert_eq!(g_diags[0].location.line, 19);
+        assert_eq!(g_diags[0].location.column, 7);
+
+        let eslint = r#"[{"filePath":"web/app.ts","messages":[{"ruleId":"no-unused-vars","severity":2,"message":"'x' is assigned a value","line":8,"column":7}]}]"#;
+        let e_diags = parse_eslint_json_diagnostics(eslint, Some("b4".into()), &exec);
+        assert_eq!(e_diags.len(), 1);
+        assert_eq!(e_diags[0].source, "eslint");
+        assert_eq!(e_diags[0].code.as_deref(), Some("no-unused-vars"));
+        assert_eq!(e_diags[0].severity, DiagnosticSeverity::Error);
     }
 }

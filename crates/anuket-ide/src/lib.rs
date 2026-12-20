@@ -27,7 +27,8 @@ pub use api::{
 pub use bridge::{
     BuildIntelligence, BuildStatus, DiagnosticLocation, ExecutionContext,
     IdeIntelligenceSnapshot, NormalizedDiagnostic, ProjectIntelligenceSummary, TestFailure,
-    TestIntelligence, VcsSnapshot, bridge_tool_schemas,
+    TestIntelligence, VcsSnapshot, bridge_tool_schemas, parse_cargo_json_diagnostics,
+    parse_cmake_diagnostics, parse_eslint_json_diagnostics, parse_gradle_diagnostics,
 };
 pub use completion::{CompletionItem, CompletionKind};
 pub use context::{

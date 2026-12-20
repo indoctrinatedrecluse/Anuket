@@ -561,14 +561,7 @@ impl Shell {
                                 }))
                                 .child(item.title.clone()),
                         )
-                        .child(
-                            div()
-                                .pl(px(2.))
-                                .text_xs()
-                                .line_height(px(17.))
-                                .text_color(rgb(theme::TR_MUTED))
-                                .child(truncate(&item.detail, 92)),
-                        ),
+                        .child(render_markdown_detail(&item.detail)),
                 );
             card = card.child(header);
 
@@ -1761,5 +1754,124 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     let old_start = old.split(',').next()?.parse().ok()?;
     let new_start = new.split(',').next()?.parse().ok()?;
     Some((old_start, new_start))
+}
+
+fn render_markdown_detail(text: &str) -> Div {
+    let mut container = div().flex().flex_col().gap(px(3.)).pl(px(2.)).min_w_0();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return container;
+    }
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut code_lines: Vec<String> = Vec::new();
+    let mut rendered_blocks = 0usize;
+
+    for raw in trimmed.lines() {
+        if rendered_blocks >= 24 {
+            container = container.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TR_MUTED))
+                    .child("…"),
+            );
+            break;
+        }
+        if let Some(fence) = raw.trim_start().strip_prefix("```") {
+            if in_code {
+                container = container.child(render_code_card(&code_lang, &code_lines));
+                code_lines.clear();
+                code_lang.clear();
+                in_code = false;
+                rendered_blocks += 1;
+            } else {
+                in_code = true;
+                code_lang = fence.trim().to_string();
+            }
+            continue;
+        }
+        if in_code {
+            if code_lines.len() < 20 {
+                code_lines.push(raw.to_string());
+            }
+            continue;
+        }
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(heading) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("# "))
+        {
+            container = container.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TR_TEXT))
+                    .child(heading.to_string()),
+            );
+        } else if let Some(bullet) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            container = container.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::TR_MUTED))
+                    .child(div().flex_none().text_color(rgb(theme::PURPLE)).child("•"))
+                    .child(div().flex_1().min_w_0().child(bullet.to_string())),
+            );
+        } else {
+            container = container.child(
+                div()
+                    .text_xs()
+                    .line_height(px(17.))
+                    .text_color(rgb(theme::TR_MUTED))
+                    .child(truncate(line, 240)),
+            );
+        }
+        rendered_blocks += 1;
+    }
+    if in_code && !code_lines.is_empty() {
+        container = container.child(render_code_card(&code_lang, &code_lines));
+    }
+    container
+}
+
+fn render_code_card(lang: &str, lines: &[String]) -> Div {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .p_2()
+        .rounded_sm()
+        .bg(rgb(theme::BG_CODE))
+        .border_1()
+        .border_color(rgb(theme::TR_BORDER))
+        .overflow_hidden();
+    if !lang.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(9.))
+                .font_family(mono_font())
+                .text_color(rgb(theme::BLUE))
+                .child(lang.to_string()),
+        );
+    }
+    for line in lines {
+        card = card.child(
+            div()
+                .font_family(mono_font())
+                .text_xs()
+                .line_height(px(16.))
+                .whitespace_nowrap()
+                .text_color(rgb(crate::shell::widgets::code_color_for_line(line)))
+                .child(line.clone()),
+        );
+    }
+    card
 }
 

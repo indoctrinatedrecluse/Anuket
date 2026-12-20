@@ -103,7 +103,56 @@ impl Shell {
                             &format!("{} · {}", self.model.provider, self.model.model),
                             40,
                         )),
-                ),
+                )
+                .child({
+                    let cap_pill = |label: &'static str, on: bool| -> Div {
+                        div()
+                            .px_1()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(rgb(if on { theme::GREEN_SOFT } else { theme::BG_DEEP }))
+                            .border_1()
+                            .border_color(rgb(if on { theme::GREEN_BORDER } else { theme::BORDER_SOFT }))
+                            .text_size(px(9.))
+                            .font_family(mono_font())
+                            .text_color(rgb(if on { theme::GREEN } else { theme::TEXT_DIM }))
+                            .child(format!("{}{label}", if on { "+" } else { "-" }))
+                    };
+                    let tools_on = !is_subscription
+                        || !self.model.provider.contains("headless");
+                    let push_bridge = is_subscription && !self.model.provider.contains("headless");
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1()
+                        .pt_1()
+                        .child(cap_pill("stream", tools_on))
+                        .child(cap_pill("tools", tools_on))
+                        .child(cap_pill("cancel", true))
+                        .child(cap_pill("perms", tools_on))
+                        .child(cap_pill("resume", tools_on))
+                        .child(cap_pill("parallel", true))
+                        .child(
+                            div()
+                                .px_1()
+                                .py(px(1.))
+                                .rounded_sm()
+                                .bg(rgb(theme::BLUE_SOFT))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .text_size(px(9.))
+                                .font_family(mono_font())
+                                .text_color(rgb(theme::BLUE))
+                                .child(if push_bridge {
+                                    "bridge:push"
+                                } else if tools_on {
+                                    "bridge:pull"
+                                } else {
+                                    "bridge:context"
+                                }),
+                        )
+                }),
         );
 
         // ---- BYOK / local providers section ----

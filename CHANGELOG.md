@@ -5,6 +5,32 @@ All notable changes to Anuket are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-20
+
+Major agentic intelligence bridge, expanded subscription CLI catalog, real-data visual telemetry across surfaces, and live-recorded showcase GIF.
+
+### Added
+
+- **Normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`)**: structured `NormalizedDiagnostic`, `BuildIntelligence`, `TestIntelligence`, `VcsSnapshot`, `ProjectIntelligenceSummary`, and `IdeIntelligenceSnapshot` with provenance, freshness (`stale` flags), and `ExecutionContext` scoping for parallel worktrees, persisted to `.anuket/intelligence.json`.
+- **Structured build diagnostic parsers**: real parsers for **Cargo JSON** (`--message-format=json`), **CMake**, **Gradle** (Kotlin & javac), and **ESLint JSON** feeding normalized diagnostics.
+- **Eight new AI-callable IDE bridge pull tools (`anuket-tools`, now 21 native tools)**: `ide_get_diagnostics`, `ide_get_build_status`, `ide_get_test_results`, `ide_get_snapshot`, `ide_get_problems_summary`, `ide_get_vcs_status`, `ide_get_open_buffers`, and `ide_get_bridge_info`, all `Capability::ReadFile` / `RiskLevel::Low` and mapped in `anuket-core::acp`. Mutating file tools (`write_file`, `edit_file`) automatically flag cached diagnostics for edited files as stale.
+- **Push events (`anuket-events`)**: `EventKind::DiagnosticsUpdated` and `EventKind::BuildCompleted`, emitted from verification runs and live LSP `publishDiagnostics` updates in `drain_lsp()`, and mapped into the UI activity feed.
+- **Four new subscription CLI presets (`anuket-models::subscription`, now 8 presets)**: Cursor CLI (`cursor`), JetBrains Junie CLI (`junie`), Google Gemini CLI (`gemini_cli`), and Anthropic Claude Code CLI (`claude_code`) using only official, ToS-compliant ACP/headless entry points.
+- **Explicit `CapabilityManifest` (`anuket-models::capabilities`)**: declares streaming, tool calling, cancellation, context limits, permission requests, session resume, parallel execution, IDE-bridge mode, and per-provider tool-schema serialization (`JsonSchema`, `JsonRpcMcp`, `PromptXml`), surfaced in `anuket --list-subscriptions` and visually in the Models panel.
+- **Futuristic UI telemetry widgets (`anuket-ui`)**: `beacon`, `segmented_bar`, `telemetry_sparkline`, `stacked_ratio_bar`, and `hud_stat_chip` wired across top bar, status bar, Command Center, Project Intelligence, Task Review, Git Studio (working-tree ratio bar + 8-day commit cadence sparkline), and API Client (HTTP latency sparkline + status-code ratio bar).
+- **Task Review chat polish**: collapsible/expandable reasoning card (minimized by default) and Markdown + syntax-highlighted fenced code-block rendering for assistant step details.
+- **Live-recorded showcase GIF**: `scripts/capture-screenshots.ps1` now supports `-RecordFramesDir` and `scripts/make-showcase-gif.ps1` encodes live sequences into a looping Netscape 2.0 GIF (`docs/screenshots/anuket-showcase.gif`).
+
+### Fixed
+
+- Stripped Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) in `model.project_root` and `PtySession::spawn` `cwd` for clean UI display and shell prompts.
+- Centered the Project Intelligence core node and drew node labels in a separate top pass so no circle obscures cluster or file labels.
+- Hardened top navigation bar, status bar, Command Center agent card headers, Task Review diff toolbar, and Git Studio tabs for smooth pane and window resizing without clipping.
+
+### Changed
+
+- Workspace metadata, installer, packaging docs, README, and helper scripts bumped to `1.3.0`.
+
 ## [1.2.1] - 2026-12-19
 
 Cross-platform release hotfix: Anuket now ships portable builds for Linux and macOS alongside the Windows installer and zip, and the CI workflow passes on all three operating systems.
@@ -120,6 +146,7 @@ First public release of Anuket — a local-first, unified agentic IDE written in
 
 - Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
 
+[1.3.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.0
 [1.2.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.2.1
 [1.2.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.2.0
 [1.0.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.0.1
