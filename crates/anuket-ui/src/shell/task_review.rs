@@ -378,9 +378,10 @@ impl Shell {
                 ),
         );
 
-        // Minimized model reasoning turns (streamed/persisted thinking).
+        // Collapsible model reasoning turns (minimized by default).
         let reasoning_turns = self.active_reasoning();
         if !reasoning_turns.is_empty() {
+            let expanded = self.reasoning_expanded;
             let mut reasoning_card = div()
                 .flex()
                 .flex_col()
@@ -389,19 +390,42 @@ impl Shell {
                 .rounded_lg()
                 .bg(rgb(theme::TR_CARD))
                 .border_1()
-                .border_color(rgb(theme::TR_BORDER))
+                .border_color(rgb(if expanded {
+                    theme::PURPLE_BORDER
+                } else {
+                    theme::TR_BORDER
+                }))
                 .child(
                     div()
+                        .id("tr-reasoning-toggle")
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.reasoning_expanded = !this.reasoning_expanded;
+                            cx.notify();
+                        }))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TR_TEXT))
-                                .child("◌ Reasoning · minimized"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(crate::shell::beacon(theme::PURPLE, 5.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TR_TEXT))
+                                        .child(if expanded {
+                                            "▾ Reasoning · click to collapse"
+                                        } else {
+                                            "▸ Reasoning · minimized (click to expand)"
+                                        }),
+                                ),
                         )
                         .child(
                             div()
@@ -411,61 +435,63 @@ impl Shell {
                                 .child(format!("{} turn(s)", reasoning_turns.len())),
                         ),
                 );
-            for turn in reasoning_turns.iter().take(6) {
-                reasoning_card = reasoning_card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .pl(px(2.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded_sm()
-                                        .bg(rgb(theme::TR_BG))
-                                        .font_family(mono_font())
-                                        .text_xs()
-                                        .text_color(rgb(0x9fb0c0))
-                                        .child(truncate(&turn.model, 24)),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(mono_font())
-                                        .text_xs()
-                                        .text_color(rgb(theme::TR_MUTED))
-                                        .child(format!(
-                                            "{} chars{}",
-                                            turn.chars,
-                                            if turn.truncated { " · truncated" } else { "" }
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .line_height(px(16.))
-                                .text_color(rgb(0x9aa7b4))
-                                .child(turn.preview.clone()),
-                        ),
-                );
-            }
-            if reasoning_turns.len() > 6 {
-                reasoning_card = reasoning_card.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::TR_MUTED))
-                        .child(format!(
-                            "… {} more reasoning turn(s) minimized",
-                            reasoning_turns.len() - 6
-                        )),
-                );
+            if expanded {
+                for turn in reasoning_turns.iter().take(6) {
+                    reasoning_card = reasoning_card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pl(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .bg(rgb(theme::TR_BG))
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(rgb(0x9fb0c0))
+                                            .child(truncate(&turn.model, 24)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font())
+                                            .text_xs()
+                                            .text_color(rgb(theme::TR_MUTED))
+                                            .child(format!(
+                                                "{} chars{}",
+                                                turn.chars,
+                                                if turn.truncated { " · truncated" } else { "" }
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .text_color(rgb(0x9aa7b4))
+                                    .child(turn.preview.clone()),
+                            ),
+                    );
+                }
+                if reasoning_turns.len() > 6 {
+                    reasoning_card = reasoning_card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TR_MUTED))
+                            .child(format!(
+                                "… {} more reasoning turn(s) hidden",
+                                reasoning_turns.len() - 6
+                            )),
+                    );
+                }
             }
             thread = thread.child(reasoning_card);
         }

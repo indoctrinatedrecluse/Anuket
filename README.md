@@ -17,6 +17,10 @@
   <img src="https://img.shields.io/badge/UI-GPUI%200.3-22d3ee.svg" alt="GPUI 0.3" />
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/anuket-showcase.gif" width="960" alt="Anuket walkthrough — Development, Command Center, Project Intelligence, Task Review, IDE, Command Palette, Extensions, Terminal, Git Studio, API Client, and Notifications" />
+</p>
+
 ---
 
 ## What is Anuket?
