@@ -118,6 +118,13 @@ pub enum ToolCall {
         only_failures: bool,
     },
     IdeGetSnapshot,
+    IdeGetProblemsSummary {
+        #[serde(default)]
+        include_stale: bool,
+    },
+    IdeGetVcsStatus,
+    IdeGetOpenBuffers,
+    IdeGetBridgeInfo,
 }
 
 impl ToolCall {
@@ -140,6 +147,10 @@ impl ToolCall {
             ToolCall::IdeGetBuildStatus { .. } => "ide_get_build_status",
             ToolCall::IdeGetTestResults { .. } => "ide_get_test_results",
             ToolCall::IdeGetSnapshot => "ide_get_snapshot",
+            ToolCall::IdeGetProblemsSummary { .. } => "ide_get_problems_summary",
+            ToolCall::IdeGetVcsStatus => "ide_get_vcs_status",
+            ToolCall::IdeGetOpenBuffers => "ide_get_open_buffers",
+            ToolCall::IdeGetBridgeInfo => "ide_get_bridge_info",
         }
     }
 
@@ -156,7 +167,11 @@ impl ToolCall {
             | ToolCall::IdeGetDiagnostics { .. }
             | ToolCall::IdeGetBuildStatus { .. }
             | ToolCall::IdeGetTestResults { .. }
-            | ToolCall::IdeGetSnapshot => Capability::ReadFile,
+            | ToolCall::IdeGetSnapshot
+            | ToolCall::IdeGetProblemsSummary { .. }
+            | ToolCall::IdeGetVcsStatus
+            | ToolCall::IdeGetOpenBuffers
+            | ToolCall::IdeGetBridgeInfo => Capability::ReadFile,
             ToolCall::WriteFile { .. } | ToolCall::EditFile { .. } => Capability::WriteFile,
             ToolCall::RunCommand { .. } => Capability::RunProcess,
             ToolCall::GitStatus | ToolCall::GitDiff { .. } => Capability::Git,
@@ -180,7 +195,11 @@ impl ToolCall {
             | ToolCall::IdeGetDiagnostics { .. }
             | ToolCall::IdeGetBuildStatus { .. }
             | ToolCall::IdeGetTestResults { .. }
-            | ToolCall::IdeGetSnapshot => RiskLevel::Low,
+            | ToolCall::IdeGetSnapshot
+            | ToolCall::IdeGetProblemsSummary { .. }
+            | ToolCall::IdeGetVcsStatus
+            | ToolCall::IdeGetOpenBuffers
+            | ToolCall::IdeGetBridgeInfo => RiskLevel::Low,
             ToolCall::RunCommand { program, args } => classify_command(program, args),
         }
     }
@@ -223,6 +242,10 @@ impl ToolCall {
                 }
             }
             ToolCall::IdeGetSnapshot => "ide intelligence snapshot".to_string(),
+            ToolCall::IdeGetProblemsSummary { .. } => "ide problems summary".to_string(),
+            ToolCall::IdeGetVcsStatus => "ide vcs status".to_string(),
+            ToolCall::IdeGetOpenBuffers => "ide open buffers".to_string(),
+            ToolCall::IdeGetBridgeInfo => "ide bridge info".to_string(),
         }
     }
 
@@ -491,6 +514,15 @@ impl ToolCall {
                     .unwrap_or(false),
             }),
             "ide_get_snapshot" => Ok(ToolCall::IdeGetSnapshot),
+            "ide_get_problems_summary" => Ok(ToolCall::IdeGetProblemsSummary {
+                include_stale: args
+                    .get("include_stale")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }),
+            "ide_get_vcs_status" => Ok(ToolCall::IdeGetVcsStatus),
+            "ide_get_open_buffers" => Ok(ToolCall::IdeGetOpenBuffers),
+            "ide_get_bridge_info" => Ok(ToolCall::IdeGetBridgeInfo),
             other => anyhow::bail!("unknown tool '{other}'"),
         }
     }
@@ -877,6 +909,78 @@ impl ToolExecutor {
                 let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
                 truncate_output(
                     &serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetProblemsSummary { include_stale } => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                let mut by_source: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
+                let mut by_severity: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
+                let mut by_file: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
+                let mut fresh = 0usize;
+                let mut stale = 0usize;
+                for diag in &snap.diagnostics {
+                    if diag.stale {
+                        stale += 1;
+                        if !*include_stale {
+                            continue;
+                        }
+                    } else {
+                        fresh += 1;
+                    }
+                    *by_source.entry(diag.source.clone()).or_insert(0) += 1;
+                    *by_severity
+                        .entry(diag.severity.label().to_string())
+                        .or_insert(0) += 1;
+                    *by_file.entry(diag.location.file.clone()).or_insert(0) += 1;
+                }
+                let value = json!({
+                    "fresh": fresh,
+                    "stale": stale,
+                    "by_source": by_source,
+                    "by_severity": by_severity,
+                    "by_file": by_file,
+                });
+                truncate_output(
+                    &serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetVcsStatus => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                truncate_output(
+                    &serde_json::to_string_pretty(&snap.vcs).unwrap_or_else(|_| "{}".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetOpenBuffers => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                truncate_output(
+                    &serde_json::to_string_pretty(&snap.editor)
+                        .unwrap_or_else(|_| "{}".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetBridgeInfo => {
+                let intel_path = self.workspace.root.join(".anuket").join("intelligence.json");
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                let tool_names: Vec<String> = bridge_tool_schemas()
+                    .into_iter()
+                    .filter_map(|s| s.get("name").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .collect();
+                let value = json!({
+                    "schema_version": 1,
+                    "snapshot_present": intel_path.exists(),
+                    "updated_at_ms": snap.updated_at_ms,
+                    "execution": snap.execution,
+                    "push_events": ["DiagnosticsUpdated", "BuildCompleted"],
+                    "pull_tools": tool_names,
+                });
+                truncate_output(
+                    &serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()),
                     MAX_TOOL_OUTPUT_CHARS,
                 )
             }

@@ -418,6 +418,18 @@ impl Shell {
                     .text_color(rgb(theme::PI_MUTED))
                     .child("No source files found"),
             );
+        } else {
+            let segments: Vec<(f32, u32)> = scan
+                .languages
+                .iter()
+                .enumerate()
+                .map(|(idx, lang)| (lang.percent.max(0.5), lang_palette[idx % lang_palette.len()]))
+                .collect();
+            lang_rows = lang_rows.child(
+                div()
+                    .mb_1()
+                    .child(crate::shell::stacked_ratio_bar(&segments, 6.0)),
+            );
         }
         for (index, language) in scan.languages.iter().enumerate() {
             let color = lang_palette[index % lang_palette.len()];

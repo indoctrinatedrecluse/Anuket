@@ -43,6 +43,9 @@ use crate::{
     FunctionInfo, ShellController, Surface, UiModel, UpdateController, UpdateState,
     intelligence::functions_for_file,
 };
+pub(crate) use widgets::{
+    beacon, hud_stat_chip, segmented_bar, stacked_ratio_bar, telemetry_sparkline,
+};
 use widgets::{dot, mono_font, status_colors, surface_dot, truncate, ui_font};
 
 actions!(
@@ -605,6 +608,7 @@ impl Shell {
         let right = div()
             .flex()
             .flex_row()
+            .flex_none()
             .items_center()
             .gap_2()
             .when_some(pending, |el, pending| el.child(pending))
@@ -619,11 +623,12 @@ impl Shell {
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(status_border))
-                    .child(dot(status_fg, 7.))
+                    .child(beacon(status_fg, 6.))
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::TEXT_MUTED))
+                            .whitespace_nowrap()
                             .child(truncate(&self.model.session_label, 22)),
                     ),
             )
@@ -639,13 +644,26 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_between()
+            .min_w_0()
+            .overflow_hidden()
             .px_3()
             .gap_3()
             .bg(rgb(theme::BG_PANEL))
             .border_1()
             .border_color(rgb(theme::BORDER_SOFT))
             .child(brand)
-            .child(tabs)
+            .child(
+                div()
+                    .id("top-surface-tabs-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(tabs),
+            )
             .child(right)
     }
 
@@ -749,6 +767,10 @@ impl Shell {
         let mut left = div()
             .flex()
             .flex_row()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
             .items_center()
             .gap_3()
             .child(
@@ -811,11 +833,22 @@ impl Shell {
                     )),
             );
         }
+        let spark_seed = [
+            scan.total_files.min(12) as u32,
+            scan.edges.len().min(12) as u32,
+            self.model.tool_runs.len().min(12) as u32,
+            self.model.changed_files.len().min(12) as u32,
+            self.model.activity_items.len().min(12) as u32,
+            self.model.review_files.len().min(12) as u32,
+        ];
         let right = div()
             .flex()
             .flex_row()
+            .flex_none()
+            .whitespace_nowrap()
             .items_center()
             .gap_3()
+            .child(telemetry_sparkline(&spark_seed, accent, 12.0))
             .child(div().text_color(rgb(accent)).child(format!(
                 "{} files · {} links · {} changes",
                 scan.total_files,

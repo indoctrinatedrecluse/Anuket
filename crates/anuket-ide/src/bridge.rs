@@ -447,6 +447,40 @@ pub fn bridge_tool_schemas() -> Vec<Value> {
                 "properties": {}
             }
         }),
+        json!({
+            "name": "ide_get_problems_summary",
+            "description": "Return compact grouped counts of fresh vs. stale diagnostics broken down by source, severity, and file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "include_stale": { "type": "boolean", "description": "Include diagnostics flagged stale after file edits." }
+                }
+            }
+        }),
+        json!({
+            "name": "ide_get_vcs_status",
+            "description": "Return normalized version-control status (branch, changed files, conflicts, diff summary) for the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "ide_get_open_buffers",
+            "description": "Return the active editor file, cursor position, selection, open tabs, and dirty buffers.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "ide_get_bridge_info",
+            "description": "Return honest metadata about the IDE-to-agent intelligence bridge: schema version, snapshot freshness, push event kinds, and exposed pull tool names.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
     ]
 }
 
@@ -533,6 +567,6 @@ mod tests {
         let xml = snap.to_prompt_context(1024);
         assert!(xml.starts_with("<ide_intelligence>"));
         assert!(xml.ends_with("</ide_intelligence>"));
-        assert_eq!(bridge_tool_schemas().len(), 4);
+        assert_eq!(bridge_tool_schemas().len(), 8);
     }
 }

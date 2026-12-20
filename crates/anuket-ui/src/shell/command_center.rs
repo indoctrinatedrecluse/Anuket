@@ -542,35 +542,50 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .text_xs()
+                            .flex_none()
                             .text_color(rgb(theme::CC_MUTED))
                             .child("Status"),
                     )
-                    .child(progress_bar(agent.progress, 330.0, theme::GREEN, 0x232a30))
                     .child(
                         div()
-                            .text_xs()
-                            .font_family(mono_font())
-                            .text_color(rgb(theme::CC_TEXT))
-                            .child(format!("{}%", agent.progress)),
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(crate::shell::segmented_bar(
+                                agent.progress,
+                                24,
+                                240.0,
+                                6.0,
+                                theme::GREEN,
+                                0x1e262c,
+                            )),
                     )
                     .child(
                         div()
                             .text_xs()
+                            .flex_none()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::CC_MUTED))
-                            .child(format!(
-                                "{}/{} tool calls",
-                                self.model
-                                    .tool_runs
-                                    .iter()
-                                    .filter(|run| run.ok.is_some())
-                                    .count(),
-                                self.model.tool_runs.len()
-                            )),
-                    ),
+                            .text_color(rgb(theme::GREEN))
+                            .child(format!("{}%", agent.progress)),
+                    )
+                    .child(crate::shell::hud_stat_chip(
+                        "tools",
+                        format!(
+                            "{}/{}",
+                            self.model
+                                .tool_runs
+                                .iter()
+                                .filter(|run| run.ok.is_some())
+                                .count(),
+                            self.model.tool_runs.len()
+                        ),
+                        theme::BLUE,
+                    )),
             )
             .child(split)
     }

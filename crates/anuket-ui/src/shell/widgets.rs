@@ -192,3 +192,155 @@ pub fn surface_dot(color: u32) -> Div {
         .flex_none()
         .bg(rgb(color))
 }
+
+/// Glowing status beacon: an illuminated inner core wrapped in a soft halo ring.
+pub fn beacon(color: u32, core_size: f32) -> Div {
+    let halo_size = core_size + 6.0;
+    let halo_color = (color << 8) | 0x33;
+    div()
+        .w(px(halo_size))
+        .h(px(halo_size))
+        .flex_none()
+        .rounded_full()
+        .bg(gpui::rgba(halo_color))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(core_size))
+                .h(px(core_size))
+                .rounded_full()
+                .bg(rgb(color)),
+        )
+}
+
+/// Discrete LED-style segmented progress / health meter.
+pub fn segmented_bar(
+    percent: u8,
+    segments: usize,
+    width: f32,
+    height: f32,
+    fill: u32,
+    track: u32,
+) -> Div {
+    let count = segments.max(1);
+    let gap = 2.0;
+    let seg_w = ((width - gap * (count.saturating_sub(1) as f32)) / count as f32).max(2.0);
+    let lit = ((percent.min(100) as f32 / 100.0) * count as f32).round() as usize;
+    let mut row = div()
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(gap));
+    for idx in 0..count {
+        let color = if idx < lit { fill } else { track };
+        row = row.child(
+            div()
+                .w(px(seg_w))
+                .h(px(height))
+                .rounded(px(1.5))
+                .bg(rgb(color)),
+        );
+    }
+    row
+}
+
+/// Compact futuristic vertical bar sparkline for telemetry cadence / churn.
+pub fn telemetry_sparkline(values: &[u32], color: u32, height: f32) -> Div {
+    let max = values.iter().copied().max().unwrap_or(1).max(1);
+    let mut row = div()
+        .h(px(height))
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(2.));
+    for value in values {
+        let ratio = (*value as f32 / max as f32).clamp(0.14, 1.0);
+        let alpha = if *value == 0 {
+            0x30
+        } else {
+            (0x70 + (ratio * 0x8f as f32) as u32).min(0xff)
+        };
+        row = row.child(
+            div()
+                .w(px(4.))
+                .h(px((height * ratio).max(2.0)))
+                .rounded(px(1.))
+                .bg(gpui::rgba((color << 8) | alpha)),
+        );
+    }
+    row
+}
+
+/// Proportional color-coded ratio bar (languages, diagnostic severities, test status).
+pub fn stacked_ratio_bar(segments: &[(f32, u32)], height: f32) -> Div {
+    let total: f32 = segments.iter().map(|(w, _)| (*w).max(0.0)).sum();
+    let mut row = div()
+        .w_full()
+        .h(px(height))
+        .flex()
+        .flex_row()
+        .gap(px(1.5))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb(0x141b22));
+    if total <= 0.0 {
+        return row;
+    }
+    for (weight, color) in segments {
+        if *weight <= 0.0 {
+            continue;
+        }
+        row = row.child(
+            div()
+                .flex_grow(1.0)
+                .flex_basis(gpui::relative((*weight / total).clamp(0.02, 1.0)))
+                .h(px(height))
+                .bg(rgb(*color)),
+        );
+    }
+    row
+}
+
+/// Sleek bordered telemetry pill with a glowing leading accent bar.
+pub fn hud_stat_chip(label: impl Into<String>, value: impl Into<String>, accent: u32) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py(px(3.))
+        .flex_none()
+        .rounded_sm()
+        .bg(rgb(theme::BG_CARD))
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .child(
+            div()
+                .w(px(2.))
+                .h(px(12.))
+                .rounded_full()
+                .bg(rgb(accent)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .whitespace_nowrap()
+                .child(label.into()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_family(mono_font())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(accent))
+                .whitespace_nowrap()
+                .child(value.into()),
+        )
+}
