@@ -256,17 +256,29 @@ impl Shell {
                     "—".to_string()
                 }
             });
+        let conflicted_count = status.entries.iter().filter(|e| e.conflicted).count();
+        let status_color = if conflicted_count > 0 {
+            theme::RED
+        } else if !status.entries.is_empty() {
+            theme::AMBER
+        } else {
+            theme::GREEN
+        };
         let mut info = div()
             .flex()
             .flex_row()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap_2()
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .px_2()
                     .py(px(3.))
                     .rounded_sm()
@@ -276,37 +288,38 @@ impl Shell {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::ORANGE))
-                    .child(format!("◈ {}", truncate(&branch, 34))),
+                    .child(crate::shell::beacon(status_color, 5.))
+                    .child(truncate(&branch, 34)),
             );
         if let Some(upstream) = &status.upstream {
             info = info.child(
                 div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_size(px(10.))
                     .text_color(rgb(theme::TEXT_DIM))
                     .child(truncate(upstream, 30)),
             );
         }
         if status.ahead > 0 {
-            info = info.child(
-                div()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::GREEN))
-                    .child(format!("↑ {}", status.ahead)),
-            );
+            info = info.child(crate::shell::hud_stat_chip(
+                "ahead",
+                format!("↑{}", status.ahead),
+                theme::GREEN,
+            ));
         }
         if status.behind > 0 {
-            info = info.child(
-                div()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::AMBER))
-                    .child(format!("↓ {}", status.behind)),
-            );
+            info = info.child(crate::shell::hud_stat_chip(
+                "behind",
+                format!("↓{}", status.behind),
+                theme::AMBER,
+            ));
         }
         if let Some(operation) = &status.operation {
             info = info.child(
                 div()
+                    .flex_none()
                     .px_2()
                     .py(px(2.))
                     .rounded_sm()
@@ -321,11 +334,14 @@ impl Shell {
         }
         info = info.child(
             div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_size(px(10.))
                 .text_color(rgb(theme::TEXT_MUTED))
                 .child(status.summary()),
         );
-        let mut right = div().flex().flex_row().items_center().gap_2();
+        let mut right = div().flex().flex_row().flex_none().items_center().gap_2();
         if let Some(flash) = &self.git.flash {
             let is_error = flash.contains("failed") || flash.contains("Could not") || flash.contains("first");
             right = right.child(
@@ -381,16 +397,14 @@ impl Shell {
     fn git_tab_bar(&self, cx: &mut Context<Self>) -> Div {
         let status = &self.git.status;
         let mut bar = div()
+            .id("git-tab-bar-scroll")
             .flex()
             .flex_row()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
             .items_center()
-            .gap_1()
-            .px_3()
-            .py_1()
-            .flex_none()
-            .bg(rgb(theme::BG_PANEL))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER));
+            .gap_1();
         for tab in GitTab::ALL {
             let active = self.git.tab == tab;
             let count = match tab {
@@ -406,6 +420,7 @@ impl Shell {
                 .id(format!("git-tab-{}", tab.slug()))
                 .flex()
                 .flex_row()
+                .flex_none()
                 .items_center()
                 .gap_1()
                 .px_3()
@@ -463,7 +478,68 @@ impl Shell {
                 this.git_set_tab(tab, cx);
             })));
         }
-        bar
+
+        // Right-side futuristic telemetry: working-tree breakdown ratio bar +
+        // recent commit cadence sparkline.
+        let staged_n = status.entries.iter().filter(|e| e.staged()).count() as f32;
+        let unstaged_n = status
+            .entries
+            .iter()
+            .filter(|e| e.unstaged() && !e.conflicted)
+            .count() as f32;
+        let conflict_n = status.entries.iter().filter(|e| e.conflicted).count() as f32;
+        let mut telemetry = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap_3();
+        if staged_n + unstaged_n + conflict_n > 0.0 {
+            telemetry = telemetry.child(
+                div()
+                    .w(px(72.))
+                    .flex_none()
+                    .child(crate::shell::stacked_ratio_bar(
+                        &[
+                            (staged_n, theme::GREEN),
+                            (unstaged_n, theme::AMBER),
+                            (conflict_n, theme::RED),
+                        ],
+                        5.0,
+                    )),
+            );
+        }
+        if !self.git.commits.is_empty() {
+            let mut buckets = [0u32; 8];
+            let newest = self.git.commits.first().map(|c| c.timestamp).unwrap_or(0);
+            for commit in &self.git.commits {
+                let days_ago = (newest.saturating_sub(commit.timestamp) / 86_400).max(0) as usize;
+                let idx = (7usize).saturating_sub(days_ago.min(7));
+                buckets[idx] += 1;
+            }
+            telemetry = telemetry.child(crate::shell::telemetry_sparkline(
+                &buckets,
+                theme::ORANGE,
+                14.0,
+            ));
+        }
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .flex_none()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(rgb(theme::BG_PANEL))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(bar)
+            .child(telemetry)
     }
 
     // -----------------------------------------------------------------------
