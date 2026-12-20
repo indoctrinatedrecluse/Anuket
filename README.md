@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/anuket-showcase.gif" width="960" alt="Anuket walkthrough — Development, Command Center, Project Intelligence, Task Review, IDE, Command Palette, Extensions, Terminal, Git Studio, API Client, and Notifications" />
+  <img src="docs/screenshots/anuket-showcase.gif" width="1080" alt="Anuket walkthrough — Development, Command Center, Project Intelligence, Task Review, IDE, Command Palette, Extensions, Terminal, Git Studio, API Client, and Notifications" />
 </p>
 
 ---
