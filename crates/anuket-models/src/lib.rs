@@ -4,11 +4,16 @@
 //! rig adapter, OpenAI-compatible endpoints, Ollama) sit behind it. The
 //! gateway ships deterministic providers for tests and the demo script.
 
+pub mod capabilities;
 pub mod config;
 pub mod rate_limit;
 #[cfg(feature = "rig")]
 pub mod rig_provider;
 pub mod subscription;
+
+pub use capabilities::{
+    CapabilityManifest, IdeBridgeMode, ToolSchemaFormat, serialize_tools,
+};
 
 pub use config::{
     GuardrailOptions, ProviderConfig, ProviderKind, ProviderPreset, RunGuardrails, WireProtocol,
@@ -230,6 +235,14 @@ pub trait ModelProvider: Send + Sync {
     }
 
     async fn capabilities(&self) -> Result<ModelCapabilities, ModelError>;
+
+    /// Explicit capability manifest describing streaming, tool calling,
+    /// cancellation, permission requests, resume, parallel execution, and
+    /// IDE-bridge compatibility.
+    async fn capability_manifest(&self) -> Result<CapabilityManifest, ModelError> {
+        let caps = self.capabilities().await?;
+        Ok(CapabilityManifest::from_model_capabilities("provider", &caps))
+    }
 }
 
 /// Deterministic in-memory provider for smoke tests.

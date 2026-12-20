@@ -8,6 +8,7 @@
 
 pub mod ansi;
 pub mod api;
+pub mod bridge;
 pub mod completion;
 pub mod context;
 pub mod diagnostics;
@@ -22,6 +23,11 @@ pub use ansi::{AnsiColor, AnsiLine, AnsiSpan, TerminalScreen};
 pub use api::{
     ApiCollection, ApiEnvironment, ApiHistoryEntry, ApiKeyValue, ApiRequest, ApiResponse,
     ApiWorkspace, BodyMode, HttpMethod,
+};
+pub use bridge::{
+    BuildIntelligence, BuildStatus, DiagnosticLocation, ExecutionContext,
+    IdeIntelligenceSnapshot, NormalizedDiagnostic, ProjectIntelligenceSummary, TestFailure,
+    TestIntelligence, VcsSnapshot, bridge_tool_schemas,
 };
 pub use completion::{CompletionItem, CompletionKind};
 pub use context::{

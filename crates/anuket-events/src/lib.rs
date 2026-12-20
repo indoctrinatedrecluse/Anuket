@@ -156,6 +156,34 @@ pub enum EventKind {
         session_id: SessionId,
         error: String,
     },
+    /// Push update from an IDE diagnostic source (LSP, compiler, CMake, Gradle,
+    /// ESLint). Normalized payload stays provider-independent.
+    DiagnosticsUpdated {
+        source: String,
+        #[serde(default)]
+        file: Option<String>,
+        errors: usize,
+        warnings: usize,
+        #[serde(default)]
+        build_id: Option<String>,
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
+    /// Push update emitted when a build/task completes in any integrated build
+    /// system, carrying optional worktree/branch execution scope.
+    BuildCompleted {
+        build_id: String,
+        system: String,
+        #[serde(default)]
+        target: Option<String>,
+        ok: bool,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        worktree: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
+    },
 }
 
 impl EventKind {
@@ -184,6 +212,8 @@ impl EventKind {
             EventKind::TaskIntegrated { .. } => "TaskIntegrated",
             EventKind::AgentTaskCompleted { .. } => "AgentTaskCompleted",
             EventKind::AgentFailed { .. } => "AgentFailed",
+            EventKind::DiagnosticsUpdated { .. } => "DiagnosticsUpdated",
+            EventKind::BuildCompleted { .. } => "BuildCompleted",
         }
     }
 }

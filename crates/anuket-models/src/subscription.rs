@@ -49,6 +49,14 @@ pub enum SubscriptionKind {
     Copilot,
     #[serde(rename = "codex", alias = "openai_codex", alias = "chatgpt_codex")]
     Codex,
+    #[serde(rename = "cursor", alias = "cursor_cli", alias = "cursor_agent")]
+    Cursor,
+    #[serde(rename = "junie", alias = "jetbrains_junie", alias = "jetbrains")]
+    Junie,
+    #[serde(rename = "gemini_cli", alias = "google_gemini_cli", alias = "gemini_acp")]
+    GeminiCli,
+    #[serde(rename = "claude_code", alias = "claude", alias = "claude_cli")]
+    ClaudeCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,6 +158,58 @@ const PRESETS: &[SubscriptionPreset] = &[
         supports_acp: false,
         supports_headless: true,
     },
+    SubscriptionPreset {
+        kind: SubscriptionKind::Cursor,
+        label: "Cursor CLI (agent)",
+        risk: RiskLevel::Medium,
+        risk_notice: "Runs the official Cursor CLI (`agent` / `cursor-agent`) with your own Cursor account. ACP (`agent acp`) and print mode (`agent -p`) are official CLI surfaces, though ACP flags may evolve. Anuket never reads, extracts, or replays Cursor credentials or private endpoints. Review Cursor's terms before use.",
+        install_hint: "Install the official Cursor CLI and make sure `agent` (or `cursor-agent`) is on your PATH.",
+        auth_hint: "Sign in once using `agent login` with your own Cursor account.",
+        commands: &["agent", "cursor-agent"],
+        acp_args: &["acp"],
+        headless_args: &["-p", "--output-format", "text"],
+        supports_acp: true,
+        supports_headless: true,
+    },
+    SubscriptionPreset {
+        kind: SubscriptionKind::Junie,
+        label: "JetBrains Junie CLI",
+        risk: RiskLevel::Medium,
+        risk_notice: "Runs the official JetBrains Junie CLI (`junie`) with your own JetBrains AI/Junie account or API key. ACP (`junie --acp true`) and headless execution are official modes subject to JetBrains terms and seat limits. Anuket never touches JetBrains credentials or internal APIs.",
+        install_hint: "Install JetBrains Junie CLI from junie.jetbrains.com and make sure `junie` is on your PATH.",
+        auth_hint: "Authenticate with `junie` or set `JUNIE_API_KEY` in your own environment.",
+        commands: &["junie"],
+        acp_args: &["--acp", "true"],
+        headless_args: &[],
+        supports_acp: true,
+        supports_headless: true,
+    },
+    SubscriptionPreset {
+        kind: SubscriptionKind::GeminiCli,
+        label: "Google Gemini CLI",
+        risk: RiskLevel::Low,
+        risk_notice: "Runs the official Google Gemini CLI (`gemini`) with your own Google account or key. Both ACP (`gemini --acp`) and headless print mode (`gemini -p`) are documented official interfaces. Anuket never extracts or replays Gemini credentials.",
+        install_hint: "Install Gemini CLI (e.g. `npm install -g @google/gemini-cli`) and make sure `gemini` is on your PATH.",
+        auth_hint: "Run `gemini` once to authenticate with your own Google account.",
+        commands: &["gemini"],
+        acp_args: &["--acp"],
+        headless_args: &["-p"],
+        supports_acp: true,
+        supports_headless: true,
+    },
+    SubscriptionPreset {
+        kind: SubscriptionKind::ClaudeCode,
+        label: "Anthropic Claude Code CLI",
+        risk: RiskLevel::Low,
+        risk_notice: "Runs the official Claude Code CLI (`claude -p`) headless print mode with your own Claude/Anthropic account. Headless mode is documented for automation and consumes your plan limits. Anuket never reads or replays Claude auth files. For ACP, point `--subscription-command` at an external adapter and pass `--subscription-acp`.",
+        install_hint: "Install Claude Code CLI (e.g. `npm install -g @anthropic-ai/claude-code`) and make sure `claude` is on your PATH.",
+        auth_hint: "Run `claude` once and sign in with your own account.",
+        commands: &["claude"],
+        acp_args: &["--acp"],
+        headless_args: &["-p", "--output-format", "text"],
+        supports_acp: false,
+        supports_headless: true,
+    },
 ];
 
 impl SubscriptionKind {
@@ -158,6 +218,10 @@ impl SubscriptionKind {
         SubscriptionKind::Qoder,
         SubscriptionKind::Copilot,
         SubscriptionKind::Codex,
+        SubscriptionKind::Cursor,
+        SubscriptionKind::Junie,
+        SubscriptionKind::GeminiCli,
+        SubscriptionKind::ClaudeCode,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -166,6 +230,10 @@ impl SubscriptionKind {
             SubscriptionKind::Qoder => "qoder",
             SubscriptionKind::Copilot => "copilot",
             SubscriptionKind::Codex => "codex",
+            SubscriptionKind::Cursor => "cursor",
+            SubscriptionKind::Junie => "junie",
+            SubscriptionKind::GeminiCli => "gemini_cli",
+            SubscriptionKind::ClaudeCode => "claude_code",
         }
     }
 
@@ -183,6 +251,10 @@ impl SubscriptionKind {
             "qoder" | "qoder_cli" | "qodercli" => SubscriptionKind::Qoder,
             "copilot" | "github_copilot" | "gh_copilot" => SubscriptionKind::Copilot,
             "codex" | "openai_codex" | "chatgpt_codex" | "codex_cli" => SubscriptionKind::Codex,
+            "cursor" | "cursor_cli" | "cursor_agent" => SubscriptionKind::Cursor,
+            "junie" | "jetbrains_junie" | "jetbrains" => SubscriptionKind::Junie,
+            "gemini_cli" | "google_gemini_cli" | "gemini_acp" => SubscriptionKind::GeminiCli,
+            "claude_code" | "claude" | "claude_cli" => SubscriptionKind::ClaudeCode,
             _ => return None,
         })
     }

@@ -737,6 +737,42 @@ pub fn activity_from_event(event: &Event) -> ActivityItem {
         EventKind::AgentFailed { error, .. } => {
             (Tone::Danger, "Agent failed".to_string(), error.clone())
         }
+        EventKind::DiagnosticsUpdated {
+            source,
+            file,
+            errors,
+            warnings,
+            ..
+        } => {
+            let tone = if *errors > 0 {
+                Tone::Danger
+            } else if *warnings > 0 {
+                Tone::Warning
+            } else {
+                Tone::Success
+            };
+            let target = file.as_deref().unwrap_or("workspace");
+            (
+                tone,
+                format!("Diagnostics · {source}"),
+                format!("{target}: {errors} error(s), {warnings} warning(s)"),
+            )
+        }
+        EventKind::BuildCompleted {
+            system,
+            target,
+            ok,
+            summary,
+            ..
+        } => {
+            let tone = if *ok { Tone::Success } else { Tone::Danger };
+            let label = target.as_deref().unwrap_or(system.as_str());
+            (
+                tone,
+                format!("Build {} · {label}", if *ok { "succeeded" } else { "failed" }),
+                summary.clone(),
+            )
+        }
     };
     ActivityItem {
         time,

@@ -367,6 +367,13 @@ fn print_subscriptions(storage: Option<&Storage>) {
                 modes.join(" or ")
             }
         );
+        let default_mode = if preset.supports_acp {
+            anuket_models::SubscriptionMode::Acp
+        } else {
+            anuket_models::SubscriptionMode::Headless
+        };
+        let manifest = anuket_models::CapabilityManifest::for_subscription(preset, default_mode);
+        println!("      caps:     {}", manifest.summary_line());
         println!("      install:  {}", preset.install_hint);
         println!("      auth:     {}", preset.auth_hint);
         println!("      risk:     {}", preset.risk_notice);
