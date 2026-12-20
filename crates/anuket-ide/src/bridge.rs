@@ -133,6 +133,122 @@ impl NormalizedDiagnostic {
             execution,
         }
     }
+
+    /// Stable correlation key independent of line shifts so diagnostics can be
+    /// tracked across builds, file revisions, and subsequent fixes.
+    pub fn fingerprint(&self) -> String {
+        let file = self.location.file.replace('\\', "/");
+        let code = self.code.as_deref().unwrap_or("");
+        format!("{}|{}|{}|{}", self.source, code, file, self.message.trim())
+    }
+}
+
+/// Correlation result comparing diagnostics from a previous snapshot/build
+/// against the latest one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosticDiff {
+    pub new: Vec<NormalizedDiagnostic>,
+    pub persisting: Vec<NormalizedDiagnostic>,
+    pub resolved: Vec<NormalizedDiagnostic>,
+}
+
+/// Correlate diagnostics across builds or revisions using their stable
+/// [`NormalizedDiagnostic::fingerprint`].
+pub fn correlate_diagnostics(
+    previous: &[NormalizedDiagnostic],
+    current: &[NormalizedDiagnostic],
+) -> DiagnosticDiff {
+    use std::collections::HashSet;
+    let prev_keys: HashSet<String> = previous.iter().map(NormalizedDiagnostic::fingerprint).collect();
+    let curr_keys: HashSet<String> = current.iter().map(NormalizedDiagnostic::fingerprint).collect();
+
+    let mut new = Vec::new();
+    let mut persisting = Vec::new();
+    for diag in current {
+        if prev_keys.contains(&diag.fingerprint()) {
+            persisting.push(diag.clone());
+        } else {
+            new.push(diag.clone());
+        }
+    }
+    let resolved = previous
+        .iter()
+        .filter(|diag| !curr_keys.contains(&diag.fingerprint()))
+        .cloned()
+        .collect();
+
+    DiagnosticDiff {
+        new,
+        persisting,
+        resolved,
+    }
+}
+
+/// Targeted subscription scoped to an agent's [`ExecutionContext`], preventing
+/// parallel agents from receiving irrelevant workspace noise or another
+/// worktree's failures.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventSubscription {
+    pub execution: ExecutionContext,
+    /// Optional source filter (e.g. `["cargo", "lsp"]`). Empty = all sources.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    pub min_severity: DiagnosticSeverity,
+    #[serde(default)]
+    pub include_stale: bool,
+}
+
+impl EventSubscription {
+    pub fn for_execution(execution: ExecutionContext) -> Self {
+        Self {
+            execution,
+            sources: Vec::new(),
+            min_severity: DiagnosticSeverity::Warning,
+            include_stale: false,
+        }
+    }
+
+    pub fn matches_diagnostic(&self, diag: &NormalizedDiagnostic) -> bool {
+        if !self.execution.matches(&diag.execution) {
+            return false;
+        }
+        if !self.include_stale && diag.stale {
+            return false;
+        }
+        if !self.sources.is_empty()
+            && !self
+                .sources
+                .iter()
+                .any(|src| src.eq_ignore_ascii_case(&diag.source))
+        {
+            return false;
+        }
+        severity_rank(diag.severity) >= severity_rank(self.min_severity)
+    }
+
+    pub fn matches_build(&self, build: &BuildIntelligence) -> bool {
+        if !self.execution.matches(&build.execution) {
+            return false;
+        }
+        if !self.sources.is_empty()
+            && !self
+                .sources
+                .iter()
+                .any(|src| src.eq_ignore_ascii_case(&build.system))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn severity_rank(severity: DiagnosticSeverity) -> u8 {
+    match severity {
+        DiagnosticSeverity::Hint => 0,
+        DiagnosticSeverity::Info => 1,
+        DiagnosticSeverity::Warning => 2,
+        DiagnosticSeverity::Error => 3,
+    }
 }
 
 /// Build execution status reported by Cargo, CMake, Gradle, Make, npm, etc.
@@ -152,6 +268,10 @@ pub struct BuildIntelligence {
     pub system: String,
     #[serde(default)]
     pub target: Option<String>,
+    #[serde(default)]
+    pub configuration: Option<String>,
+    #[serde(default)]
+    pub invocation: Option<String>,
     pub status: BuildStatus,
     #[serde(default)]
     pub duration_ms: Option<u64>,
@@ -309,6 +429,34 @@ impl IdeIntelligenceSnapshot {
             .iter()
             .filter(|d| !d.stale && d.severity == DiagnosticSeverity::Error)
             .count()
+    }
+
+    /// Context-budgeted diagnostic selector for constrained model windows.
+    /// Ranks fresh > stale, higher severity first, active file first, and
+    /// newest first.
+    pub fn select_budgeted(
+        &self,
+        active_file: Option<&str>,
+        max_diags: usize,
+    ) -> Vec<NormalizedDiagnostic> {
+        let active_norm = active_file.map(|p| p.replace('\\', "/"));
+        let mut ranked: Vec<&NormalizedDiagnostic> = self.diagnostics.iter().collect();
+        ranked.sort_by(|a, b| {
+            let a_active = active_norm
+                .as_deref()
+                .map(|p| a.location.file.replace('\\', "/") == p)
+                .unwrap_or(false);
+            let b_active = active_norm
+                .as_deref()
+                .map(|p| b.location.file.replace('\\', "/") == p)
+                .unwrap_or(false);
+            a.stale
+                .cmp(&b.stale)
+                .then_with(|| severity_rank(b.severity).cmp(&severity_rank(a.severity)))
+                .then_with(|| b_active.cmp(&a_active))
+                .then_with(|| b.timestamp_ms.cmp(&a.timestamp_ms))
+        });
+        ranked.into_iter().take(max_diags).cloned().collect()
     }
 
     /// Serialize a bounded XML-tagged context block suitable for headless CLIs
@@ -846,6 +994,8 @@ mod tests {
             build_id: "b-1".to_string(),
             system: "cmake".to_string(),
             target: Some("app".to_string()),
+            configuration: Some("Debug".to_string()),
+            invocation: Some("cmake --build build --target app".to_string()),
             status: BuildStatus::Failed,
             duration_ms: Some(420),
             summary: "link error".to_string(),
@@ -857,6 +1007,8 @@ mod tests {
             build_id: "b-2".to_string(),
             system: "cmake".to_string(),
             target: Some("lib".to_string()),
+            configuration: Some("Debug".to_string()),
+            invocation: None,
             status: BuildStatus::Succeeded,
             duration_ms: Some(180),
             summary: "ok".to_string(),
@@ -911,5 +1063,68 @@ mod tests {
         assert_eq!(e_diags[0].source, "eslint");
         assert_eq!(e_diags[0].code.as_deref(), Some("no-unused-vars"));
         assert_eq!(e_diags[0].severity, DiagnosticSeverity::Error);
+    }
+
+    #[test]
+    fn correlates_diagnostics_and_respects_subscriptions_and_budgets() {
+        let exec_a = sample_exec("/repo/.worktrees/a", "anuket/task-a");
+        let exec_b = sample_exec("/repo/.worktrees/b", "anuket/task-b");
+
+        let d1 = NormalizedDiagnostic {
+            source: "cargo".to_string(),
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0308".to_string()),
+            message: "mismatched types".to_string(),
+            location: DiagnosticLocation {
+                file: "src/a.rs".to_string(),
+                line: 10,
+                column: 1,
+                end_line: None,
+                end_column: None,
+            },
+            build_id: Some("b1".into()),
+            timestamp_ms: 100,
+            stale: false,
+            execution: exec_a.clone(),
+        };
+        let d2 = NormalizedDiagnostic {
+            location: DiagnosticLocation {
+                file: "src/b.rs".to_string(),
+                line: 20,
+                column: 1,
+                end_line: None,
+                end_column: None,
+            },
+            execution: exec_b,
+            ..d1.clone()
+        };
+        let d1_shifted = NormalizedDiagnostic {
+            location: DiagnosticLocation {
+                line: 14,
+                ..d1.location.clone()
+            },
+            build_id: Some("b2".into()),
+            ..d1.clone()
+        };
+
+        let diff = correlate_diagnostics(&[d1.clone()], &[d1_shifted.clone(), d2.clone()]);
+        assert_eq!(diff.persisting.len(), 1);
+        assert_eq!(diff.new.len(), 1);
+        assert_eq!(diff.resolved.len(), 0);
+
+        let sub = EventSubscription::for_execution(exec_a.clone());
+        assert!(sub.matches_diagnostic(&d1_shifted));
+        assert!(!sub.matches_diagnostic(&d2));
+
+        let mut snap = IdeIntelligenceSnapshot::new(exec_a);
+        let warn_stale = NormalizedDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            stale: true,
+            ..d1.clone()
+        };
+        snap.diagnostics = vec![warn_stale, d2.clone(), d1_shifted];
+        let budgeted = snap.select_budgeted(Some("src/a.rs"), 1);
+        assert_eq!(budgeted.len(), 1);
+        assert_eq!(budgeted[0].location.file, "src/a.rs");
     }
 }

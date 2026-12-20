@@ -523,6 +523,22 @@ impl NotificationCenter {
         count
     }
 
+    /// Dismiss every active notification matching `level` (group dismissal).
+    pub fn dismiss_level(&mut self, level: NotificationLevel) -> usize {
+        let mut count = 0;
+        for item in &mut self.items {
+            if item.level == level && !item.dismissed {
+                item.dismissed = true;
+                item.read = true;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.persist();
+        }
+        count
+    }
+
     pub fn clear_dismissed(&mut self) -> usize {
         let before = self.items.len();
         self.items.retain(|n| !n.dismissed);
@@ -542,6 +558,53 @@ impl NotificationCenter {
             self.persist();
         }
         removed
+    }
+}
+
+/// Suggest concise, actionable remediation guidance for common diagnostic,
+/// build, auth, sandbox, Git, and CLI errors.
+pub fn suggest_fix_hint(
+    category: NotificationCategory,
+    title: &str,
+    body: &str,
+) -> Option<&'static str> {
+    let hay = format!("{} {}", title, body).to_ascii_lowercase();
+    if hay.contains("api key") || hay.contains("unauthorized") || hay.contains("401") {
+        return Some(
+            "Set the provider API key env var or store it in your OS keyring, then retry.",
+        );
+    }
+    if hay.contains("not found on path") || hay.contains("program not found") {
+        return Some(
+            "Install the CLI/toolchain and ensure it is on your PATH, or pass an explicit binary override.",
+        );
+    }
+    if hay.contains("rate limit") || hay.contains("429") {
+        return Some(
+            "Wait for the provider rate-limit window to reset or lower request concurrency.",
+        );
+    }
+    if hay.contains("conflict") || hay.contains("merge") {
+        return Some(
+            "Open Git Studio to resolve conflicted hunks before staging and committing.",
+        );
+    }
+    if hay.contains("sandbox") || hay.contains("landlock") || hay.contains("seatbelt") {
+        return Some(
+            "Run `anuket --sandbox-check` to inspect OS sandbox capabilities and adjust policy limits.",
+        );
+    }
+    match category {
+        NotificationCategory::Build => {
+            Some("Inspect the build target diagnostics via Problems or `ide_get_build_status`.")
+        }
+        NotificationCategory::Diagnostic => {
+            Some("Open the affected file in the IDE to jump to the reported line and column.")
+        }
+        NotificationCategory::Approval => {
+            Some("Review the proposed command/arguments carefully before granting or denying.")
+        }
+        _ => None,
     }
 }
 

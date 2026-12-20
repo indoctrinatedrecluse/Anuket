@@ -5,6 +5,27 @@ All notable changes to Anuket are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-20
+
+Hardening hotfix for the IDE-to-agent intelligence bridge, notifications diagnostic suite, and GitHub-compatible showcase GIF encoding.
+
+### Added
+
+- **Scoped event subscriptions (`anuket_ide::bridge::EventSubscription`)**: filter diagnostic and build streams by `ExecutionContext` (workspace / worktree / branch / agent), source list, minimum severity, and staleness so parallel agents receive targeted updates without cross-worktree noise.
+- **Diagnostic lifecycle correlation (`NormalizedDiagnostic::fingerprint`, `correlate_diagnostics`)**: track `new`, `persisting`, and `resolved` diagnostics across builds and line shifts.
+- **Context budgeting (`IdeIntelligenceSnapshot::select_budgeted`)**: rank fresh > stale, higher severity first, active file first, and newest first for constrained model context windows.
+- **Build target provenance**: optional `configuration` and `invocation` fields on `BuildIntelligence`.
+- **Notifications diagnostic suite (`anuket_ide::notifications`)**: added `suggest_fix_hint()` with actionable remediation guidance (auth/keys, missing CLI binaries, rate limits, Git conflicts, OS sandbox limits, build/diagnostic routing) and `NotificationCenter::dismiss_level()` for group dismissal.
+- **Build & diagnostic notification routing (`anuket-ui`)**: `EventKind::BuildCompleted` failures and `EventKind::DiagnosticsUpdated` warnings/errors now route into the notification center deduped per `source + file` with clickable actions to jump straight to Problems / IDE / Task Review.
+
+### Fixed
+
+- Fixed GIF89a block-level parsing in `scripts/make-showcase-gif.ps1` so Graphic Control Extensions are patched without modifying LZW compressed pixel data; re-encoded `docs/screenshots/anuket-showcase.gif` cleanly at `8.37 MB` (`960x575`, 45 frames) for instant GitHub README rendering.
+
+### Changed
+
+- Workspace metadata, installer, packaging docs, README, and helper scripts bumped to `1.3.1`.
+
 ## [1.3.0] - 2026-12-20
 
 Major agentic intelligence bridge, expanded subscription CLI catalog, real-data visual telemetry across surfaces, and live-recorded showcase GIF.
@@ -146,6 +167,7 @@ First public release of Anuket — a local-first, unified agentic IDE written in
 
 - Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
 
+[1.3.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.1
 [1.3.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.0
 [1.2.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.2.1
 [1.2.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.2.0

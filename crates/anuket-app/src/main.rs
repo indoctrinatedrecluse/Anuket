@@ -1234,6 +1234,8 @@ fn publish_verification_intelligence(core: &AppCore, root: &Path, summaries: &[T
             build_id: build_id.clone(),
             system: summary.runner.name.clone(),
             target: None,
+            configuration: None,
+            invocation: None,
             status,
             duration_ms: Some(summary.duration_ms),
             summary: desc.clone(),

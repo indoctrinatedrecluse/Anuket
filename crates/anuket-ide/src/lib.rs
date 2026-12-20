@@ -25,10 +25,11 @@ pub use api::{
     ApiWorkspace, BodyMode, HttpMethod,
 };
 pub use bridge::{
-    BuildIntelligence, BuildStatus, DiagnosticLocation, ExecutionContext,
-    IdeIntelligenceSnapshot, NormalizedDiagnostic, ProjectIntelligenceSummary, TestFailure,
-    TestIntelligence, VcsSnapshot, bridge_tool_schemas, parse_cargo_json_diagnostics,
-    parse_cmake_diagnostics, parse_eslint_json_diagnostics, parse_gradle_diagnostics,
+    BuildIntelligence, BuildStatus, DiagnosticDiff, DiagnosticLocation, EventSubscription,
+    ExecutionContext, IdeIntelligenceSnapshot, NormalizedDiagnostic, ProjectIntelligenceSummary,
+    TestFailure, TestIntelligence, VcsSnapshot, bridge_tool_schemas, correlate_diagnostics,
+    parse_cargo_json_diagnostics, parse_cmake_diagnostics, parse_eslint_json_diagnostics,
+    parse_gradle_diagnostics,
 };
 pub use completion::{CompletionItem, CompletionKind};
 pub use context::{
@@ -47,6 +48,6 @@ pub use lsp::{
 };
 pub use notifications::{
     ActionKind, Notification, NotificationAction, NotificationCategory, NotificationCenter,
-    NotificationDraft, NotificationLevel,
+    NotificationDraft, NotificationLevel, suggest_fix_hint,
 };
 pub use sdk::{DetectedToolchain, ManifestInfo, SdkSnapshot, ToolKind};

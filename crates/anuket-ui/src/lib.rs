@@ -491,19 +491,79 @@ pub fn notification_for_event(event: &Event) -> Option<NotificationDraft> {
                     .link("anuket://agent/approval"),
             )
         }
-        EventKind::AgentFailed { session_id, error } => Some(
-            NotificationDraft::new(
-                NotificationLevel::Critical,
+        EventKind::AgentFailed { session_id, error } => {
+            let hint = anuket_ide::suggest_fix_hint(
                 NotificationCategory::Agent,
                 "Agent run failed",
+                error,
+            );
+            let body = match hint {
+                Some(h) => format!("{error}\nTip: {h}"),
+                None => error.clone(),
+            };
+            Some(
+                NotificationDraft::new(
+                    NotificationLevel::Critical,
+                    NotificationCategory::Agent,
+                    "Agent run failed",
+                )
+                .body(body)
+                .source("agent")
+                .dedupe(&format!("agent-failed-{session_id}"))
+                .link(&format!("anuket://session/{session_id}"))
+                .action(ActionKind::OpenSurface, "Open Task Review", "review")
+                .action(ActionKind::OpenSurface, "Open Terminal", "terminal"),
             )
-            .body(error.clone())
-            .source("agent")
-            .dedupe(&format!("agent-failed-{session_id}"))
-            .link(&format!("anuket://session/{session_id}"))
-            .action(ActionKind::OpenSurface, "Open Task Review", "review")
-            .action(ActionKind::OpenSurface, "Open Terminal", "terminal"),
-        ),
+        }
+        EventKind::BuildCompleted {
+            build_id,
+            system,
+            target,
+            ok,
+            summary,
+            ..
+        } if !*ok => {
+            let label = target.as_deref().unwrap_or(system.as_str());
+            let title = format!("Build failed · {label}");
+            let hint = anuket_ide::suggest_fix_hint(NotificationCategory::Build, &title, summary);
+            let body = match hint {
+                Some(h) => format!("{summary}\nTip: {h}"),
+                None => summary.clone(),
+            };
+            Some(
+                NotificationDraft::new(NotificationLevel::Error, NotificationCategory::Build, &title)
+                    .body(body)
+                    .source(system)
+                    .dedupe(&format!("build-failed-{system}-{label}"))
+                    .link(&format!("anuket://build/{build_id}"))
+                    .action(ActionKind::OpenSurface, "Open Problems", "ide")
+                    .action(ActionKind::OpenSurface, "Open Task Review", "review"),
+            )
+        }
+        EventKind::DiagnosticsUpdated {
+            source,
+            file,
+            errors,
+            warnings,
+            ..
+        } if *errors > 0 || *warnings > 0 => {
+            let target = file.as_deref().unwrap_or("workspace");
+            let level = if *errors > 0 {
+                NotificationLevel::Error
+            } else {
+                NotificationLevel::Warning
+            };
+            let title = format!("Problems · {source}");
+            let body = format!("{target}: {errors} error(s), {warnings} warning(s)");
+            Some(
+                NotificationDraft::new(level, NotificationCategory::Diagnostic, &title)
+                    .body(body)
+                    .source(source)
+                    .dedupe(&format!("diag-{source}-{target}"))
+                    .link(&format!("anuket://problems/{target}"))
+                    .action(ActionKind::OpenSurface, "Open in IDE", "ide"),
+            )
+        }
         EventKind::AgentStopped { session_id, reason } => Some(
             NotificationDraft::new(
                 NotificationLevel::Warning,
