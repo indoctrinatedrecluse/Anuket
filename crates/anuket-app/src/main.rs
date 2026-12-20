@@ -1191,6 +1191,114 @@ fn print_test_summaries(summaries: &[TestRunSummary]) {
     }
 }
 
+/// Persist normalized build/test intelligence from verification runs and push
+/// `BuildCompleted` / `DiagnosticsUpdated` events to the shared event bus.
+fn publish_verification_intelligence(core: &AppCore, root: &Path, summaries: &[TestRunSummary]) {
+    use anuket_ide::bridge::{
+        BuildIntelligence, BuildStatus, ExecutionContext, IdeIntelligenceSnapshot,
+        TestFailure as BridgeTestFailure, TestIntelligence,
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let plain_root = anuket_core::verification::plain_path(root)
+        .display()
+        .to_string();
+    let exec = ExecutionContext {
+        workspace_root: plain_root,
+        ..ExecutionContext::default()
+    };
+
+    let mut snap = IdeIntelligenceSnapshot::load(root);
+    snap.execution = exec.clone();
+
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    let mut total_skipped = 0usize;
+    let mut all_failures: Vec<BridgeTestFailure> = Vec::new();
+    let mut runners: Vec<String> = Vec::new();
+
+    for (idx, summary) in summaries.iter().enumerate() {
+        let build_id = format!("verify-{now}-{idx}");
+        let status = if summary.success {
+            BuildStatus::Succeeded
+        } else if summary.cancelled {
+            BuildStatus::Cancelled
+        } else {
+            BuildStatus::Failed
+        };
+        let desc = summary.describe();
+        snap.record_build(BuildIntelligence {
+            build_id: build_id.clone(),
+            system: summary.runner.name.clone(),
+            target: None,
+            status,
+            duration_ms: Some(summary.duration_ms),
+            summary: desc.clone(),
+            diagnostics: Vec::new(),
+            timestamp_ms: now,
+            execution: exec.clone(),
+        });
+
+        core.events.publish(Event::now(EventKind::BuildCompleted {
+            build_id: build_id.clone(),
+            system: summary.runner.name.clone(),
+            target: None,
+            ok: summary.success,
+            summary: desc,
+            worktree: exec.worktree_path.clone(),
+            branch: exec.branch.clone(),
+        }));
+
+        if summary.failed > 0 {
+            core.events
+                .publish(Event::now(EventKind::DiagnosticsUpdated {
+                    source: summary.runner.name.clone(),
+                    file: None,
+                    errors: summary.failed,
+                    warnings: 0,
+                    build_id: Some(build_id),
+                    payload: serde_json::json!({
+                        "passed": summary.passed,
+                        "failed": summary.failed,
+                        "ignored": summary.ignored,
+                    }),
+                }));
+        }
+
+        total_passed += summary.passed;
+        total_failed += summary.failed;
+        total_skipped += summary.ignored;
+        runners.push(summary.runner.name.clone());
+        for failure in &summary.failures {
+            all_failures.push(BridgeTestFailure {
+                name: failure.name.clone(),
+                file: None,
+                line: None,
+                assertion: Some(failure.message.clone()),
+                stack_trace: None,
+            });
+        }
+    }
+
+    if !summaries.is_empty() {
+        snap.tests = Some(TestIntelligence {
+            runner: runners.join(", "),
+            total: total_passed + total_failed + total_skipped,
+            passed: total_passed,
+            failed: total_failed,
+            skipped: total_skipped,
+            failures: all_failures,
+            build_id: snap.builds.first().map(|b| b.build_id.clone()),
+            timestamp_ms: now,
+            execution: exec,
+        });
+        let _ = snap.save(root);
+    }
+}
+
 fn print_fix_loop_report(report: &FixLoopReport) {
     println!("\nFix loop {}", report.describe());
     for attempt in &report.attempts {
@@ -2151,6 +2259,7 @@ async fn main() -> Result<()> {
         );
         let summaries =
             anuket_core::verification::run_test_runners(&root, &runners, timeout, &cancel).await;
+        publish_verification_intelligence(&core, &root, &summaries);
         print_test_summaries(&summaries);
         drop(live_logger);
         let failed_runners = summaries.iter().filter(|summary| !summary.success).count();

@@ -404,6 +404,7 @@ version = "1.2.1"
 dependencies = [
  "anuket-editor",
  "anuket-git",
+ "anuket-ide",
  "anuket-models",
  "anuket-platform",
  "anuket-policy",

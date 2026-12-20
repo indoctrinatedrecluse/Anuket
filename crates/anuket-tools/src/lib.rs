@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use anuket_editor::DocumentService;
 use anuket_git::{GitService, unified_diff};
+use anuket_ide::bridge::{IdeIntelligenceSnapshot, bridge_tool_schemas};
 use anuket_models::ToolSchema;
 use anuket_policy::{Capability, Decision, PolicyEngine, RiskLevel};
 use anuket_project::intelligence::{self, ContextRequest, ProjectIndex, format_symbol_hits};
@@ -98,6 +99,25 @@ pub enum ToolCall {
         #[serde(default)]
         max_chars: Option<usize>,
     },
+    IdeGetDiagnostics {
+        #[serde(default)]
+        include_stale: bool,
+        #[serde(default)]
+        severity: Option<String>,
+        #[serde(default)]
+        file: Option<String>,
+    },
+    IdeGetBuildStatus {
+        #[serde(default)]
+        build_id: Option<String>,
+        #[serde(default)]
+        system: Option<String>,
+    },
+    IdeGetTestResults {
+        #[serde(default)]
+        only_failures: bool,
+    },
+    IdeGetSnapshot,
 }
 
 impl ToolCall {
@@ -116,6 +136,10 @@ impl ToolCall {
             ToolCall::SymbolGraph { .. } => "symbol_graph",
             ToolCall::TextSearch { .. } => "text_search",
             ToolCall::ProjectContext { .. } => "project_context",
+            ToolCall::IdeGetDiagnostics { .. } => "ide_get_diagnostics",
+            ToolCall::IdeGetBuildStatus { .. } => "ide_get_build_status",
+            ToolCall::IdeGetTestResults { .. } => "ide_get_test_results",
+            ToolCall::IdeGetSnapshot => "ide_get_snapshot",
         }
     }
 
@@ -128,7 +152,11 @@ impl ToolCall {
             | ToolCall::FindSymbol { .. }
             | ToolCall::SymbolGraph { .. }
             | ToolCall::TextSearch { .. }
-            | ToolCall::ProjectContext { .. } => Capability::ReadFile,
+            | ToolCall::ProjectContext { .. }
+            | ToolCall::IdeGetDiagnostics { .. }
+            | ToolCall::IdeGetBuildStatus { .. }
+            | ToolCall::IdeGetTestResults { .. }
+            | ToolCall::IdeGetSnapshot => Capability::ReadFile,
             ToolCall::WriteFile { .. } | ToolCall::EditFile { .. } => Capability::WriteFile,
             ToolCall::RunCommand { .. } => Capability::RunProcess,
             ToolCall::GitStatus | ToolCall::GitDiff { .. } => Capability::Git,
@@ -148,7 +176,11 @@ impl ToolCall {
             | ToolCall::FindSymbol { .. }
             | ToolCall::SymbolGraph { .. }
             | ToolCall::TextSearch { .. }
-            | ToolCall::ProjectContext { .. } => RiskLevel::Low,
+            | ToolCall::ProjectContext { .. }
+            | ToolCall::IdeGetDiagnostics { .. }
+            | ToolCall::IdeGetBuildStatus { .. }
+            | ToolCall::IdeGetTestResults { .. }
+            | ToolCall::IdeGetSnapshot => RiskLevel::Low,
             ToolCall::RunCommand { program, args } => classify_command(program, args),
         }
     }
@@ -172,6 +204,25 @@ impl ToolCall {
             ToolCall::SymbolGraph { symbol } => format!("symbol graph {symbol}"),
             ToolCall::TextSearch { query, .. } => format!("text search \"{query}\""),
             ToolCall::ProjectContext { query, .. } => format!("project context \"{query}\""),
+            ToolCall::IdeGetDiagnostics { file, .. } => match file {
+                Some(path) => format!("ide diagnostics {path}"),
+                None => "ide diagnostics".to_string(),
+            },
+            ToolCall::IdeGetBuildStatus { build_id, system } => {
+                match (build_id.as_deref(), system.as_deref()) {
+                    (Some(id), _) => format!("ide build status {id}"),
+                    (None, Some(sys)) => format!("ide build status ({sys})"),
+                    (None, None) => "ide build status".to_string(),
+                }
+            }
+            ToolCall::IdeGetTestResults { only_failures } => {
+                if *only_failures {
+                    "ide test failures".to_string()
+                } else {
+                    "ide test results".to_string()
+                }
+            }
+            ToolCall::IdeGetSnapshot => "ide intelligence snapshot".to_string(),
         }
     }
 
@@ -347,6 +398,15 @@ impl ToolCall {
                 }),
             },
         ]
+        .into_iter()
+        .chain(bridge_tool_schemas().into_iter().filter_map(|schema| {
+            Some(ToolSchema {
+                name: schema.get("name")?.as_str()?.to_string(),
+                description: schema.get("description")?.as_str()?.to_string(),
+                parameters: schema.get("parameters")?.clone(),
+            })
+        }))
+        .collect()
     }
 
     /// Validate a model function call into a typed `ToolCall`.
@@ -412,6 +472,25 @@ impl ToolCall {
                 max_items: args.get("max_items").and_then(Value::as_u64).map(|v| v as usize),
                 max_chars: args.get("max_chars").and_then(Value::as_u64).map(|v| v as usize),
             }),
+            "ide_get_diagnostics" => Ok(ToolCall::IdeGetDiagnostics {
+                include_stale: args
+                    .get("include_stale")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                severity: optional_str(args, "severity"),
+                file: optional_str(args, "file"),
+            }),
+            "ide_get_build_status" => Ok(ToolCall::IdeGetBuildStatus {
+                build_id: optional_str(args, "build_id"),
+                system: optional_str(args, "system"),
+            }),
+            "ide_get_test_results" => Ok(ToolCall::IdeGetTestResults {
+                only_failures: args
+                    .get("only_failures")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }),
+            "ide_get_snapshot" => Ok(ToolCall::IdeGetSnapshot),
             other => anyhow::bail!("unknown tool '{other}'"),
         }
     }
@@ -606,6 +685,7 @@ impl ToolExecutor {
             ToolCall::WriteFile { path, content } => {
                 let record = self.editor.replace_all(&self.workspace, path, content)?;
                 self.invalidate_index();
+                self.mark_diagnostics_stale(path);
                 let diff = unified_diff(&record.old_text, &record.new_text);
                 file_changes.push(FileChange {
                     path: path.clone(),
@@ -632,6 +712,7 @@ impl ToolExecutor {
                     .editor
                     .replace_once(&self.workspace, path, old_text, new_text)?;
                 self.invalidate_index();
+                self.mark_diagnostics_stale(path);
                 let diff = unified_diff(&record.old_text, &record.new_text);
                 file_changes.push(FileChange {
                     path: path.clone(),
@@ -717,6 +798,88 @@ impl ToolExecutor {
                     MAX_TOOL_OUTPUT_CHARS,
                 )
             }
+            ToolCall::IdeGetDiagnostics {
+                include_stale,
+                severity,
+                file,
+            } => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                let file_filter = file.as_deref().map(|f| f.replace('\\', "/"));
+                let sev_filter = severity.as_deref().map(|s| s.to_ascii_lowercase());
+                let filtered: Vec<_> = snap
+                    .diagnostics
+                    .into_iter()
+                    .filter(|diag| *include_stale || !diag.stale)
+                    .filter(|diag| {
+                        sev_filter
+                            .as_deref()
+                            .map(|s| diag.severity.label().eq_ignore_ascii_case(s))
+                            .unwrap_or(true)
+                    })
+                    .filter(|diag| {
+                        file_filter
+                            .as_deref()
+                            .map(|f| diag.location.file.replace('\\', "/") == f)
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                truncate_output(
+                    &serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "[]".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetBuildStatus { build_id, system } => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                let filtered: Vec<_> = snap
+                    .builds
+                    .into_iter()
+                    .filter(|b| {
+                        build_id
+                            .as_deref()
+                            .map(|id| b.build_id == id)
+                            .unwrap_or(true)
+                    })
+                    .filter(|b| {
+                        system
+                            .as_deref()
+                            .map(|s| b.system.eq_ignore_ascii_case(s))
+                            .unwrap_or(true)
+                    })
+                    .collect();
+                truncate_output(
+                    &serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "[]".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetTestResults { only_failures } => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                let value = match snap.tests {
+                    Some(mut tests) => {
+                        if *only_failures {
+                            json!({
+                                "runner": tests.runner,
+                                "failed": tests.failed,
+                                "failures": std::mem::take(&mut tests.failures),
+                                "execution": tests.execution,
+                            })
+                        } else {
+                            serde_json::to_value(tests).unwrap_or(Value::Null)
+                        }
+                    }
+                    None => Value::Null,
+                };
+                truncate_output(
+                    &serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetSnapshot => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                truncate_output(
+                    &serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
         };
 
         Ok(ToolOutcome {
@@ -749,6 +912,18 @@ impl ToolExecutor {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = None;
+    }
+
+    /// Flag cached diagnostics for `path` as stale when a mutating tool edits
+    /// the file. No-op unless `.anuket/intelligence.json` already exists.
+    fn mark_diagnostics_stale(&self, path: &str) {
+        let intel_path = self.workspace.root.join(".anuket").join("intelligence.json");
+        if !intel_path.exists() {
+            return;
+        }
+        let mut snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+        snap.mark_file_modified(path);
+        let _ = snap.save(&self.workspace.root);
     }
 
     fn list_files(&self, relative: &str) -> anyhow::Result<String> {

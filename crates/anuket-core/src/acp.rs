@@ -632,7 +632,11 @@ fn acp_tool_kind(call: &ToolCall) -> &'static str {
         | ToolCall::GitDiff { .. }
         | ToolCall::FindSymbol { .. }
         | ToolCall::SymbolGraph { .. }
-        | ToolCall::ProjectContext { .. } => "read",
+        | ToolCall::ProjectContext { .. }
+        | ToolCall::IdeGetDiagnostics { .. }
+        | ToolCall::IdeGetBuildStatus { .. }
+        | ToolCall::IdeGetTestResults { .. }
+        | ToolCall::IdeGetSnapshot => "read",
         ToolCall::ListFiles { .. }
         | ToolCall::SearchFiles { .. }
         | ToolCall::TextSearch { .. } => "search",
