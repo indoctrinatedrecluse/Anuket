@@ -413,6 +413,7 @@ impl Shell {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .px_2()
@@ -427,14 +428,8 @@ impl Shell {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme::TEXT_SOFT))
-                            .child(self.model.project_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
-                            .child(truncate(&self.model.project_root, 38)),
+                            .whitespace_nowrap()
+                            .child(truncate(&self.model.project_name, 22)),
                     ),
             );
 
@@ -444,7 +439,9 @@ impl Shell {
             let tab_accent = theme::surface_accent(surface);
             let mut tab = div()
                 .id(format!("surface-tab-{}", surface.label()))
-                .px_3()
+                .flex_none()
+                .whitespace_nowrap()
+                .px_2()
                 .py(px(5.))
                 .rounded_md()
                 .cursor_pointer()
@@ -661,7 +658,7 @@ impl Shell {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_center()
+                    .justify_start()
                     .child(tabs),
             )
             .child(right)

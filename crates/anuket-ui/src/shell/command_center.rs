@@ -1075,7 +1075,22 @@ impl Shell {
                                         "{} ok · {} failed · {} pending",
                                         ok_runs, failed_runs, pending_runs
                                     )),
-                            ),
+                            )
+                            .when(total_runs > 0, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(64.))
+                                        .flex_none()
+                                        .child(crate::shell::stacked_ratio_bar(
+                                            &[
+                                                (ok_runs as f32, theme::GREEN),
+                                                (failed_runs as f32, theme::RED),
+                                                (pending_runs as f32, theme::AMBER),
+                                            ],
+                                            5.0,
+                                        )),
+                                )
+                            }),
                     )
                     .child(
                         div()

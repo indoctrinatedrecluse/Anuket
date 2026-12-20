@@ -1134,7 +1134,21 @@ impl Shell {
                             .font_family(mono_font())
                             .text_color(rgb(theme::RED))
                             .child(format!("-{total_del}")),
-                    ),
+                    )
+                    .when(total_add + total_del > 0, |el| {
+                        el.child(
+                            div()
+                                .w(px(64.))
+                                .flex_none()
+                                .child(crate::shell::stacked_ratio_bar(
+                                    &[
+                                        (total_add as f32, ACCENT_GREEN),
+                                        (total_del as f32, theme::RED),
+                                    ],
+                                    5.0,
+                                )),
+                        )
+                    }),
             );
 
         let showing_combined = self.show_combined_diff;

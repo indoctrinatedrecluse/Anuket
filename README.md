@@ -47,7 +47,7 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 | **Verification** | `anuket-core::verification` — test-runner detection for 16+ ecosystems, result parsing, verify → fix → re-verify loop |
 | **Model gateway** | `anuket-models` behind a `ModelProvider` trait · 38 presets via `rig-core` adapters (OpenAI-compatible/Anthropic/Gemini) · deterministic `demo` & `echo` providers · ACP/headless adapters for subscription CLIs |
 | **Persistence** | SQLite (WAL) + `refinery` migrations (V1–V4) · append-only event log · content-addressed artifacts (`sha2`) · OS keyring (`keyring`) for API keys |
-| **Policy & tools** | `anuket-policy` profile engine (Supervised default) · 13 typed `ToolCall` tools · `Workspace::resolve` path sandboxing |
+| **Policy & tools** | `anuket-policy` profile engine (Supervised default) · 21 typed `ToolCall` tools (including 8 IDE intelligence bridge tools) · `Workspace::resolve` path sandboxing |
 | **OS sandbox** | First-party adapters in `anuket-platform::sandbox`: Windows job objects + `CreateRestrictedToken` (raw Win32, via a helper process), Linux Landlock syscalls, macOS Seatbelt profiles |
 | **Editor & language** | Shared `Document` model · lexer-based highlighting, diagnostics, snippets, completions · `tree-sitter` (Rust grammar) outlines · own stdio **LSP client** · `cosmic-text` buffer bridge (`native-editor`) |
 | **Project intelligence** | First-party index in `anuket-project` — symbols, dependency graph, ranked inverted lexical search, SCIP JSON ingestion, bounded context assembler with retrieval provenance · **no vector database** |
@@ -130,6 +130,10 @@ Subscription presets are configured under `[subscription]` (or `--subscription <
 | `qoder` | Qoder CLI (`qoder` or `qodercli`) | **ACP** — `qoder acp` · **headless** — `qoder -p <prompt>` | medium |
 | `copilot` | GitHub Copilot CLI (`copilot`, npm `@github/copilot`) | **ACP** — `copilot --acp` (preview) · **headless** — `copilot -p <prompt>` | medium |
 | `codex` | OpenAI Codex CLI (`codex`, npm `@openai/codex`) | **headless** — `codex exec <prompt>`; ACP requires an external adapter (e.g. `codex-acp`) passed via `--subscription-command` plus `--subscription-acp` | low |
+| `cursor` | Cursor CLI (`agent` or `cursor-agent`) | **ACP** — `agent acp` · **headless** — `agent -p --output-format text <prompt>` | medium |
+| `junie` | JetBrains Junie CLI (`junie`) | **ACP** — `junie --acp true` · **headless** — `junie <prompt>` | medium |
+| `gemini_cli` | Google Gemini CLI (`gemini`, npm `@google/gemini-cli`) | **ACP** — `gemini --acp` · **headless** — `gemini -p <prompt>` | low |
+| `claude_code` | Anthropic Claude Code CLI (`claude`, npm `@anthropic-ai/claude-code`) | **headless** — `claude -p --output-format text <prompt>`; ACP requires an external adapter passed via `--subscription-command` plus `--subscription-acp` | low |
 
 ACP is the default mode whenever the preset supports it; `--subscription-headless` forces print mode and `--subscription-acp` forces ACP. Unknown or unsupported ACP requests are rejected with JSON-RPC `-32601` rather than guessed at.
 
@@ -168,7 +172,7 @@ flowchart TB
     end
 
     CORE --> AGENT["anuket-agent\nplan/act loop · tool dispatch · run review"]
-    AGENT --> TOOLS["anuket-tools\n13 typed tools + policy-gated executor"]
+    AGENT --> TOOLS["anuket-tools\n21 typed tools + policy-gated executor"]
     TOOLS --> POLICY
     TOOLS --> WS
     TOOLS --> DOC["anuket-editor\nshared Document API · tree-sitter"]
@@ -300,7 +304,9 @@ flowchart LR
 **Agent runtime**
 - First-party plan/act loop with approval gating, cancellation, step & task tracking, and end-of-run reviews persisted to SQLite.
 - Read-only calls run immediately; mutating calls require approval (or `--auto-approve` / `--leave-pending`), with policy verdicts surfaced as `APPROVAL · tool` badges and notifications.
-- Thirteen typed native tools: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `get_editor_context`, `run_command`, `git_status`, `git_diff`, `find_symbol`, `symbol_graph`, `text_search`, `project_context`.
+- Twenty-one typed native tools: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `get_editor_context`, `run_command`, `git_status`, `git_diff`, `find_symbol`, `symbol_graph`, `text_search`, `project_context`, plus eight normalized IDE-bridge pull tools (`ide_get_diagnostics`, `ide_get_build_status`, `ide_get_test_results`, `ide_get_snapshot`, `ide_get_problems_summary`, `ide_get_vcs_status`, `ide_get_open_buffers`, `ide_get_bridge_info`).
+- Normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`): structured diagnostics/builds/tests/editor/VCS snapshots with provenance, freshness (`stale` flags), `ExecutionContext` scoping for parallel worktrees, and provider-independent push events (`DiagnosticsUpdated`, `BuildCompleted`).
+- Explicit `CapabilityManifest` (`anuket_models::capabilities`) for every BYOK, local, and subscription CLI integration with per-provider schema serialization (`JsonSchema`, `JsonRpcMcp`, `PromptXml`).
 - Scripted deterministic `demo` provider exercises the whole loop offline (`list → write → gated run_command → summary`) — used by the bundled demo and screenshot pipeline.
 - Usage guardrails: request pacing, max model/tool calls, wall-clock and token budgets, history compaction.
 
@@ -504,7 +510,7 @@ Anuket/
 │  ├─ anuket-core/       # shared services + scheduler, verification loop, ACP server, index facade
 │  ├─ anuket-agent/      # plan/act loop, approval gate, tool dispatch, history compaction, run review
 │  ├─ anuket-models/     # 38 provider presets + adapters (demo, echo, local, BYOK, subscription CLIs)
-│  ├─ anuket-tools/      # 13 typed tools + policy-gated executor
+│  ├─ anuket-tools/      # 21 typed tools (including 8 IDE bridge tools) + policy-gated executor
 │  ├─ anuket-events/     # immutable event vocabulary
 │  ├─ anuket-storage/    # SQLite (WAL) + refinery migrations, keyring secrets
 │  ├─ anuket-workspace/  # path sandboxing, traversal rejection
@@ -536,7 +542,7 @@ Design and planning material (the architecture note and the visual reference bri
 
 ## Status & scope
 
-Shipped: v1.2.1 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 38 provider presets plus 4 subscription-CLI wrappers, LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
+Shipped: v1.2.1 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 38 provider presets plus 8 subscription-CLI wrappers with explicit `CapabilityManifest`s, 21 typed native tools including the normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`), LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, real-data visual telemetry across surfaces, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
 
 Deliberately not there yet:
 

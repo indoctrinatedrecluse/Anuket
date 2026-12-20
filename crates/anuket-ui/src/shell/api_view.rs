@@ -156,7 +156,58 @@ impl Shell {
     }
 
     fn api_header(&self, cx: &mut Context<Self>) -> Div {
-        let mut right = div().flex().flex_row().items_center().gap_2();
+        let mut right = div().flex().flex_row().flex_none().items_center().gap_2();
+        if !self.api.workspace.history.is_empty() {
+            let ok_n = self
+                .api
+                .workspace
+                .history
+                .iter()
+                .filter(|h| h.error.is_none() && (200..400).contains(&h.status))
+                .count() as f32;
+            let warn_n = self
+                .api
+                .workspace
+                .history
+                .iter()
+                .filter(|h| h.error.is_none() && (400..500).contains(&h.status))
+                .count() as f32;
+            let err_n = self
+                .api
+                .workspace
+                .history
+                .iter()
+                .filter(|h| h.error.is_some() || h.status >= 500)
+                .count() as f32;
+            let latencies: Vec<u32> = self
+                .api
+                .workspace
+                .history
+                .iter()
+                .take(10)
+                .rev()
+                .map(|h| h.duration_ms.min(u32::MAX as u64) as u32)
+                .collect();
+            right = right
+                .child(crate::shell::telemetry_sparkline(
+                    &latencies,
+                    theme::CYAN,
+                    14.0,
+                ))
+                .child(
+                    div()
+                        .w(px(56.))
+                        .flex_none()
+                        .child(crate::shell::stacked_ratio_bar(
+                            &[
+                                (ok_n, theme::GREEN),
+                                (warn_n, theme::AMBER),
+                                (err_n, theme::RED),
+                            ],
+                            5.0,
+                        )),
+                );
+        }
         if let Some(flash) = &self.api.flash {
             let lower = flash.to_ascii_lowercase();
             let is_error = lower.contains("failed")
