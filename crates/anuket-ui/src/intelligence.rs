@@ -451,8 +451,8 @@ fn build_graph(files: &[ScannedFile]) -> (Vec<GraphNode>, Vec<GraphEdge>, Vec<Cl
         let x;
         let y;
         if i == core_index {
-            x = 0.44;
-            y = 0.62;
+            x = 0.50;
+            y = 0.50;
         } else if slot == 0 {
             x = ax;
             y = ay;
@@ -462,8 +462,8 @@ fn build_graph(files: &[ScannedFile]) -> (Vec<GraphNode>, Vec<GraphEdge>, Vec<Cl
             x = (ax + angle.cos() * radius).clamp(0.08, 0.92);
             y = (ay + angle.sin() * radius * 0.8).clamp(0.08, 0.92);
         }
-        let base = ((file.loc as f32) / 38.0).sqrt().clamp(10.0, 25.0);
-        let radius = if i == core_index { 31.0 } else { base };
+        let base = ((file.loc as f32) / 38.0).sqrt().clamp(9.0, 18.0);
+        let radius = if i == core_index { 21.0 } else { base };
         let label = truncate_label(&file.name, 13);
         nodes.push(GraphNode {
             id: i,

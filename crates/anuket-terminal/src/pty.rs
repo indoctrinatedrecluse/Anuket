@@ -13,6 +13,22 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 32;
 
+/// Strip a Windows verbatim prefix (`\\?\C:\...`) so interactive shells show
+/// a clean prompt path instead of `\\?\...`.
+fn plain_cwd(path: &Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return std::path::PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 /// A spawned process attached to a pseudo-terminal.
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
@@ -42,7 +58,7 @@ impl PtySession {
 
         let mut command = CommandBuilder::new(program);
         command.args(args);
-        command.cwd(cwd);
+        command.cwd(plain_cwd(cwd));
         // Leave TERM unset on Windows ConPTY; Unix shells expect a terminfo.
         if !cfg!(windows) {
             command.env("TERM", "xterm-256color");

@@ -972,6 +972,7 @@ impl Shell {
             .items_center()
             .gap_1()
             .px_2()
+            .overflow_hidden()
             .bg(rgb(theme::TR_PANEL))
             .border_1()
             .border_color(rgb(theme::TR_BORDER));
@@ -980,6 +981,7 @@ impl Shell {
             tabs = tabs.child(
                 div()
                     .id(format!("tr-diff-mode-{mode}"))
+                    .flex_none()
                     .px_2()
                     .py(px(4.))
                     .rounded_sm()
@@ -1018,6 +1020,7 @@ impl Shell {
         tabs = tabs.child(
             div()
                 .id("tr-combined-toggle")
+                .flex_none()
                 .ml_1()
                 .px_2()
                 .py(px(4.))
@@ -1046,7 +1049,7 @@ impl Shell {
                     theme::TR_MUTED
                 }))
                 .hover(|style| style.bg(rgb(theme::TR_CARD)))
-                .child("⟐ Combined review")
+                .child("⟐ Combined")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.toggle_combined_diff();
                     cx.notify();
@@ -1064,8 +1067,11 @@ impl Shell {
                 _ => "side-by-side",
             }
         };
-        tabs = tabs.child(div().flex_1()).child(
+        tabs = tabs.child(div().flex_1().min_w_0()).child(
             div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(rgb(theme::TR_MUTED))
                 .child(format!("{scope_label} · read-only")),

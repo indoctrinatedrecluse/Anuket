@@ -62,7 +62,9 @@ pub fn build_ui_model(
         ),
     };
     model.project_name = project_name;
-    model.project_root = root.display().to_string();
+    model.project_root = anuket_core::verification::plain_path(&root)
+        .display()
+        .to_string();
     model.provider = provider_label.to_string();
     model.model = model_label.to_string();
     model.branch = read_git_branch(&root);
@@ -731,7 +733,7 @@ fn build_agents(model: &UiModel) -> Vec<AgentSummary> {
     let gamma_task = if review_count == 0 {
         "No workspace changes to review".to_string()
     } else {
-        format!("{review_count} changed file(s) to review")
+        format!("{review_count} file(s) to review")
     };
     let gamma = AgentSummary {
         name: "Agent Gamma".to_string(),

@@ -331,13 +331,16 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .w(px(22.))
@@ -356,6 +359,8 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::CC_TEXT))
@@ -367,6 +372,7 @@ impl Shell {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .child(pill(
@@ -436,7 +442,14 @@ impl Shell {
                     .text_xs()
                     .text_color(rgb(theme::CC_MUTED))
                     .child(dot(if doc.is_some() { theme::GREEN } else { theme::TEXT_DIM }, 6.))
-                    .child(file_label.clone()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(file_label.clone()),
+                    ),
             )
             .child(left_body);
 
@@ -567,9 +580,9 @@ impl Shell {
         let header_label = match first_file {
             Some(file) => {
                 let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-                format!("proposed diff · {}", truncate(name, 26))
+                format!("diff · {}", truncate(name, 26))
             }
-            None => "proposed diff".to_string(),
+            None => "diff".to_string(),
         };
         let diff = first_file.map(|file| file.diff.clone()).unwrap_or_default();
         let mut rows = div().flex().flex_col();
@@ -666,7 +679,14 @@ impl Shell {
                     .text_xs()
                     .text_color(rgb(theme::CC_MUTED))
                     .child(dot(dot_color, 6.))
-                    .child(header_label),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(header_label),
+                    ),
             )
             .child(
                 div()
@@ -842,13 +862,16 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .w(px(20.))
@@ -867,18 +890,21 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::CC_TEXT))
                             .child(format!("Agent Beta: {}", agent.task)),
                     ),
             )
-            .child(pill(
+            .child(div().flex_none().child(pill(
                 agent.status.to_uppercase(),
                 status_fg,
                 status_bg,
                 status_border,
-            ));
+            )));
 
         let log_lines = if agent.log.trim().is_empty() {
             "[IDLE] no tool executions recorded for this session".to_string()
@@ -1060,13 +1086,16 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .w(px(22.))
@@ -1085,6 +1114,8 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::CC_TEXT))
@@ -1096,6 +1127,7 @@ impl Shell {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .child(pill(
@@ -1272,13 +1304,16 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .w(px(22.))
@@ -1297,6 +1332,8 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::CC_TEXT))
@@ -1304,7 +1341,12 @@ impl Shell {
                             .child(format!("Agent Zeta: {}", truncate(&first_task, 28))),
                     ),
             )
-            .child(pill(status.clone(), status_fg, status_bg, status_border));
+            .child(div().flex_none().child(pill(
+                status.clone(),
+                status_fg,
+                status_bg,
+                status_border,
+            )));
 
         let detail = if queued_count == 0 {
             format!(

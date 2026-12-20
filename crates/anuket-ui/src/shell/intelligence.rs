@@ -1188,13 +1188,17 @@ impl Shell {
                     cx.notify();
                 }));
             canvas_box = canvas_box.child(circle);
+        }
 
-            if node.core || node.radius >= 16.0 || selected == node.file {
+        // Draw node labels in a separate pass after all circles so no node can
+        // cover another node's (or its own) label.
+        for node in &nodes {
+            if node.core || node.radius >= 14.0 || selected == node.file {
                 canvas_box = canvas_box.child(
                     div()
                         .absolute()
                         .left(px((node.x * GRAPH_W - 58.0).clamp(2.0, GRAPH_W - 118.0)))
-                        .top(px((node.y * GRAPH_H + node.radius + 2.0).clamp(0.0, GRAPH_H - 16.0)))
+                        .top(px((node.y * GRAPH_H + node.radius + 4.0).clamp(0.0, GRAPH_H - 18.0)))
                         .w(px(116.))
                         .text_center()
                         .text_xs()
