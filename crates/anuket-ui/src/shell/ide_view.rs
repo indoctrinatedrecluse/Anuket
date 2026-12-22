@@ -2009,6 +2009,68 @@ impl Shell {
                     .child("Open a file to inspect its symbols."),
             );
         }
+        let mut budget_card = section_card("CONTEXT BUDGET");
+        let active_chars = self
+            .ide
+            .active_tab
+            .and_then(|i| self.ide.tabs.get(i))
+            .map(|t| t.doc.text().len())
+            .unwrap_or(0);
+        let diag_chars: usize = bridge_snap
+            .diagnostics
+            .iter()
+            .filter(|d| !d.stale)
+            .map(|d| d.message.len() + d.location.file.len() + 24)
+            .sum();
+        let pin_chars: usize = handoff
+            .pins
+            .iter()
+            .map(|p| p.path.len() + p.label.len() + 16)
+            .sum();
+        let used_chars = active_chars + diag_chars + pin_chars;
+        let budget_cap = 16_000usize;
+        let est_tokens = (used_chars + 3) / 4;
+        let used_pct = ((used_chars as f32 / budget_cap as f32) * 100.0).clamp(0.0, 100.0) as u8;
+        budget_card = budget_card
+            .child(kv(
+                "Estimated",
+                format!("~{est_tokens} tok ({used_pct}% of 4k budget)"),
+            ))
+            .child(crate::shell::segmented_bar(
+                used_pct,
+                16,
+                210.0,
+                5.0,
+                if used_pct > 85 {
+                    theme::RED
+                } else if used_pct > 60 {
+                    theme::AMBER
+                } else {
+                    theme::GREEN
+                },
+                0x1e262c,
+            ))
+            .child(crate::shell::stacked_ratio_bar(
+                &[
+                    (active_chars as f32, theme::BLUE),
+                    (diag_chars as f32, theme::RED),
+                    (pin_chars as f32, theme::PURPLE),
+                ],
+                4.0,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(9.))
+                    .font_family(mono_font())
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("buf {active_chars}c"))
+                    .child(format!("diag {diag_chars}c"))
+                    .child(format!("pins {pin_chars}c")),
+            );
         let mut overview = section_card("SESSION HANDOFF")
             .child(kv("Surface", handoff.active_surface.clone()))
             .child(kv("Updated", age_seconds_label(handoff.updated_at_ms)))
@@ -2260,6 +2322,7 @@ impl Shell {
             .gap_2()
             .p_2()
             .child(bridge_card)
+            .child(budget_card)
             .child(outline_card)
             .child(overview)
             .child(pins_card)

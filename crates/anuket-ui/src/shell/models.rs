@@ -266,6 +266,55 @@ impl Shell {
                             .text_xs()
                             .text_color(rgb(theme::TEXT_DIM))
                             .child(truncate(&format!("model: {}", option.default_model), 44)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(theme::GREEN_SOFT))
+                                    .text_size(px(9.))
+                                    .font_family(mono_font())
+                                    .text_color(rgb(theme::GREEN))
+                                    .child("+stream"),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(if option.tool_calling {
+                                        theme::GREEN_SOFT
+                                    } else {
+                                        theme::BG_DEEP
+                                    }))
+                                    .text_size(px(9.))
+                                    .font_family(mono_font())
+                                    .text_color(rgb(if option.tool_calling {
+                                        theme::GREEN
+                                    } else {
+                                        theme::TEXT_DIM
+                                    }))
+                                    .child(if option.tool_calling { "+tools" } else { "-tools" }),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(theme::BLUE_SOFT))
+                                    .text_size(px(9.))
+                                    .font_family(mono_font())
+                                    .text_color(rgb(theme::BLUE))
+                                    .child(if option.tool_calling {
+                                        "bridge:pull"
+                                    } else {
+                                        "bridge:context"
+                                    }),
+                            ),
                     ),
             );
         }
