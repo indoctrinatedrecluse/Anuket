@@ -1885,6 +1885,82 @@ impl ExtensionManager {
             notifications_emitted: emitted,
         }
     }
+
+    /// Report any extension lifecycle action, warning, or error (including
+    /// messages raised by an extension itself) into [`NotificationCenter`]
+    /// with consistent source labeling (`extensions.<id>`).
+    pub fn report_extension_event(
+        &self,
+        notifications: &mut crate::notifications::NotificationCenter,
+        ext_id: &str,
+        level: crate::notifications::NotificationLevel,
+        title: &str,
+        detail: &str,
+    ) {
+        use crate::notifications::{ActionKind, NotificationCategory, NotificationDraft};
+
+        let source = if ext_id.trim().is_empty() {
+            "extensions.manager".to_string()
+        } else {
+            format!("extensions.{ext_id}")
+        };
+        let body = match crate::notifications::suggest_fix_hint(
+            NotificationCategory::Extension,
+            title,
+            detail,
+        ) {
+            Some(hint) => format!("{detail}\nTip: {hint}"),
+            None => detail.to_string(),
+        };
+        notifications.push(
+            NotificationDraft::new(level, NotificationCategory::Extension, title)
+                .body(body)
+                .source(&source)
+                .dedupe(&format!("ext-event-{ext_id}-{title}"))
+                .action(ActionKind::OpenSurface, "Open Extensions", "extensions"),
+        );
+    }
+
+    /// Summarize diagnostics emitted by an extension-backed external checker
+    /// (fpc, gfortran, clang-tidy, gleam, ruff, eslint, etc.) into one deduped
+    /// notification per `(extension, file)`.
+    pub fn report_external_check_results(
+        &self,
+        notifications: &mut crate::notifications::NotificationCenter,
+        ext_id: &str,
+        file_path: &str,
+        diagnostics: &[crate::diagnostics::Diagnostic],
+    ) {
+        use crate::diagnostics::DiagnosticSeverity;
+        use crate::notifications::{ActionKind, NotificationCategory, NotificationDraft, NotificationLevel};
+
+        let errors = diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .count();
+        let warnings = diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Warning)
+            .count();
+        if errors == 0 && warnings == 0 {
+            return;
+        }
+        let level = if errors > 0 {
+            NotificationLevel::Error
+        } else {
+            NotificationLevel::Warning
+        };
+        let title = format!("Diagnostics · {ext_id}");
+        let body = format!("{file_path}: {errors} error(s), {warnings} warning(s)");
+        notifications.push(
+            NotificationDraft::new(level, NotificationCategory::Diagnostic, &title)
+                .body(body)
+                .source(&format!("extensions.{ext_id}"))
+                .dedupe(&format!("ext-diag-{ext_id}-{file_path}"))
+                .link(&format!("anuket://problems/{file_path}"))
+                .action(ActionKind::OpenSurface, "Open in IDE", "ide"),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2073,6 +2149,71 @@ mod tests {
             vec!["custom-compiler".to_string()]
         );
         assert!(report.notifications_emitted >= 3);
+
+        // Verify self-referencing cycle and direct extension/diagnostic reporting.
+        let self_cycle = ExtensionDef {
+            id: "test.self.loop".into(),
+            name: "Self Loop".into(),
+            description: "Self cycle".into(),
+            publisher: "test".into(),
+            kind: ExtensionKind::Language,
+            languages: vec!["loop".into()],
+            patterns: Vec::new(),
+            frameworks: Vec::new(),
+            capabilities: Vec::new(),
+            requires_tools: Vec::new(),
+            priority: 1,
+            parser_owner: Some("test.self.loop".into()),
+            builtin: false,
+            enabled_by_default: true,
+        };
+        mgr.install_custom(self_cycle).unwrap();
+        let audit2 = mgr.audit_conflicts();
+        assert!(audit2
+            .override_issues
+            .iter()
+            .any(|i| i.key == "test.self.loop" && i.kind == OverrideIssueKind::CircularRule));
+
+        mgr.report_extension_event(
+            &mut notifications,
+            "test.parser.a",
+            crate::notifications::NotificationLevel::Warning,
+            "Extension warning",
+            "API key missing",
+        );
+        mgr.report_external_check_results(
+            &mut notifications,
+            "fpc",
+            "src/app.pas",
+            &[crate::diagnostics::Diagnostic {
+                path: "src/app.pas".into(),
+                line: 1,
+                col: 1,
+                end_col: 1,
+                severity: crate::diagnostics::DiagnosticSeverity::Error,
+                source: "fpc".into(),
+                code: None,
+                message: "syntax error".into(),
+                fix: None,
+            }],
+        );
+        assert!(notifications
+            .items()
+            .iter()
+            .any(|n| n.source == "extensions.test.parser.a" && n.body.contains("Tip:")));
+        assert!(notifications
+            .items()
+            .iter()
+            .any(|n| n.source == "extensions.fpc"));
+
+        // Ensure external_diagnostics never panics on missing roots or empty paths.
+        assert!(crate::diagnostics::external_diagnostics(
+            Path::new("/nonexistent-anuket-root"),
+            "",
+            "pascal",
+            ""
+        )
+        .is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

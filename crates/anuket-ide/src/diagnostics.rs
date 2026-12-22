@@ -852,6 +852,9 @@ pub fn external_diagnostics(
     language_id: &str,
     text: &str,
 ) -> Vec<Diagnostic> {
+    if relative_path.trim().is_empty() || !root.exists() {
+        return Vec::new();
+    }
     match language_id {
         "rust" => cargo_check(root, relative_path),
         "go" => go_vet(root, relative_path),
