@@ -491,6 +491,79 @@ pub fn parse_completion_result(result: &Value) -> Vec<LspCompletionItem> {
         .collect()
 }
 
+/// A parsed LSP `CodeAction` carrying title, optional kind, preference flag,
+/// and flattened text edits `(uri, range, new_text)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspCodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edits: Vec<(String, LspRange, String)>,
+}
+
+/// Parse a `textDocument/codeAction` JSON-RPC result into typed [`LspCodeAction`]s.
+pub fn parse_code_action_result(result: &Value) -> Vec<LspCodeAction> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(title) = item.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = item.get("kind").and_then(Value::as_str).map(ToOwned::to_owned);
+        let is_preferred = item
+            .get("isPreferred")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut edits = Vec::new();
+        if let Some(edit) = item.get("edit") {
+            if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+                for (uri, list) in changes {
+                    if let Some(arr) = list.as_array() {
+                        for te in arr {
+                            if let (Some(range), Some(new_text)) = (
+                                te.get("range").and_then(parse_range),
+                                te.get("newText").and_then(Value::as_str),
+                            ) {
+                                edits.push((uri.clone(), range, new_text.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(doc_changes) = edit.get("documentChanges").and_then(Value::as_array) {
+                for dc in doc_changes {
+                    let Some(uri) = dc
+                        .get("textDocument")
+                        .and_then(|td| td.get("uri"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if let Some(arr) = dc.get("edits").and_then(Value::as_array) {
+                        for te in arr {
+                            if let (Some(range), Some(new_text)) = (
+                                te.get("range").and_then(parse_range),
+                                te.get("newText").and_then(Value::as_str),
+                            ) {
+                                edits.push((uri.to_string(), range, new_text.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(LspCodeAction {
+            title: title.to_string(),
+            kind,
+            is_preferred,
+            edits,
+        });
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -785,6 +858,29 @@ impl LspClient {
             timeout,
         )
         .map(|result| parse_definition_result(&result))
+        .unwrap_or_default()
+    }
+
+    pub fn code_actions(
+        &self,
+        path: &Path,
+        line: u32,
+        character: u32,
+        timeout: Duration,
+    ) -> Vec<LspCodeAction> {
+        self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": {
+                    "start": { "line": line, "character": character },
+                    "end": { "line": line, "character": character },
+                },
+                "context": { "diagnostics": [] }
+            }),
+            timeout,
+        )
+        .map(|result| parse_code_action_result(&result))
         .unwrap_or_default()
     }
 
@@ -1239,6 +1335,19 @@ impl LspManager {
             return Vec::new();
         };
         client.completion(path, line, character, REQUEST_TIMEOUT)
+    }
+
+    pub fn code_actions(
+        &self,
+        path: &Path,
+        language_id: &str,
+        line: u32,
+        character: u32,
+    ) -> Vec<LspCodeAction> {
+        let Some(client) = self.client_for(language_id) else {
+            return Vec::new();
+        };
+        client.code_actions(path, line, character, REQUEST_TIMEOUT)
     }
 
     /// Ask every running server to shut down and kill remaining processes.
