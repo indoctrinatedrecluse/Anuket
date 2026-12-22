@@ -1949,6 +1949,66 @@ impl Shell {
                 ),
             ));
         }
+        let mut outline_card = section_card("SYMBOL OUTLINE");
+        if let Some(tab) = self.ide.active_tab.and_then(|i| self.ide.tabs.get(i)) {
+            let outline = extract_symbol_outline(&tab.doc, 24);
+            if outline.is_empty() {
+                outline_card = outline_card.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child("No declarations detected in active buffer."),
+                );
+            } else {
+                let path = tab.path.clone();
+                for (row_idx, label) in outline {
+                    let p = path.clone();
+                    outline_card = outline_card.child(
+                        div()
+                            .id(format!("ide-outline-{row_idx}"))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.ide_open_at(&p, row_idx + 1, 0, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(30.))
+                                    .flex_none()
+                                    .font_family(mono_font())
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child(format!("L{}", row_idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(mono_font())
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .child(truncate(&label, 38)),
+                            ),
+                    );
+                }
+            }
+        } else {
+            outline_card = outline_card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("Open a file to inspect its symbols."),
+            );
+        }
         let mut overview = section_card("SESSION HANDOFF")
             .child(kv("Surface", handoff.active_surface.clone()))
             .child(kv("Updated", age_seconds_label(handoff.updated_at_ms)))
@@ -2200,6 +2260,7 @@ impl Shell {
             .gap_2()
             .p_2()
             .child(bridge_card)
+            .child(outline_card)
             .child(overview)
             .child(pins_card)
             .child(actions)
@@ -2899,6 +2960,8 @@ impl Shell {
                     )),
             );
         }
+        let sticky_scope = find_enclosing_declaration(&tab.doc, cursor_row);
+        let active_path_for_sticky = tab.path.clone();
         let mut container = div()
             .relative()
             .flex()
@@ -2907,6 +2970,46 @@ impl Shell {
             .min_h_0()
             .min_w_0()
             .bg(rgb(theme::BG_CODE))
+            .when_some(sticky_scope, |el, (decl_row, decl_text)| {
+                let p = active_path_for_sticky.clone();
+                el.child(
+                    div()
+                        .id("ide-sticky-header")
+                        .h(px(22.))
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .cursor_pointer()
+                        .bg(rgb(0x10161e))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_SOFT))
+                        .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.ide_open_at(&p, decl_row + 1, 0, cx);
+                        }))
+                        .child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::PURPLE))
+                                .child(format!("L{}", decl_row + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(truncate(&decl_text, 96)),
+                        ),
+                )
+            })
             .child(scroll);
         let comp = &self.ide.completions;
         if comp.visible && !comp.items.is_empty() && self.ide.focus == IdeFocus::Editor {
@@ -3461,6 +3564,73 @@ fn terminal_line_row(line: &AnsiLine, cursor: Option<usize>) -> Div {
 
 fn list_has_path(list: &[String], path: &str) -> bool {
     list.iter().any(|item| item == path)
+}
+
+fn is_declaration_line(line: &str) -> bool {
+    let t = line.trim_start();
+    const PREFIXES: &[&str] = &[
+        "pub fn ",
+        "pub async fn ",
+        "async fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+        "impl ",
+        "impl<",
+        "pub mod ",
+        "mod ",
+        "class ",
+        "export class ",
+        "export function ",
+        "export async function ",
+        "function ",
+        "def ",
+        "defmodule ",
+        "defp ",
+        "program ",
+        "procedure ",
+        "subroutine ",
+        "module ",
+        "model ",
+        "interface ",
+        "package ",
+        "contract ",
+    ];
+    PREFIXES.iter().any(|p| t.starts_with(p))
+}
+
+fn find_enclosing_declaration(doc: &anuket_editor::Document, cursor_row: usize) -> Option<(usize, String)> {
+    let count = doc.line_count();
+    if count == 0 {
+        return None;
+    }
+    let start = cursor_row.min(count.saturating_sub(1));
+    for row in (0..start).rev() {
+        let line = doc.line(row);
+        if is_declaration_line(line) {
+            return Some((row, line.trim().to_string()));
+        }
+    }
+    None
+}
+
+fn extract_symbol_outline(doc: &anuket_editor::Document, max_items: usize) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let count = doc.line_count();
+    for row in 0..count {
+        if out.len() >= max_items {
+            break;
+        }
+        let line = doc.line(row);
+        if is_declaration_line(line) {
+            out.push((row, line.trim().to_string()));
+        }
+    }
+    out
 }
 
 /// Extract `#rrggbb`, `#rgb`, and `0xrrggbb` color literals from a source line.
