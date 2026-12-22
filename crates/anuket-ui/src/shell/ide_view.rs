@@ -3481,7 +3481,121 @@ impl Shell {
             render_delimited_table(&tab.doc.text(), if is_tsv { '\t' } else { ',' })
                 .into_any_element()
         } else {
-            scroll.into_any_element()
+            let minimap_buckets = 64usize.min(total_rows.max(1));
+            let bps = self.ide.breakpoints.get(&tab.path);
+            let mut minimap = div()
+                .w(px(28.))
+                .flex_none()
+                .h_full()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .py_1()
+                .px(px(2.))
+                .bg(rgb(theme::BG_DEEP))
+                .border_l_1()
+                .border_color(rgb(theme::BORDER));
+            for bucket in 0..minimap_buckets {
+                let start_row = (bucket * total_rows.max(1)) / minimap_buckets;
+                let end_row = (((bucket + 1) * total_rows.max(1)) / minimap_buckets)
+                    .max(start_row + 1)
+                    .min(total_rows.max(1));
+                let mut has_err = false;
+                let mut has_warn = false;
+                let mut has_bp = false;
+                let mut has_add = false;
+                let mut has_mod = false;
+                let mut has_cursor = false;
+                let mut max_len = 0usize;
+                for r in start_row..end_row {
+                    if r == cursor_row {
+                        has_cursor = true;
+                    }
+                    if total_rows > 0 {
+                        let len = tab.doc.line(r).trim().len();
+                        if len > max_len {
+                            max_len = len;
+                        }
+                    }
+                    if bps.is_some_and(|set| set.contains(&((r + 1) as u32))) {
+                        has_bp = true;
+                    }
+                    if let Some(sev) = tab.worst_severity_on(r) {
+                        match sev {
+                            DiagnosticSeverity::Error => has_err = true,
+                            DiagnosticSeverity::Warning => has_warn = true,
+                            _ => {}
+                        }
+                    }
+                    if let Some(kind) = tab.diff_gutter.get(&r) {
+                        match kind {
+                            crate::shell::ide::DiffGutterKind::Added => has_add = true,
+                            crate::shell::ide::DiffGutterKind::Modified => has_mod = true,
+                            crate::shell::ide::DiffGutterKind::Deleted => has_err = true,
+                        }
+                    }
+                }
+                let bar_color = if has_bp || has_err {
+                    theme::RED
+                } else if has_cursor {
+                    theme::PURPLE
+                } else if has_warn || has_mod {
+                    theme::AMBER
+                } else if has_add {
+                    theme::GREEN
+                } else if max_len > 0 {
+                    0x2b3642
+                } else {
+                    theme::BG_DEEP
+                };
+                let bar_w = if has_cursor || has_bp || has_err {
+                    22.0
+                } else {
+                    ((max_len as f32 / 80.0).clamp(0.15, 1.0) * 20.0).round()
+                };
+                minimap = minimap.child(
+                    div()
+                        .id(format!("ide-minimap-{bucket}"))
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(2.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(has_cursor, |el| el.bg(rgb(theme::PURPLE_SOFT)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(active) = this.ide.active_tab {
+                                this.ide.focus = IdeFocus::Editor;
+                                if let Some(tab) = this.ide.tabs.get_mut(active) {
+                                    let clamped = start_row.min(tab.doc.line_count().saturating_sub(1));
+                                    tab.cursor_row = clamped;
+                                    tab.cursor_col = 0;
+                                    tab.anchor = None;
+                                }
+                                this.ide.editor_scroll.scroll_to_item(start_row);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .h(px(2.))
+                                .w(px(bar_w))
+                                .rounded_full()
+                                .bg(rgb(bar_color)),
+                        ),
+                );
+            }
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .child(scroll)
+                .child(minimap)
+                .into_any_element()
         };
 
         let sticky_scope = find_enclosing_declaration(&tab.doc, cursor_row);
