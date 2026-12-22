@@ -314,6 +314,8 @@ pub(crate) struct IdeState {
     pub(crate) lsp: Option<LspManager>,
     /// Last diagnostics generation merged into the editor tabs.
     pub(crate) lsp_generation: u64,
+    /// Toggle live Preview/Table view for Markdown and CSV/TSV buffers.
+    pub(crate) preview_mode: bool,
 }
 
 impl IdeState {
@@ -349,6 +351,7 @@ impl IdeState {
             initialized: false,
             lsp: None,
             lsp_generation: 0,
+            preview_mode: false,
         }
     }
 }

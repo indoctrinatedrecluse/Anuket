@@ -2960,6 +2960,30 @@ impl Shell {
                     )),
             );
         }
+        let lower_path = tab.path.to_ascii_lowercase();
+        let is_markdown = lower_path.ends_with(".md")
+            || lower_path.ends_with(".markdown")
+            || lower_path.ends_with(".mdx");
+        let is_csv = lower_path.ends_with(".csv");
+        let is_tsv = lower_path.ends_with(".tsv");
+        let has_preview = is_markdown || is_csv || is_tsv;
+        let preview_on = has_preview && self.ide.preview_mode;
+        let preview_label = if is_markdown {
+            if preview_on { "Source" } else { "Preview" }
+        } else if preview_on {
+            "Source"
+        } else {
+            "Table"
+        };
+        let body_el: gpui::AnyElement = if preview_on && is_markdown {
+            render_markdown_preview(&tab.doc.text()).into_any_element()
+        } else if preview_on && (is_csv || is_tsv) {
+            render_delimited_table(&tab.doc.text(), if is_tsv { '\t' } else { ',' })
+                .into_any_element()
+        } else {
+            scroll.into_any_element()
+        };
+
         let sticky_scope = find_enclosing_declaration(&tab.doc, cursor_row);
         let active_path_for_sticky = tab.path.clone();
         let mut container = div()
@@ -2970,6 +2994,64 @@ impl Shell {
             .min_h_0()
             .min_w_0()
             .bg(rgb(theme::BG_CODE))
+            .when(has_preview, |el| {
+                el.child(
+                    div()
+                        .h(px(26.))
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .bg(rgb(0x10161e))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_SOFT))
+                        .child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child(if is_markdown {
+                                    "Markdown live preview"
+                                } else if is_tsv {
+                                    "TSV table explorer"
+                                } else {
+                                    "CSV table explorer"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("ide-preview-toggle")
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(rgb(if preview_on {
+                                    theme::PURPLE_SOFT
+                                } else {
+                                    theme::BG_CARD
+                                }))
+                                .border_1()
+                                .border_color(rgb(if preview_on {
+                                    theme::PURPLE_BORDER
+                                } else {
+                                    theme::BORDER
+                                }))
+                                .text_size(px(10.))
+                                .text_color(rgb(if preview_on {
+                                    theme::PURPLE
+                                } else {
+                                    theme::TEXT_SOFT
+                                }))
+                                .child(preview_label)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.ide.preview_mode = !this.ide.preview_mode;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(sticky_scope, |el, (decl_row, decl_text)| {
                 let p = active_path_for_sticky.clone();
                 el.child(
@@ -3010,7 +3092,7 @@ impl Shell {
                         ),
                 )
             })
-            .child(scroll);
+            .child(body_el);
         let comp = &self.ide.completions;
         if comp.visible && !comp.items.is_empty() && self.ide.focus == IdeFocus::Editor {
             let top_visible = self.ide.editor_scroll.top_item();
@@ -3631,6 +3713,206 @@ fn extract_symbol_outline(doc: &anuket_editor::Document, max_items: usize) -> Ve
         }
     }
     out
+}
+
+/// Live Markdown document preview for `.md` / `.markdown` / `.mdx` buffers.
+fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
+    let mut body = div()
+        .id("ide-md-preview-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .bg(rgb(theme::BG_CODE))
+        .p_4()
+        .gap_2();
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut code_lines: Vec<String> = Vec::new();
+    for raw in text.lines().take(600) {
+        if let Some(fence) = raw.trim_start().strip_prefix("```") {
+            if in_code {
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .p_2()
+                    .rounded_sm()
+                    .bg(rgb(0x0c1117))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER));
+                if !code_lang.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::BLUE))
+                            .child(code_lang.clone()),
+                    );
+                }
+                for cl in &code_lines {
+                    card = card.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .text_color(rgb(crate::shell::widgets::code_color_for_line(cl)))
+                            .child(cl.clone()),
+                    );
+                }
+                body = body.child(card);
+                code_lines.clear();
+                code_lang.clear();
+                in_code = false;
+            } else {
+                in_code = true;
+                code_lang = fence.trim().to_string();
+            }
+            continue;
+        }
+        if in_code {
+            code_lines.push(raw.to_string());
+            continue;
+        }
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("# ") {
+            body = body.child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .pb_1()
+                    .child(h.to_string()),
+            );
+        } else if let Some(h) = line.strip_prefix("## ") {
+            body = body.child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT))
+                    .pt_1()
+                    .child(h.to_string()),
+            );
+        } else if let Some(h) = line.strip_prefix("### ") {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_SOFT))
+                    .child(h.to_string()),
+            );
+        } else if let Some(q) = line.strip_prefix("> ") {
+            body = body.child(
+                div()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(rgb(theme::PURPLE))
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(q.to_string()),
+            );
+        } else if let Some(b) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_SOFT))
+                    .child(div().text_color(rgb(theme::PURPLE)).child("•"))
+                    .child(b.to_string()),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_SOFT))
+                    .child(line.to_string()),
+            );
+        }
+    }
+    body
+}
+
+/// Live delimited table explorer for `.csv` and `.tsv` buffers.
+fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
+    let mut table = div()
+        .id("ide-table-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .bg(rgb(theme::BG_CODE))
+        .p_2();
+    for (row_idx, raw) in text.lines().take(200).enumerate() {
+        let cells: Vec<&str> = raw.split(delim).collect();
+        let is_header = row_idx == 0;
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .bg(rgb(if is_header {
+                theme::BG_PANEL
+            } else if row_idx % 2 == 0 {
+                0x0f141c
+            } else {
+                theme::BG_CODE
+            }))
+            .child(
+                div()
+                    .w(px(34.))
+                    .flex_none()
+                    .px_1()
+                    .py(px(4.))
+                    .font_family(mono_font())
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(if is_header {
+                        "#".to_string()
+                    } else {
+                        row_idx.to_string()
+                    }),
+            );
+        for cell in cells.iter().take(12) {
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .px_2()
+                    .py(px(4.))
+                    .border_l_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .font_weight(if is_header {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if is_header {
+                        theme::CYAN
+                    } else {
+                        theme::TEXT_SOFT
+                    }))
+                    .child(truncate(cell.trim(), 48)),
+            );
+        }
+        table = table.child(row);
+    }
+    table
 }
 
 /// Extract `#rrggbb`, `#rgb`, and `0xrrggbb` color literals from a source line.
