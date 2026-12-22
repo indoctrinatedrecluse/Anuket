@@ -9,7 +9,7 @@ use crate::shell::Shell;
 use crate::shell::widgets::{MONO_FONT, dot, mono_font, tone_colors, truncate, ui_font};
 
 impl Shell {
-    pub(crate) fn render_activity_panel(&self, _cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_activity_panel(&self, cx: &mut Context<Self>) -> Div {
         let accent = theme::surface_accent(self.model.active);
         let header = div()
             .flex()
@@ -38,10 +38,53 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_xs()
-                    .font_family(mono_font())
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child(format!("{} events", self.model.activity_items.len())),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("activity-shrink")
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                            .child("−")
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.layout.activity_width -= 36.0;
+                                this.layout.clamp();
+                                this.layout.save(&this.model.project_root);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("activity-grow")
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .font_family(mono_font())
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                            .child("+")
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.layout.activity_width += 36.0;
+                                this.layout.clamp();
+                                this.layout.save(&this.model.project_root);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!("{} events", self.model.activity_items.len())),
+                    ),
             );
 
         let mut body = div()
@@ -163,7 +206,7 @@ impl Shell {
         }
 
         div()
-            .w(px(292.))
+            .w(px(self.layout.activity_width))
             .flex_none()
             .h_full()
             .flex()

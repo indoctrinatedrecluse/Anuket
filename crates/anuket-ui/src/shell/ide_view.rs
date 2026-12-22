@@ -2635,15 +2635,20 @@ impl Shell {
             let marker = severity.map(|s| s.glyph()).unwrap_or("");
             let marker_color = severity.map(severity_color).unwrap_or(theme::TEXT_DIM);
             let active_line = row == cursor_row && self.ide.focus == IdeFocus::Editor;
+            let gutter_bar = tab.diff_gutter.get(&row).map(|kind| match kind {
+                crate::shell::ide::DiffGutterKind::Added => theme::GREEN,
+                crate::shell::ide::DiffGutterKind::Modified => theme::AMBER,
+                crate::shell::ide::DiffGutterKind::Deleted => theme::RED,
+            });
             let gutter = div()
-                .w(px(54.))
+                .w(px(58.))
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_end()
                 .gap_1()
-                .pr_1()
+                .pr(px(2.))
                 .child(
                     div()
                         .w(px(10.))
@@ -2662,6 +2667,14 @@ impl Shell {
                             0x46535f
                         }))
                         .child((row + 1).to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(16.))
+                        .flex_none()
+                        .rounded_full()
+                        .when_some(gutter_bar, |el, color| el.bg(rgb(color))),
                 );
             let mut code = div()
                 .flex()

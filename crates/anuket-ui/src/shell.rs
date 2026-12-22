@@ -88,6 +88,63 @@ pub(crate) struct ToolDiffView {
     pub diff: String,
 }
 
+/// Persisted split-pane dimensions stored in `<workspace>/.anuket/layout.json`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LayoutPrefs {
+    #[serde(default = "default_explorer_width")]
+    pub(crate) explorer_width: f32,
+    #[serde(default = "default_terminal_height")]
+    pub(crate) terminal_height: f32,
+    #[serde(default = "default_activity_width")]
+    pub(crate) activity_width: f32,
+}
+
+fn default_explorer_width() -> f32 { 250.0 }
+fn default_terminal_height() -> f32 { 220.0 }
+fn default_activity_width() -> f32 { 292.0 }
+
+impl Default for LayoutPrefs {
+    fn default() -> Self {
+        Self {
+            explorer_width: default_explorer_width(),
+            terminal_height: default_terminal_height(),
+            activity_width: default_activity_width(),
+        }
+    }
+}
+
+impl LayoutPrefs {
+    pub(crate) fn clamp(&mut self) {
+        self.explorer_width = self.explorer_width.clamp(180.0, 520.0);
+        self.terminal_height = self.terminal_height.clamp(120.0, 520.0);
+        self.activity_width = self.activity_width.clamp(220.0, 520.0);
+    }
+
+    pub(crate) fn load(root: &str) -> Self {
+        if root.trim().is_empty() {
+            return Self::default();
+        }
+        let path = std::path::Path::new(root).join(".anuket").join("layout.json");
+        let mut prefs: Self = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        prefs.clamp();
+        prefs
+    }
+
+    pub(crate) fn save(&self, root: &str) {
+        if root.trim().is_empty() {
+            return;
+        }
+        let dir = std::path::Path::new(root).join(".anuket");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(dir.join("layout.json"), text);
+        }
+    }
+}
+
 pub(crate) struct Shell {
     pub(crate) model: UiModel,
     pub(crate) show_activity: bool,
@@ -122,6 +179,7 @@ pub(crate) struct Shell {
     pub(crate) prompt_draft: String,
     pub(crate) prompt_focused: bool,
     pub(crate) agent_status: Option<String>,
+    pub(crate) layout: LayoutPrefs,
     focus_handle: FocusHandle,
 }
 
@@ -142,6 +200,7 @@ impl Shell {
             .unwrap_or(0);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let layout = LayoutPrefs::load(&model.project_root);
         let mut shell = Self {
             model,
             show_activity: true,
@@ -176,6 +235,7 @@ impl Shell {
             prompt_draft: String::new(),
             prompt_focused: false,
             agent_status: None,
+            layout,
             focus_handle,
         };
         shell.spawn_terminal_poller(cx);

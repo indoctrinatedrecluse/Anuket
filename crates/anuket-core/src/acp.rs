@@ -640,7 +640,8 @@ fn acp_tool_kind(call: &ToolCall) -> &'static str {
         | ToolCall::IdeGetProblemsSummary { .. }
         | ToolCall::IdeGetVcsStatus
         | ToolCall::IdeGetOpenBuffers
-        | ToolCall::IdeGetBridgeInfo => "read",
+        | ToolCall::IdeGetBridgeInfo
+        | ToolCall::IdeGetDebugState => "read",
         ToolCall::ListFiles { .. }
         | ToolCall::SearchFiles { .. }
         | ToolCall::TextSearch { .. } => "search",

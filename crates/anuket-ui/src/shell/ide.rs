@@ -167,6 +167,13 @@ pub(crate) struct TerminalTab {
     pub(crate) failure: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffGutterKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
 pub(crate) struct EditorTab {
     pub(crate) path: String,
     pub(crate) language_id: String,
@@ -183,8 +190,64 @@ pub(crate) struct EditorTab {
     /// Document version already sent to the language server (`u64::MAX` =
     /// never synced).
     pub(crate) lsp_synced_version: u64,
+    /// Per-line Git HEAD diff gutter status (0-based row -> Added/Modified/Deleted).
+    pub(crate) diff_gutter: std::collections::HashMap<usize, DiffGutterKind>,
     pub(crate) external_checked: bool,
     pub(crate) resolution: Option<FileResolution>,
+}
+
+/// Compute real per-line Git diff gutter status for `rel_path` relative to `HEAD`.
+pub(crate) fn compute_diff_gutter(
+    root: &std::path::Path,
+    rel_path: &str,
+) -> std::collections::HashMap<usize, DiffGutterKind> {
+    let mut map = std::collections::HashMap::new();
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "-U0", "HEAD", "--", rel_path])
+        .output();
+    let Ok(out) = output else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if !line.starts_with("@@ ") {
+            continue;
+        }
+        let Some(inner) = line.strip_prefix("@@ ").and_then(|s| s.split(" @@").next()) else {
+            continue;
+        };
+        let mut parts = inner.split_whitespace();
+        let old_part = parts.next().and_then(|s| s.strip_prefix('-')).unwrap_or("0,0");
+        let new_part = parts.next().and_then(|s| s.strip_prefix('+')).unwrap_or("0,0");
+        let parse_range = |spec: &str| -> (usize, usize) {
+            let mut it = spec.split(',');
+            let start = it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let count = it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+            (start, count)
+        };
+        let (_old_start, old_count) = parse_range(old_part);
+        let (new_start, new_count) = parse_range(new_part);
+        if new_count == 0 {
+            let row = new_start.saturating_sub(1);
+            map.insert(row, DiffGutterKind::Deleted);
+        } else {
+            let kind = if old_count == 0 {
+                DiffGutterKind::Added
+            } else {
+                DiffGutterKind::Modified
+            };
+            let first = new_start.saturating_sub(1);
+            for offset in 0..new_count {
+                map.insert(first + offset, kind);
+            }
+        }
+    }
+    map
 }
 
 impl EditorTab {
@@ -973,6 +1036,7 @@ impl Shell {
             diagnostics: tab_diagnostics,
             lsp_diagnostics: Vec::new(),
             lsp_synced_version: u64::MAX,
+            diff_gutter: compute_diff_gutter(&PathBuf::from(&self.model.project_root), &rel),
             external_checked,
             resolution: Some(resolution),
         };
@@ -1064,7 +1128,11 @@ impl Shell {
             };
             let path = tab.path.clone();
             match tab.doc.save() {
-                Ok(()) => Ok(path),
+                Ok(()) => {
+                    tab.diff_gutter =
+                        compute_diff_gutter(&PathBuf::from(&self.model.project_root), &path);
+                    Ok(path)
+                }
                 Err(err) => Err((path, err)),
             }
         };

@@ -11,6 +11,7 @@ pub mod api;
 pub mod bridge;
 pub mod completion;
 pub mod context;
+pub mod dap;
 pub mod diagnostics;
 pub mod extensions;
 pub mod highlight;
@@ -35,6 +36,11 @@ pub use completion::{CompletionItem, CompletionKind};
 pub use context::{
     AgentContext, ContextHandoff, DiagnosticCounts, EditorSnapshot, IdeFocusPlan, PinnedContext,
     TextSelection,
+};
+pub use dap::{
+    DapBreakpoint, DapClient, DapDebugState, DapLaunchConfig, DapStackFrame, DapThread,
+    DapVariable, encode_dap_message, parse_stack_frames, parse_threads, parse_variables,
+    read_dap_message,
 };
 pub use diagnostics::{Diagnostic, DiagnosticFix, DiagnosticSeverity, TextEdit};
 pub use extensions::{

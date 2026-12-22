@@ -125,6 +125,7 @@ pub enum ToolCall {
     IdeGetVcsStatus,
     IdeGetOpenBuffers,
     IdeGetBridgeInfo,
+    IdeGetDebugState,
 }
 
 impl ToolCall {
@@ -151,6 +152,7 @@ impl ToolCall {
             ToolCall::IdeGetVcsStatus => "ide_get_vcs_status",
             ToolCall::IdeGetOpenBuffers => "ide_get_open_buffers",
             ToolCall::IdeGetBridgeInfo => "ide_get_bridge_info",
+            ToolCall::IdeGetDebugState => "ide_get_debug_state",
         }
     }
 
@@ -171,7 +173,8 @@ impl ToolCall {
             | ToolCall::IdeGetProblemsSummary { .. }
             | ToolCall::IdeGetVcsStatus
             | ToolCall::IdeGetOpenBuffers
-            | ToolCall::IdeGetBridgeInfo => Capability::ReadFile,
+            | ToolCall::IdeGetBridgeInfo
+            | ToolCall::IdeGetDebugState => Capability::ReadFile,
             ToolCall::WriteFile { .. } | ToolCall::EditFile { .. } => Capability::WriteFile,
             ToolCall::RunCommand { .. } => Capability::RunProcess,
             ToolCall::GitStatus | ToolCall::GitDiff { .. } => Capability::Git,
@@ -199,7 +202,8 @@ impl ToolCall {
             | ToolCall::IdeGetProblemsSummary { .. }
             | ToolCall::IdeGetVcsStatus
             | ToolCall::IdeGetOpenBuffers
-            | ToolCall::IdeGetBridgeInfo => RiskLevel::Low,
+            | ToolCall::IdeGetBridgeInfo
+            | ToolCall::IdeGetDebugState => RiskLevel::Low,
             ToolCall::RunCommand { program, args } => classify_command(program, args),
         }
     }
@@ -246,6 +250,7 @@ impl ToolCall {
             ToolCall::IdeGetVcsStatus => "ide vcs status".to_string(),
             ToolCall::IdeGetOpenBuffers => "ide open buffers".to_string(),
             ToolCall::IdeGetBridgeInfo => "ide bridge info".to_string(),
+            ToolCall::IdeGetDebugState => "ide debug state".to_string(),
         }
     }
 
@@ -523,6 +528,7 @@ impl ToolCall {
             "ide_get_vcs_status" => Ok(ToolCall::IdeGetVcsStatus),
             "ide_get_open_buffers" => Ok(ToolCall::IdeGetOpenBuffers),
             "ide_get_bridge_info" => Ok(ToolCall::IdeGetBridgeInfo),
+            "ide_get_debug_state" => Ok(ToolCall::IdeGetDebugState),
             other => anyhow::bail!("unknown tool '{other}'"),
         }
     }
@@ -981,6 +987,17 @@ impl ToolExecutor {
                 });
                 truncate_output(
                     &serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()),
+                    MAX_TOOL_OUTPUT_CHARS,
+                )
+            }
+            ToolCall::IdeGetDebugState => {
+                let snap = IdeIntelligenceSnapshot::load(&self.workspace.root);
+                let value = snap
+                    .debug
+                    .map(|d| serde_json::to_value(d).unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null);
+                truncate_output(
+                    &serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string()),
                     MAX_TOOL_OUTPUT_CHARS,
                 )
             }

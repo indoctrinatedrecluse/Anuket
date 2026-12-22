@@ -357,6 +357,8 @@ pub struct IdeIntelligenceSnapshot {
     pub vcs: VcsSnapshot,
     #[serde(default)]
     pub project: ProjectIntelligenceSummary,
+    #[serde(default)]
+    pub debug: Option<crate::dap::DapDebugState>,
 }
 
 impl IdeIntelligenceSnapshot {
@@ -420,6 +422,7 @@ impl IdeIntelligenceSnapshot {
             editor: self.editor.clone(),
             vcs: self.vcs.clone(),
             project: self.project.clone(),
+            debug: self.debug.clone(),
         }
     }
 
@@ -624,6 +627,14 @@ pub fn bridge_tool_schemas() -> Vec<Value> {
         json!({
             "name": "ide_get_bridge_info",
             "description": "Return honest metadata about the IDE-to-agent intelligence bridge: schema version, snapshot freshness, push event kinds, and exposed pull tool names.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "ide_get_debug_state",
+            "description": "Return normalized DAP debugger state (active/paused status, stop reason, threads, stack frames, variables, breakpoints) if a debug session is active.",
             "parameters": {
                 "type": "object",
                 "properties": {}
@@ -1029,7 +1040,7 @@ mod tests {
         let xml = snap.to_prompt_context(1024);
         assert!(xml.starts_with("<ide_intelligence>"));
         assert!(xml.ends_with("</ide_intelligence>"));
-        assert_eq!(bridge_tool_schemas().len(), 8);
+        assert_eq!(bridge_tool_schemas().len(), 9);
     }
 
     #[test]
