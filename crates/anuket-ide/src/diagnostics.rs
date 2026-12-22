@@ -870,7 +870,14 @@ pub fn external_diagnostics(
             }
             out
         }
-        "c" | "cpp" => clang_check(root, relative_path, language_id, text),
+        "c" | "cpp" => {
+            let mut out = clang_check(root, relative_path, language_id, text);
+            out.extend(clang_tidy_check(root, relative_path));
+            out
+        }
+        "pascal" => fpc_check(root, relative_path),
+        "fortran" => gfortran_check(root, relative_path),
+        "gleam" => gleam_check(root, relative_path),
         _ => Vec::new(),
     }
 }
@@ -1645,6 +1652,76 @@ pub fn parse_gleam_output(output: &str, relative_path: &str) -> Vec<Diagnostic> 
         }
     }
     out
+}
+
+fn fpc_check(root: &Path, relative_path: &str) -> Vec<Diagnostic> {
+    if find_executable("fpc").is_none() {
+        return Vec::new();
+    }
+    let abs = root.join(relative_path);
+    let Some(capture) = run_capture(
+        Some(root),
+        "fpc",
+        &["-Cn", "-v0ewn", &abs.to_string_lossy()],
+        None,
+        Duration::from_secs(10),
+    ) else {
+        return Vec::new();
+    };
+    let combined = format!("{}\n{}", capture.stdout, capture.stderr);
+    parse_fpc_output(&combined, relative_path)
+}
+
+fn gfortran_check(root: &Path, relative_path: &str) -> Vec<Diagnostic> {
+    if find_executable("gfortran").is_none() {
+        return Vec::new();
+    }
+    let abs = root.join(relative_path);
+    let Some(capture) = run_capture(
+        Some(root),
+        "gfortran",
+        &["-fsyntax-only", "-Wall", &abs.to_string_lossy()],
+        None,
+        Duration::from_secs(10),
+    ) else {
+        return Vec::new();
+    };
+    parse_gfortran_output(&capture.stderr, relative_path)
+}
+
+fn clang_tidy_check(root: &Path, relative_path: &str) -> Vec<Diagnostic> {
+    if find_executable("clang-tidy").is_none() {
+        return Vec::new();
+    }
+    let abs = root.join(relative_path);
+    let Some(capture) = run_capture(
+        Some(root),
+        "clang-tidy",
+        &["--quiet", &abs.to_string_lossy()],
+        None,
+        Duration::from_secs(12),
+    ) else {
+        return Vec::new();
+    };
+    let combined = format!("{}\n{}", capture.stdout, capture.stderr);
+    parse_clang_tidy_output(&combined, relative_path)
+}
+
+fn gleam_check(root: &Path, relative_path: &str) -> Vec<Diagnostic> {
+    if find_executable("gleam").is_none() {
+        return Vec::new();
+    }
+    let Some(capture) = run_capture(
+        Some(root),
+        "gleam",
+        &["check"],
+        None,
+        Duration::from_secs(15),
+    ) else {
+        return Vec::new();
+    };
+    let combined = format!("{}\n{}", capture.stdout, capture.stderr);
+    parse_gleam_output(&combined, relative_path)
 }
 
 #[cfg(test)]

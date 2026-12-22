@@ -626,4 +626,37 @@ mod tests {
         assert_eq!(spans[0][0].kind, HighlightKind::Heading);
         assert!(spans[1].iter().any(|s| s.kind == HighlightKind::String));
     }
+
+    #[test]
+    fn highlights_expanded_languages_comments_and_keywords() {
+        let cases: &[(&str, &str)] = &[
+            ("pascal", "(* block *)\nprogram Demo;\nbegin WriteLn('hi'); end."),
+            ("fortran", "! comment\nprogram main\nimplicit none\nend program main"),
+            ("cobol", "*> comment\nIDENTIFICATION DIVISION.\nDISPLAY \"hi\"."),
+            ("ada", "-- comment\nprocedure Main is\nbegin null; end Main;"),
+            ("gleam", "// comment\npub fn main() { \"hi\" }"),
+            ("mojo", "# comment\nfn compute(x: Int) -> Int:\n  return x"),
+            ("wgsl", "/* block */\n@vertex fn vs_main() -> vec4<f32> { return vec4(1.0); }"),
+            ("prisma", "// comment\nmodel User { id String }"),
+            ("nix", "/* block */\nlet x = \"hello\"; in x"),
+            ("elixir", "# comment\ndefmodule App do\n  def run, do: :ok\nend"),
+            ("haskell", "{- block -}\nmodule Main where"),
+            ("ocaml", "(* block *)\nlet x = 42 in x"),
+            ("fsharp", "(* block *)\nlet x = 42"),
+            ("zig", "// comment\npub fn main() void {}"),
+        ];
+        for (lang_id, sample) in cases {
+            let lang = language_by_id(lang_id).expect(lang_id);
+            let lines = highlight_text(lang, sample);
+            assert!(
+                lines[0].iter().any(|s| s.kind == HighlightKind::Comment),
+                "expected comment highlight on line 1 for '{lang_id}', got {:?}",
+                lines[0]
+            );
+            assert!(
+                lines.iter().flatten().any(|s| s.kind == HighlightKind::Keyword),
+                "expected keyword highlight for '{lang_id}', got {lines:?}"
+            );
+        }
+    }
 }
