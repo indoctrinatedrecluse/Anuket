@@ -36,7 +36,7 @@
     powershell -ExecutionPolicy Bypass -File scripts/update-package-manifests.ps1
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts/update-package-manifests.ps1 -ZipPath dist\anuket-v1.4.0-windows-x64-portable.zip
+    powershell -ExecutionPolicy Bypass -File scripts/update-package-manifests.ps1 -ZipPath dist\anuket-v1.5.0-windows-x64-portable.zip
 #>
 param(
     [string]$Version = "",

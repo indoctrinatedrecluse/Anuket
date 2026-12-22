@@ -5,6 +5,42 @@ All notable changes to Anuket are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-22
+
+Comprehensive extension engine, exhaustive language and framework support, real DAP debugger integration, and major IDE/Git/Models UI upgrades.
+
+### Added
+
+- **Extension Conflict Resolution & Toolchain Binding Engines (`anuket-ide::extensions`)**:
+  - `audit_conflicts()` detects file-pattern collisions, missing/disabled overrides, and circular `parser_owner` rule dependencies (DFS cycle detection, including self-cycles).
+  - `resolve_tool()`, `missing_tools_for()`, and `toolchain_report()` bind installed compilers/toolchains/SDKs to registered extensions.
+  - `reconcile(sdk, notifications)`, `report_extension_event()`, and `report_external_check_results()` route extension errors, warnings, and actions into `NotificationCenter` with `extensions.<id>` labels and `suggest_fix_hint()`.
+- **Expanded Language, Framework & SDK Coverage (`anuket-ide`)**:
+  - 9 additional languages (`pascal`, `fortran`, `cobol`, `ada`, `gleam`, `mojo`, `wgsl`, `prisma`, `nix`), 12 frontend/backend framework packs (`remix`, `nuxt`, `qwik`, `htmx`, `tailwind`, `phoenix`, `nestjs`, `aspnet`, `sinatra`, `litestar`, `hono`, `trpc`), and 8 SDK tool specs (`fpc`, `gfortran`, `gleam`, `nix`, `mix`, `prettier`, `clang-format`, `clang-tidy`).
+  - Real snippets with tab stops for 18 languages and 12 frameworks, 13 LSP launch commands, and 4 external compiler/linter parsers (`parse_fpc_output`, `parse_gfortran_output`, `parse_clang_tidy_output`, `parse_gleam_output`) wired into `external_diagnostics()`.
+- **Stdio DAP Debugger Client & Interactive Debug Panel (`anuket-ide::dap`, `anuket-tools`, `anuket-ui`)**:
+  - Real `Content-Length`-framed stdio DAP client (`DapClient`) and `ide_get_debug_state` bridge tool (now **22 native tools**).
+  - Interactive `IdePanel::Debug` (`DBG`) panel with real `PATH` adapter discovery (`lldb-dap`, `codelldb`, `debugpy`, `dlv dap`, `gdb`), Launch/Stop/Sync/Continue/Over/In/Out controls, clickable threads, call stack jump-to-line, variables, workspace breakpoints list, and clickable editor line-number gutter breakpoints.
+- **LSP Quick-Fix Actions (`anuket-ide::lsp`)**: real `textDocument/codeAction` parsing and dispatch (`LspCodeAction`, `LspManager::code_actions`).
+- **IDE, Git Studio, API Client & Models UI Extensions (`anuket-ui`)**:
+  - **Code Minimap** (64 proportional buckets colored by breakpoints/errors, active cursor, warnings/modified hunks, added hunks, and density).
+  - **Sticky Scroll** declaration header, clickable **Symbol Outline** card, inline **Hex Color Swatches**, live **Markdown Preview** and **CSV/TSV Table Explorer** toggles.
+  - **Inline Git HEAD Diff Gutters** (`Added`/`Modified`/`Deleted`), **Side-by-Side Git Diff Toggle** (`Unified`/`Split`), **Inline Git Blame Bar** (`git blame --porcelain`), and **Dependency / Manifest Diff Card** (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `requirements.txt`).
+  - **Collapsible JSON Tree Viewer** in API Client.
+  - **Search-and-Replace Preview Drawer** (live red/green before/after diff beneath each search match).
+  - **Extension Health & Conflict Dashboard**, **Live Intelligence Bridge Inspector**, **Prompt & Context Budget Visualizer**, **Provider Capability Badges**, and **Full Capability Matrix View** across BYOK presets and subscription CLIs.
+  - **Persisted Layout Preferences** (`.anuket/layout.json`) with live Activity drawer `−`/`+` controls.
+- **Advisory `cargo clippy` step** added to `.github/workflows/ci.yml`.
+
+### Hardened
+
+- Added empty-path and missing-root guards in `external_diagnostics()`.
+- Added highlight verification tests across 14 languages and self-cycle / notification labeling tests for the extension manager.
+
+### Changed
+
+- Workspace metadata, `Cargo.lock`, installer, packaging docs, README, and helper scripts bumped to `1.5.0`.
+
 ## [1.4.0] - 2026-12-20
 
 Worktree-scoped intelligence isolation in the parallel scheduler and 12 new built-in IDE, build-bridge, backend/infra, and agentic extensions.
@@ -182,6 +218,7 @@ First public release of Anuket — a local-first, unified agentic IDE written in
 
 - Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
 
+[1.5.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.5.0
 [1.4.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.4.0
 [1.3.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.1
 [1.3.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.0

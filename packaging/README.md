@@ -27,7 +27,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-portable.ps1
 
 # 2. Or regenerate the manifests for an existing zip
 powershell -ExecutionPolicy Bypass -File scripts\update-package-manifests.ps1 `
-    -ZipPath dist\anuket-v1.4.0-windows-x64-portable.zip
+    -ZipPath dist\anuket-v1.5.0-windows-x64-portable.zip
 ```
 
 Both scripts default to the `[workspace.package] version` in `Cargo.toml`. The
@@ -39,14 +39,14 @@ uploads the generated manifests alongside the zip and `SHA256SUMS.txt`.
 Scoop (manifest fetched straight from the release):
 
 ```powershell
-scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.4.0/anuket.json
+scoop install https://github.com/indoctrinatedrecluse/Anuket/releases/download/v1.5.0/anuket.json
 ```
 
 winget (from a local build's generated manifests, or the `*.yaml` assets
 downloaded from the release into one folder):
 
 ```powershell
-winget install --manifest packaging\winget\1.4.0
+winget install --manifest packaging\winget\1.5.0
 ```
 
 Both install the portable zip and expose `anuket` on `PATH`. Neither requires
