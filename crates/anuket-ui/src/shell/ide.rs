@@ -334,6 +334,8 @@ pub(crate) struct IdeState {
     /// Selected index into `ide_dap_available_adapters()`.
     pub(crate) dap_adapter_idx: usize,
     pub(crate) debug_scroll: ScrollHandle,
+    /// Cached real `git blame` line summary `(rel_path, line_1based, text)`.
+    pub(crate) blame_info: Option<(String, u32, String)>,
 }
 
 impl IdeState {
@@ -376,6 +378,7 @@ impl IdeState {
             dap_status: None,
             dap_adapter_idx: 0,
             debug_scroll: ScrollHandle::new(),
+            blame_info: None,
         }
     }
 }
@@ -3166,6 +3169,56 @@ impl Shell {
                 self.ide.dap_status = Some(format!("DAP {action} failed: {err}"));
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn ide_blame_active_line(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.ide.active_tab.and_then(|i| self.ide.tabs.get(i)) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let line = (tab.cursor_row + 1) as u32;
+        if self
+            .ide
+            .blame_info
+            .as_ref()
+            .is_some_and(|(p, l, _)| p == &path && *l == line)
+        {
+            self.ide.blame_info = None;
+            cx.notify();
+            return;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let range = format!("{line},{line}");
+        let info = match std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["blame", "-L", &range, "--porcelain", "--", &path])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut hash = String::new();
+                let mut author = String::new();
+                let mut summary = String::new();
+                for (idx, l) in text.lines().enumerate() {
+                    if idx == 0 {
+                        hash = l.split_whitespace().next().unwrap_or("").chars().take(7).collect();
+                    } else if let Some(v) = l.strip_prefix("author ") {
+                        author = v.to_string();
+                    } else if let Some(v) = l.strip_prefix("summary ") {
+                        summary = v.to_string();
+                    }
+                }
+                if hash.starts_with("0000000") || author == "Not Committed Yet" {
+                    "uncommitted change".to_string()
+                } else {
+                    format!("{hash} · {author} — {}", truncate(&summary, 36))
+                }
+            }
+            _ => "no blame data".to_string(),
+        };
+        self.ide.blame_info = Some((path, line, info));
         cx.notify();
     }
 }

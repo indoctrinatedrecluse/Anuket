@@ -734,6 +734,53 @@ impl Shell {
                         .whitespace_nowrap()
                         .child(hit.preview.clone()),
                 )
+                .when(!search.replace.is_empty() && !search.query.is_empty(), |el| {
+                    let preview_after = if search.case_sensitive {
+                        hit.preview.replace(&search.query, &search.replace)
+                    } else {
+                        let q_low = search.query.to_ascii_lowercase();
+                        let p_low = hit.preview.to_ascii_lowercase();
+                        if p_low.contains(&q_low) {
+                            let mut out = String::new();
+                            let mut rem = hit.preview.as_str();
+                            while let Some(pos) = rem.to_ascii_lowercase().find(&q_low) {
+                                out.push_str(&rem[..pos]);
+                                out.push_str(&search.replace);
+                                rem = &rem[pos + search.query.len()..];
+                            }
+                            out.push_str(rem);
+                            out
+                        } else {
+                            hit.preview.clone()
+                        }
+                    };
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .px_1()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(rgb(theme::BG_DEEP))
+                            .border_l_2()
+                            .border_color(rgb(theme::GREEN))
+                            .font_family(mono_font())
+                            .text_size(px(9.))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::RED))
+                                    .whitespace_nowrap()
+                                    .child(format!("- {}", truncate(&hit.preview, 44))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::GREEN))
+                                    .whitespace_nowrap()
+                                    .child(format!("+ {}", truncate(&preview_after, 44))),
+                            ),
+                    )
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.ide.search.selected = i;
                     this.ide_open_at(&path, line, col, cx);
@@ -3086,6 +3133,22 @@ impl Shell {
             if tab.doc.dirty {
                 left = left.child(div().text_color(rgb(theme::AMBER)).child("unsaved"));
             }
+            if let Some((b_path, b_line, b_text)) = &self.ide.blame_info {
+                if b_path == &tab.path && *b_line == (tab.cursor_row + 1) as u32 {
+                    left = left.child(
+                        div()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(rgb(theme::BG_CARD))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .font_family(mono_font())
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(truncate(b_text, 48)),
+                    );
+                }
+            }
         } else {
             left = left.child(
                 div()
@@ -3099,6 +3162,11 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap_1()
+            .child(btn("ide-ctx-blame", "Blame").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.ide_blame_active_line(cx);
+                },
+            )))
             .child(btn("ide-ctx-pin", "Pin").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.ide_pin_selection(cx);

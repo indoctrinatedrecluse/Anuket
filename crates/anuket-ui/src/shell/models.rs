@@ -505,6 +505,119 @@ impl Shell {
                     ),
             );
         }
+        // Capability Matrix comparison card across all BYOK + subscription CLIs.
+        let byok_total = self.model.byok_providers.len();
+        let byok_tools = self
+            .model
+            .byok_providers
+            .iter()
+            .filter(|o| o.tool_calling)
+            .count();
+        let sub_total = self.model.subscriptions.len();
+        let mut matrix = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(theme::BG_DEEP))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SOFT))
+                            .child("Capability Matrix"),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!("{byok_tools}/{byok_total} tools · {sub_total} CLI")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .font_family(mono_font())
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("integration")
+                    .child("str  tls  brg"),
+            );
+        for opt in self.model.byok_providers.iter().take(12) {
+            let tls_mark = if opt.tool_calling { "●" } else { "·" };
+            let tls_col = if opt.tool_calling {
+                theme::GREEN
+            } else {
+                theme::TEXT_DIM
+            };
+            let brg_mark = if opt.tool_calling { "pull" } else { "ctx" };
+            matrix = matrix.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .font_family(mono_font())
+                    .text_size(px(9.))
+                    .child(
+                        div()
+                            .text_color(rgb(if opt.active {
+                                theme::PURPLE
+                            } else {
+                                theme::TEXT_MUTED
+                            }))
+                            .child(truncate(&opt.id, 18)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().text_color(rgb(theme::GREEN)).child("●"))
+                            .child(div().text_color(rgb(tls_col)).child(tls_mark))
+                            .child(div().text_color(rgb(theme::CYAN)).child(brg_mark)),
+                    ),
+            );
+        }
+        for sub in &self.model.subscriptions {
+            matrix = matrix.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .font_family(mono_font())
+                    .text_size(px(9.))
+                    .child(
+                        div()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(truncate(&sub.id, 18)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(div().text_color(rgb(theme::GREEN)).child("●"))
+                            .child(div().text_color(rgb(theme::AMBER)).child("cli"))
+                            .child(div().text_color(rgb(theme::CYAN)).child("ctx")),
+                    ),
+            );
+        }
+        body = body.child(matrix);
+
         body = body.child(
             div()
                 .flex()

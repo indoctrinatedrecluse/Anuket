@@ -946,22 +946,69 @@ impl Shell {
                     .text_color(rgb(theme::TEXT_MUTED))
                     .child(hint.to_string()),
             );
-        } else if split_active {
-            lines = lines.child(render_git_split_diff(text));
         } else {
-            let total = text.lines().count();
-            for (idx, line) in text.lines().take(1400).enumerate() {
-                lines = lines.child(diff_line_row(idx + 1, line));
+            let dep_changes = parse_dependency_diff_entries(text);
+            if !dep_changes.is_empty() {
+                let mut dep_card = div()
+                    .mx_3()
+                    .my_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(theme::BG_DEEP))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::CYAN))
+                                    .child("DEPENDENCY DIFF"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child(format!("{} change(s)", dep_changes.len())),
+                            ),
+                    );
+                for (added, entry) in dep_changes.iter().take(24) {
+                    dep_card = dep_card.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(if *added { theme::GREEN } else { theme::RED }))
+                            .child(format!("{} {}", if *added { "+" } else { "-" }, truncate(entry, 68))),
+                    );
+                }
+                lines = lines.child(dep_card);
             }
-            if total > 1400 {
-                lines = lines.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .child(format!("… {} more lines truncated", total - 1400)),
-                );
+            if split_active {
+                lines = lines.child(render_git_split_diff(text));
+            } else {
+                let total = text.lines().count();
+                for (idx, line) in text.lines().take(1400).enumerate() {
+                    lines = lines.child(diff_line_row(idx + 1, line));
+                }
+                if total > 1400 {
+                    lines = lines.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!("… {} more lines truncated", total - 1400)),
+                    );
+                }
             }
         }
         div()
@@ -3609,6 +3656,46 @@ fn diff_line_row(number: usize, line: &str) -> Div {
 }
 
 /// Real side-by-side aligned diff viewer built directly from unified diff hunks.
+/// Extract real dependency changes from unified diffs touching manifest files.
+fn parse_dependency_diff_entries(diff_text: &str) -> Vec<(bool, String)> {
+    let mut in_manifest = false;
+    let mut out = Vec::new();
+    for line in diff_text.lines() {
+        if let Some(hdr) = line.strip_prefix("diff --git ") {
+            let low = hdr.to_ascii_lowercase();
+            in_manifest = low.contains("cargo.toml")
+                || low.contains("package.json")
+                || low.contains("pyproject.toml")
+                || low.contains("go.mod")
+                || low.contains("requirements.txt");
+            continue;
+        }
+        if !in_manifest || line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+            continue;
+        }
+        let (is_add, body) = if let Some(b) = line.strip_prefix('+') {
+            (true, b.trim())
+        } else if let Some(b) = line.strip_prefix('-') {
+            (false, b.trim())
+        } else {
+            continue;
+        };
+        if body.is_empty()
+            || body.starts_with('#')
+            || body.starts_with('[')
+            || body == "{"
+            || body == "}"
+            || body == "],"
+        {
+            continue;
+        }
+        if body.contains('=') || body.contains(':') || body.contains(' ') {
+            out.push((is_add, body.to_string()));
+        }
+    }
+    out
+}
+
 fn render_git_split_diff(text: &str) -> Div {
     let mut rows = div().flex().flex_col().w_full();
     let mut old_ln: usize = 1;
