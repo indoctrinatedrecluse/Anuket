@@ -115,6 +115,14 @@ pub static TOOL_SPECS: &[ToolSpec] = &[
     tool!("terraform", "Terraform", ToolKind::Cloud, "hcl", &["terraform"], &["version"]),
     tool!("solc", "Solc", ToolKind::Compiler, "solidity", &["solc"], &["--version"]),
     tool!("protoc", "Protobuf compiler", ToolKind::Compiler, "protobuf", &["protoc"], &["--version"]),
+    tool!("fpc", "Free Pascal compiler", ToolKind::Compiler, "pascal", &["fpc"], &["-iV"]),
+    tool!("gfortran", "GNU Fortran", ToolKind::Compiler, "fortran", &["gfortran"], &["--version"]),
+    tool!("gleam", "Gleam", ToolKind::Compiler, "gleam", &["gleam"], &["--version"]),
+    tool!("nix", "Nix", ToolKind::PackageManager, "nix", &["nix"], &["--version"]),
+    tool!("mix", "Mix (Elixir)", ToolKind::PackageManager, "elixir", &["mix"], &["--version"]),
+    tool!("prettier", "Prettier", ToolKind::Formatter, "javascript", &["prettier"], &["--version"]),
+    tool!("clang-format", "Clang-Format", ToolKind::Formatter, "cpp", &["clang-format"], &["--version"]),
+    tool!("clang-tidy", "Clang-Tidy", ToolKind::Linter, "cpp", &["clang-tidy"], &["--version"]),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
