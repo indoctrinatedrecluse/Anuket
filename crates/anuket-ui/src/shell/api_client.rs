@@ -123,6 +123,8 @@ pub(crate) struct ApiState {
     pub(crate) sidebar_scroll: ScrollHandle,
     pub(crate) editor_scroll: ScrollHandle,
     pub(crate) env_scroll: ScrollHandle,
+    pub(crate) json_tree_mode: bool,
+    pub(crate) json_collapsed: std::collections::HashSet<String>,
 }
 
 impl ApiState {
@@ -150,6 +152,8 @@ impl ApiState {
             sidebar_scroll: ScrollHandle::new(),
             editor_scroll: ScrollHandle::new(),
             env_scroll: ScrollHandle::new(),
+            json_tree_mode: false,
+            json_collapsed: std::collections::HashSet::new(),
         }
     }
 }

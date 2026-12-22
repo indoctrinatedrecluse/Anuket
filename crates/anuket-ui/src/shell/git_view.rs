@@ -902,8 +902,24 @@ impl Shell {
                     .text_color(rgb(theme::TEXT_SOFT))
                     .child(truncate(title, 70)),
             );
+        let split_active = self.git.split_diff;
+        let mut header_actions = div().flex().flex_row().flex_none().items_center().gap_1().child(
+            button(
+                format!("{scroll_id}-mode"),
+                if split_active { "Split" } else { "Unified" },
+                if split_active {
+                    BtnTone::Primary
+                } else {
+                    BtnTone::Ghost
+                },
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.git.split_diff = !this.git.split_diff;
+                cx.notify();
+            })),
+        );
         if let Some(path) = open_path {
-            header = header.child(
+            header_actions = header_actions.child(
                 button(format!("{scroll_id}-open"), "Open in IDE", BtnTone::Soft).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if this.model.active != Surface::Ide {
@@ -914,6 +930,7 @@ impl Shell {
                 ),
             );
         }
+        header = header.child(header_actions);
         let mut lines = div().flex().flex_col().py_2();
         if text.trim().is_empty() {
             let hint = if empty_hint.trim().is_empty() {
@@ -929,6 +946,8 @@ impl Shell {
                     .text_color(rgb(theme::TEXT_MUTED))
                     .child(hint.to_string()),
             );
+        } else if split_active {
+            lines = lines.child(render_git_split_diff(text));
         } else {
             let total = text.lines().count();
             for (idx, line) in text.lines().take(1400).enumerate() {
@@ -3587,4 +3606,248 @@ fn diff_line_row(number: usize, line: &str) -> Div {
                 .text_color(rgb(diff_line_color(line)))
                 .child(line.to_string()),
         )
+}
+
+/// Real side-by-side aligned diff viewer built directly from unified diff hunks.
+fn render_git_split_diff(text: &str) -> Div {
+    let mut rows = div().flex().flex_col().w_full();
+    let mut old_ln: usize = 1;
+    let mut new_ln: usize = 1;
+    let mut removed: Vec<(usize, &str)> = Vec::new();
+    let mut added: Vec<(usize, &str)> = Vec::new();
+    let mut emitted = 0usize;
+
+    let flush_pending = |rows: &mut Div,
+                         removed: &mut Vec<(usize, &str)>,
+                         added: &mut Vec<(usize, &str)>,
+                         emitted: &mut usize| {
+        let count = removed.len().max(added.len());
+        for i in 0..count {
+            if *emitted >= 1200 {
+                break;
+            }
+            let left = removed.get(i).copied();
+            let right = added.get(i).copied();
+            let l_bg = if left.is_some() { 0x2b171b } else { theme::BG_DEEP };
+            let r_bg = if right.is_some() { 0x13271e } else { theme::BG_DEEP };
+            let l_cell = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .bg(rgb(l_bg))
+                .px_2()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(30.))
+                        .flex_none()
+                        .text_right()
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(left.map(|(n, _)| n.to_string()).unwrap_or_default()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_color(rgb(if left.is_some() { theme::RED } else { theme::TEXT_DIM }))
+                        .child(left.map(|(_, s)| format!("-{s}")).unwrap_or_default()),
+                );
+            let r_cell = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .bg(rgb(r_bg))
+                .border_l_1()
+                .border_color(rgb(theme::BORDER_SOFT))
+                .px_2()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(30.))
+                        .flex_none()
+                        .text_right()
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(right.map(|(n, _)| n.to_string()).unwrap_or_default()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_color(rgb(if right.is_some() { theme::GREEN } else { theme::TEXT_DIM }))
+                        .child(right.map(|(_, s)| format!("+{s}")).unwrap_or_default()),
+                );
+            *rows = std::mem::replace(rows, div()).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .min_w_0()
+                    .child(l_cell)
+                    .child(r_cell),
+            );
+            *emitted += 1;
+        }
+        removed.clear();
+        added.clear();
+    };
+
+    for line in text.lines() {
+        if emitted >= 1200 {
+            break;
+        }
+        if line.starts_with("diff --git")
+            || line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
+            rows = rows.child(
+                div()
+                    .px_3()
+                    .py(px(2.))
+                    .bg(rgb(theme::BG_PANEL))
+                    .font_family(mono_font())
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(line.to_string()),
+            );
+            emitted += 1;
+            continue;
+        }
+        if line.starts_with("@@") {
+            flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
+            if let Some(inner) = line.strip_prefix("@@").and_then(|s| s.split("@@").next()) {
+                let mut parts = inner.split_whitespace();
+                if let Some(o) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                    if let Ok(n) = o.split(',').next().unwrap_or("1").parse::<usize>() {
+                        old_ln = n;
+                    }
+                }
+                if let Some(nw) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                    if let Ok(n) = nw.split(',').next().unwrap_or("1").parse::<usize>() {
+                        new_ln = n;
+                    }
+                }
+            }
+            rows = rows.child(
+                div()
+                    .px_3()
+                    .py(px(2.))
+                    .bg(rgb(theme::BLUE_SOFT))
+                    .font_family(mono_font())
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::BLUE))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(line.to_string()),
+            );
+            emitted += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            removed.push((old_ln, rest));
+            old_ln += 1;
+        } else if let Some(rest) = line.strip_prefix('+') {
+            added.push((new_ln, rest));
+            new_ln += 1;
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
+            let l_cell = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .px_2()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(30.))
+                        .flex_none()
+                        .text_right()
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(old_ln.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(rest.to_string()),
+                );
+            let r_cell = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(rgb(theme::BORDER_SOFT))
+                .px_2()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(30.))
+                        .flex_none()
+                        .text_right()
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(new_ln.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(rest.to_string()),
+                );
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .w_full()
+                    .min_w_0()
+                    .child(l_cell)
+                    .child(r_cell),
+            );
+            old_ln += 1;
+            new_ln += 1;
+            emitted += 1;
+        }
+    }
+    flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
+    rows
 }

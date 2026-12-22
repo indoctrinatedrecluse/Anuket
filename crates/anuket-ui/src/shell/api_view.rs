@@ -1131,6 +1131,21 @@ impl Shell {
             .child(header_left);
         if response.is_some() {
             let mut tabs = div().flex().flex_row().items_center().gap_1();
+            if response.map(|r| r.body_is_json).unwrap_or(false) && self.api.resp_tab == ApiRespTab::Body {
+                let tree_on = self.api.json_tree_mode;
+                tabs = tabs.child(
+                    chip(
+                        "api-resp-json-tree",
+                        if tree_on { "▾ Tree" } else { "▸ Tree" },
+                        tree_on,
+                        theme::GREEN,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.api.json_tree_mode = !this.api.json_tree_mode;
+                        cx.notify();
+                    })),
+                );
+            }
             for tab in ApiRespTab::ALL {
                 tabs = tabs.child(
                     chip(
@@ -1207,6 +1222,30 @@ impl Shell {
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .child("Empty response body."),
                             );
+                        } else if resp.body_is_json && self.api.json_tree_mode {
+                            match serde_json::from_str::<serde_json::Value>(&resp.body) {
+                                Ok(parsed) => {
+                                    let mut node_budget = 400usize;
+                                    let mut tree_rows = div().flex().flex_col().py_2();
+                                    render_json_node(
+                                        &mut tree_rows,
+                                        "$",
+                                        None,
+                                        &parsed,
+                                        0,
+                                        &self.api.json_collapsed,
+                                        &mut node_budget,
+                                        cx,
+                                    );
+                                    content = content.child(tree_rows);
+                                }
+                                Err(_) => {
+                                    for (idx, line) in text.lines().take(1600).enumerate() {
+                                        content = content
+                                            .child(api_body_line(idx + 1, line, resp.body_is_json));
+                                    }
+                                }
+                            }
                         } else {
                             let total = text.lines().count();
                             for (idx, line) in text.lines().take(1600).enumerate() {
@@ -1619,5 +1658,252 @@ impl Shell {
                     .track_scroll(&self.api.env_scroll)
                     .child(content),
             )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_json_node(
+    out: &mut Div,
+    path: &str,
+    key: Option<&str>,
+    value: &serde_json::Value,
+    depth: usize,
+    collapsed: &std::collections::HashSet<String>,
+    budget: &mut usize,
+    cx: &mut Context<Shell>,
+) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let indent = px((depth as f32) * 14.0 + 10.0);
+    let key_prefix = |row: Div| -> Div {
+        match key {
+            Some(k) => row
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::CYAN))
+                        .child(format!("\"{k}\"")),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(": "),
+                ),
+            None => row,
+        }
+    };
+    let key_prefix_stateful = |row: gpui::Stateful<Div>| -> gpui::Stateful<Div> {
+        match key {
+            Some(k) => row
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::CYAN))
+                        .child(format!("\"{k}\"")),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(": "),
+                ),
+            None => row,
+        }
+    };
+
+    match value {
+        serde_json::Value::Object(map) => {
+            let is_collapsed = collapsed.contains(path);
+            let path_owned = path.to_string();
+            let toggle = if is_collapsed { "▸" } else { "▾" };
+            let summary = if is_collapsed {
+                format!("{{ {} keys }}", map.len())
+            } else {
+                format!("{{}} ({})", map.len())
+            };
+            let row = key_prefix_stateful(
+                div()
+                    .id(format!("json-node-{path}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pl(indent)
+                    .pr_2()
+                    .py(px(1.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.api.json_collapsed.remove(&path_owned) {
+                            this.api.json_collapsed.insert(path_owned.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(toggle),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(summary),
+            );
+            *out = std::mem::replace(out, div()).child(row);
+            if !is_collapsed {
+                for (k, v) in map {
+                    let child_path = format!("{path}.{k}");
+                    render_json_node(out, &child_path, Some(k), v, depth + 1, collapsed, budget, cx);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let is_collapsed = collapsed.contains(path);
+            let path_owned = path.to_string();
+            let toggle = if is_collapsed { "▸" } else { "▾" };
+            let summary = if is_collapsed {
+                format!("[ {} items ]", items.len())
+            } else {
+                format!("[] ({})", items.len())
+            };
+            let row = key_prefix_stateful(
+                div()
+                    .id(format!("json-node-{path}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pl(indent)
+                    .pr_2()
+                    .py(px(1.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.api.json_collapsed.remove(&path_owned) {
+                            this.api.json_collapsed.insert(path_owned.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(toggle),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(summary),
+            );
+            *out = std::mem::replace(out, div()).child(row);
+            if !is_collapsed {
+                for (idx, v) in items.iter().enumerate() {
+                    let child_path = format!("{path}[{idx}]");
+                    let idx_label = idx.to_string();
+                    render_json_node(
+                        out,
+                        &child_path,
+                        Some(&idx_label),
+                        v,
+                        depth + 1,
+                        collapsed,
+                        budget,
+                        cx,
+                    );
+                }
+            }
+        }
+        serde_json::Value::String(s) => {
+            let row = key_prefix(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pl(indent + px(12.))
+                    .pr_2()
+                    .py(px(1.)),
+            )
+            .child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::GREEN))
+                    .child(format!("\"{}\"", truncate(s, 120))),
+            );
+            *out = std::mem::replace(out, div()).child(row);
+        }
+        serde_json::Value::Number(n) => {
+            let row = key_prefix(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pl(indent + px(12.))
+                    .pr_2()
+                    .py(px(1.)),
+            )
+            .child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::AMBER))
+                    .child(n.to_string()),
+            );
+            *out = std::mem::replace(out, div()).child(row);
+        }
+        serde_json::Value::Bool(b) => {
+            let row = key_prefix(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pl(indent + px(12.))
+                    .pr_2()
+                    .py(px(1.)),
+            )
+            .child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::PURPLE))
+                    .child(b.to_string()),
+            );
+            *out = std::mem::replace(out, div()).child(row);
+        }
+        serde_json::Value::Null => {
+            let row = key_prefix(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .pl(indent + px(12.))
+                    .pr_2()
+                    .py(px(1.)),
+            )
+            .child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("null"),
+            );
+            *out = std::mem::replace(out, div()).child(row);
+        }
     }
 }
