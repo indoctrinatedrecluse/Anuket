@@ -44,7 +44,9 @@ pub use dap::{
 };
 pub use diagnostics::{Diagnostic, DiagnosticFix, DiagnosticSeverity, TextEdit};
 pub use extensions::{
-    ConflictNote, ExtensionDef, ExtensionKind, ExtensionManager, FileResolution,
+    ConflictAudit, ConflictNote, ExtensionDef, ExtensionKind, ExtensionManager,
+    ExtensionToolchainReport, FileResolution, OverrideIssue, OverrideIssueKind, PatternCollision,
+    ReconcileReport,
 };
 pub use highlight::{HighlightKind, LexState, Span};
 pub use languages::{DetectedFramework, LanguageDef, LexerKind};

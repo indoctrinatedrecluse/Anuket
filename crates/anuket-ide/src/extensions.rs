@@ -1408,6 +1408,353 @@ fn pattern_specificity(pattern: &str) -> usize {
     literal + bonus
 }
 
+// ---------------------------------------------------------------------------
+// Subsidiary Engines: Conflict Resolution + Toolchain Binding + Notifications
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideIssueKind {
+    MissingTarget,
+    DisabledTarget,
+    CircularRule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverrideIssue {
+    pub key: String,
+    pub target: String,
+    pub kind: OverrideIssueKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternCollision {
+    pub pattern: String,
+    pub claimants: Vec<String>,
+    pub winner: String,
+    pub reason: String,
+}
+
+/// Output of the conflict-resolution engine across all enabled extensions,
+/// overrides, and `parser_owner` delegation chains.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConflictAudit {
+    pub collisions: Vec<PatternCollision>,
+    pub override_issues: Vec<OverrideIssue>,
+}
+
+impl ConflictAudit {
+    pub fn is_clean(&self) -> bool {
+        self.collisions.is_empty() && self.override_issues.is_empty()
+    }
+}
+
+/// Installed vs. missing compiler/SDK bindings for one registered extension.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionToolchainReport {
+    pub extension_id: String,
+    pub extension_name: String,
+    pub available: Vec<crate::sdk::DetectedToolchain>,
+    pub missing: Vec<String>,
+}
+
+/// Combined outcome of running both subsidiary engines and routing actionable
+/// alerts into [`crate::notifications::NotificationCenter`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReconcileReport {
+    pub conflicts: ConflictAudit,
+    pub toolchains: Vec<ExtensionToolchainReport>,
+    pub notifications_emitted: usize,
+}
+
+impl ExtensionManager {
+    /// Audit all enabled extensions for:
+    /// 1. Glob/parser pattern collisions (with deterministic winner selection).
+    /// 2. Overrides targeting missing or disabled extensions.
+    /// 3. Circular `parser_owner` delegation rules (`A -> B -> A`).
+    pub fn audit_conflicts(&self) -> ConflictAudit {
+        let mut by_pattern: BTreeMap<String, Vec<&ExtensionDef>> = BTreeMap::new();
+        let by_id: std::collections::HashMap<&str, &ExtensionDef> = self
+            .defs
+            .iter()
+            .map(|def| (def.id.as_str(), def))
+            .collect();
+
+        for def in &self.defs {
+            if !self.is_enabled(&def.id) {
+                continue;
+            }
+            for pat in &def.patterns {
+                let norm = pat.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    by_pattern.entry(norm).or_default().push(def);
+                }
+            }
+        }
+
+        let mut collisions = Vec::new();
+        for (pattern, mut claimants) in by_pattern {
+            if claimants.len() < 2 {
+                continue;
+            }
+            // Only flag real parser/language overlap (not identical language overlays).
+            let distinct_owners: HashSet<&str> = claimants
+                .iter()
+                .map(|d| d.parser_owner.as_deref().unwrap_or(d.id.as_str()))
+                .collect();
+            if distinct_owners.len() < 2 {
+                continue;
+            }
+            claimants.sort_by(|a, b| {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let (winner, reason) = if let Some(override_id) = self.overrides.get(&pattern) {
+                if by_id.contains_key(override_id.as_str()) && self.is_enabled(override_id) {
+                    (override_id.clone(), "explicit override".to_string())
+                } else {
+                    (
+                        claimants[0].id.clone(),
+                        format!(
+                            "priority {} (override '{}' invalid or disabled)",
+                            claimants[0].priority, override_id
+                        ),
+                    )
+                }
+            } else {
+                (
+                    claimants[0].id.clone(),
+                    format!("highest priority ({})", claimants[0].priority),
+                )
+            };
+            collisions.push(PatternCollision {
+                pattern,
+                claimants: claimants.iter().map(|d| d.id.clone()).collect(),
+                winner,
+                reason,
+            });
+        }
+
+        let mut override_issues = Vec::new();
+        for (key, target) in &self.overrides {
+            if !by_id.contains_key(target.as_str()) {
+                override_issues.push(OverrideIssue {
+                    key: key.clone(),
+                    target: target.clone(),
+                    kind: OverrideIssueKind::MissingTarget,
+                    detail: format!(
+                        "Override for '{key}' points to missing extension '{target}'."
+                    ),
+                });
+            } else if !self.is_enabled(target) {
+                override_issues.push(OverrideIssue {
+                    key: key.clone(),
+                    target: target.clone(),
+                    kind: OverrideIssueKind::DisabledTarget,
+                    detail: format!(
+                        "Override for '{key}' points to disabled extension '{target}'."
+                    ),
+                });
+            }
+        }
+
+        // Detect circular `parser_owner` delegation rules via DFS.
+        let mut reported_cycles: HashSet<String> = HashSet::new();
+        for def in &self.defs {
+            if def.parser_owner.is_none() {
+                continue;
+            }
+            let mut visited: Vec<&str> = Vec::new();
+            let mut current = def.id.as_str();
+            while let Some(owner) = by_id
+                .get(current)
+                .and_then(|d| d.parser_owner.as_deref())
+            {
+                visited.push(current);
+                if let Some(start_idx) = visited.iter().position(|id| *id == owner) {
+                    let mut cycle_ids: Vec<&str> = visited[start_idx..].to_vec();
+                    let chain = format!("{} -> {owner}", cycle_ids.join(" -> "));
+                    cycle_ids.sort_unstable();
+                    let sig = cycle_ids.join("|");
+                    if reported_cycles.insert(sig) {
+                        override_issues.push(OverrideIssue {
+                            key: def.id.clone(),
+                            target: owner.to_string(),
+                            kind: OverrideIssueKind::CircularRule,
+                            detail: format!("Circular parser_owner rule detected: {chain}"),
+                        });
+                    }
+                    break;
+                }
+                if visited.len() > self.defs.len() {
+                    break;
+                }
+                current = owner;
+            }
+        }
+
+        ConflictAudit {
+            collisions,
+            override_issues,
+        }
+    }
+
+    /// Resolve a specific detected compiler/toolchain/SDK for `ext_id`.
+    pub fn resolve_tool(
+        &self,
+        ext_id: &str,
+        tool_id: &str,
+        sdk: &crate::sdk::SdkSnapshot,
+    ) -> Option<crate::sdk::DetectedToolchain> {
+        let def = self.defs.iter().find(|d| d.id == ext_id)?;
+        let allowed = def
+            .requires_tools
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(tool_id))
+            || def.requires_tools.is_empty();
+        if !allowed {
+            return None;
+        }
+        sdk.toolchains
+            .iter()
+            .find(|tc| tc.id.eq_ignore_ascii_case(tool_id))
+            .cloned()
+    }
+
+    /// Return tool IDs required by `ext_id` that are missing from `sdk`.
+    pub fn missing_tools_for(&self, ext_id: &str, sdk: &crate::sdk::SdkSnapshot) -> Vec<String> {
+        let Some(def) = self.defs.iter().find(|d| d.id == ext_id) else {
+            return Vec::new();
+        };
+        def.requires_tools
+            .iter()
+            .filter(|req| !sdk.toolchains.iter().any(|tc| tc.id.eq_ignore_ascii_case(req)))
+            .cloned()
+            .collect()
+    }
+
+    /// Correlate every enabled extension with installed vs. missing toolchains
+    /// detected by [`crate::sdk::SdkSnapshot`].
+    pub fn toolchain_report(
+        &self,
+        sdk: &crate::sdk::SdkSnapshot,
+    ) -> Vec<ExtensionToolchainReport> {
+        self.defs
+            .iter()
+            .filter(|def| self.is_enabled(&def.id) && !def.requires_tools.is_empty())
+            .map(|def| {
+                let mut available = Vec::new();
+                let mut missing = Vec::new();
+                for req in &def.requires_tools {
+                    if let Some(found) = sdk
+                        .toolchains
+                        .iter()
+                        .find(|tc| tc.id.eq_ignore_ascii_case(req))
+                    {
+                        available.push(found.clone());
+                    } else {
+                        missing.push(req.clone());
+                    }
+                }
+                ExtensionToolchainReport {
+                    extension_id: def.id.clone(),
+                    extension_name: def.name.clone(),
+                    available,
+                    missing,
+                }
+            })
+            .collect()
+    }
+
+    /// Run both subsidiary engines (conflict resolution + toolchain detection)
+    /// and emit deduped alerts into `notifications`.
+    pub fn reconcile(
+        &self,
+        sdk: &crate::sdk::SdkSnapshot,
+        notifications: &mut crate::notifications::NotificationCenter,
+    ) -> ReconcileReport {
+        use crate::notifications::{
+            ActionKind, NotificationCategory, NotificationDraft, NotificationLevel,
+        };
+
+        let conflicts = self.audit_conflicts();
+        let toolchains = self.toolchain_report(sdk);
+        let mut emitted = 0usize;
+
+        for issue in &conflicts.override_issues {
+            let title = match issue.kind {
+                OverrideIssueKind::CircularRule => "Circular extension rule",
+                OverrideIssueKind::MissingTarget => "Missing override target",
+                OverrideIssueKind::DisabledTarget => "Disabled override target",
+            };
+            notifications.push(
+                NotificationDraft::new(
+                    NotificationLevel::Error,
+                    NotificationCategory::Extension,
+                    title,
+                )
+                .body(issue.detail.clone())
+                .source("extensions.conflict-engine")
+                .dedupe(&format!("ext-override-{}-{:?}", issue.key, issue.kind))
+                .action(ActionKind::OpenSurface, "Open Extensions", "extensions"),
+            );
+            emitted += 1;
+        }
+
+        for collision in &conflicts.collisions {
+            let body = format!(
+                "{} claimed by [{}] → resolved to '{}' ({})",
+                collision.pattern,
+                collision.claimants.join(", "),
+                collision.winner,
+                collision.reason
+            );
+            notifications.push(
+                NotificationDraft::new(
+                    NotificationLevel::Warning,
+                    NotificationCategory::Extension,
+                    &format!("Parser conflict: {}", collision.pattern),
+                )
+                .body(body)
+                .source("extensions.conflict-engine")
+                .dedupe(&format!("ext-collision-{}", collision.pattern))
+                .action(ActionKind::OpenSurface, "Review Conflicts", "extensions"),
+            );
+            emitted += 1;
+        }
+
+        for tc in &toolchains {
+            if !tc.missing.is_empty() {
+                let body = format!(
+                    "{} requires missing tool(s): {}",
+                    tc.extension_name,
+                    tc.missing.join(", ")
+                );
+                notifications.push(
+                    NotificationDraft::new(
+                        NotificationLevel::Warning,
+                        NotificationCategory::Sdk,
+                        &format!("Missing toolchain · {}", tc.extension_name),
+                    )
+                    .body(body)
+                    .source("extensions.sdk-engine")
+                    .dedupe(&format!("ext-sdk-missing-{}", tc.extension_id))
+                    .action(ActionKind::OpenSurface, "Open SDK Panel", "sdk"),
+                );
+                emitted += 1;
+            }
+        }
+
+        ReconcileReport {
+            conflicts,
+            toolchains,
+            notifications_emitted: emitted,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1531,6 +1878,70 @@ mod tests {
         let mut reloaded = reloaded;
         assert!(reloaded.uninstall("acme.lang.toy"));
         assert!(!reloaded.uninstall("anuket.lang.rust"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_detects_collisions_cycles_missing_sdks_and_notifies() {
+        let root = std::env::temp_dir().join(format!("anuket-ext-reconcile-{}", uuid::Uuid::new_v4()));
+        let mut mgr = ExtensionManager::load(&root);
+        let ext_a = ExtensionDef {
+            id: "test.parser.a".into(),
+            name: "Parser A".into(),
+            description: "First parser".into(),
+            publisher: "test".into(),
+            kind: ExtensionKind::Language,
+            languages: vec!["langa".into()],
+            patterns: vec!["*.xyz".into()],
+            frameworks: Vec::new(),
+            capabilities: vec!["syntax".into()],
+            requires_tools: vec!["custom-compiler".into()],
+            priority: 10,
+            parser_owner: Some("test.parser.b".into()),
+            builtin: false,
+            enabled_by_default: true,
+        };
+        let ext_b = ExtensionDef {
+            id: "test.parser.b".into(),
+            name: "Parser B".into(),
+            description: "Second parser".into(),
+            publisher: "test".into(),
+            kind: ExtensionKind::Language,
+            languages: vec!["langb".into()],
+            patterns: vec!["*.xyz".into()],
+            frameworks: Vec::new(),
+            capabilities: vec!["syntax".into()],
+            requires_tools: Vec::new(),
+            priority: 20,
+            parser_owner: Some("test.parser.a".into()),
+            builtin: false,
+            enabled_by_default: true,
+        };
+        mgr.install_custom(ext_a).unwrap();
+        mgr.install_custom(ext_b).unwrap();
+
+        let sdk = crate::sdk::SdkSnapshot::default();
+        let mut notifications = crate::notifications::NotificationCenter::load(&root);
+        let report = mgr.reconcile(&sdk, &mut notifications);
+
+        let collision = report
+            .conflicts
+            .collisions
+            .iter()
+            .find(|c| c.pattern == "*.xyz")
+            .expect("expected *.xyz collision");
+        assert_eq!(collision.winner, "test.parser.b");
+        assert!(report
+            .conflicts
+            .override_issues
+            .iter()
+            .any(|i| i.kind == OverrideIssueKind::CircularRule));
+        assert_eq!(
+            mgr.missing_tools_for("test.parser.a", &sdk),
+            vec!["custom-compiler".to_string()]
+        );
+        assert!(report.notifications_emitted >= 3);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
