@@ -290,6 +290,113 @@ static SNIPPETS: &[SnippetDef] = &[
     // -------------------------------------------------------------- Markdown
     s!("fence", "Code fence", "markdown", "", "```${1:rust}\n${0}\n```"),
     s!("table", "Markdown table", "markdown", "", "| ${1:Column} | ${2:Value} |\n| --- | --- |\n| ${0} | |"),
+    // ---------------------------------------------------------------- Pascal
+    s!("program", "Pascal program", "pascal", "", "program ${1:Main};\nbegin\n    ${0:WriteLn('Hello');}\nend."),
+    s!("unit", "Pascal unit", "pascal", "", "unit ${1:MyUnit};\n\ninterface\n\n${2}\n\nimplementation\n\n${0}\n\nend."),
+    s!("procedure", "Pascal procedure", "pascal", "", "procedure ${1:DoWork}(${2:X: Integer});\nbegin\n    ${0}\nend;"),
+    s!("function", "Pascal function", "pascal", "", "function ${1:Compute}(${2:X: Integer}): ${3:Integer};\nbegin\n    Result := ${0:X};\nend;"),
+    s!("class", "Pascal class", "pascal", "", "type\n  ${1:TMyClass} = class\n  private\n    ${2:FValue: Integer;}\n  public\n    constructor Create;\n    ${0}\n  end;"),
+    s!("record", "Pascal record", "pascal", "", "type\n  ${1:TPoint} = record\n    ${2:X, Y: Double;}\n  end;"),
+    s!("for", "Pascal for loop", "pascal", "", "for ${1:I} := ${2:0} to ${3:N - 1} do\nbegin\n    ${0}\nend;"),
+    s!("repeat", "Pascal repeat/until", "pascal", "", "repeat\n    ${1}\nuntil ${0:Done};"),
+    s!("try", "Pascal try/except", "pascal", "", "try\n    ${1}\nexcept\n    on E: Exception do\n        WriteLn(E.Message);\nend;"),
+    // --------------------------------------------------------------- Fortran
+    s!("program", "Fortran program", "fortran", "", "program ${1:main}\n    implicit none\n    ${0:print *, 'Hello'}\nend program ${1:main}"),
+    s!("module", "Fortran module", "fortran", "", "module ${1:my_mod}\n    implicit none\ncontains\n    ${0}\nend module ${1:my_mod}"),
+    s!("subroutine", "Fortran subroutine", "fortran", "", "subroutine ${1:work}(${2:x})\n    real, intent(in) :: ${2:x}\n    ${0}\nend subroutine ${1:work}"),
+    s!("function", "Fortran function", "fortran", "", "pure function ${1:f}(${2:x}) result(${3:res})\n    real, intent(in) :: ${2:x}\n    real :: ${3:res}\n    ${0:res = x}\nend function ${1:f}"),
+    s!("do", "Fortran do loop", "fortran", "", "do ${1:i} = ${2:1}, ${3:n}\n    ${0}\nend do"),
+    // ----------------------------------------------------------------- COBOL
+    s!("program", "COBOL program", "cobol", "", "IDENTIFICATION DIVISION.\nPROGRAM-ID. ${1:HELLO}.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n${2}\nPROCEDURE DIVISION.\n    DISPLAY \"${0:Hello, COBOL}\".\n    STOP RUN."),
+    s!("perform", "COBOL perform until", "cobol", "", "PERFORM UNTIL ${1:WS-DONE = 'Y'}\n    ${0}\nEND-PERFORM."),
+    s!("if", "COBOL if/end-if", "cobol", "", "IF ${1:WS-COUNT > 0}\n    ${2}\nELSE\n    ${0}\nEND-IF."),
+    // ------------------------------------------------------------------- Ada
+    s!("package", "Ada package spec", "ada", "", "package ${1:My_Pkg} is\n    ${0}\nend ${1:My_Pkg};"),
+    s!("body", "Ada package body", "ada", "", "package body ${1:My_Pkg} is\n    ${0}\nend ${1:My_Pkg};"),
+    s!("procedure", "Ada procedure", "ada", "", "procedure ${1:Main} is\nbegin\n    ${0:null;}\nend ${1:Main};"),
+    s!("function", "Ada function", "ada", "", "function ${1:Add}(${2:A, B : Integer}) return ${3:Integer} is\nbegin\n    return ${0:A + B};\nend ${1:Add};"),
+    s!("for", "Ada for loop", "ada", "", "for ${1:I} in ${2:1 .. 10} loop\n    ${0}\nend loop;"),
+    // ----------------------------------------------------------------- Gleam
+    s!("fn", "Gleam public function", "gleam", "", "pub fn ${1:name}(${2:arg: String}) -> ${3:Result(String, String)} {\n    ${0}\n}"),
+    s!("main", "Gleam main", "gleam", "", "import gleam/io\n\npub fn main() {\n    io.println(\"${0:Hello, Gleam!}\")\n}"),
+    s!("type", "Gleam custom type", "gleam", "", "pub type ${1:State} {\n    ${2:Idle}\n    ${3:Running(Int)}\n}"),
+    s!("case", "Gleam case expression", "gleam", "", "case ${1:value} {\n    Ok(${2:v}) -> ${3:v}\n    Error(${4:e}) -> ${0}\n}"),
+    s!("test", "Gleam unit test", "gleam", "", "pub fn ${1:example}_test() {\n    ${0}\n}"),
+    // ------------------------------------------------------------------ Mojo
+    s!("fn", "Mojo strict fn", "mojo", "", "fn ${1:compute}(${2:x: Int}) -> ${3:Int}:\n    return ${0:x}"),
+    s!("struct", "Mojo struct", "mojo", "", "struct ${1:Vec2}:\n    var x: ${2:Float64}\n    var y: ${2:Float64}\n\n    fn __init__(inout self, x: ${2:Float64}, y: ${2:Float64}):\n        self.x = x\n        self.y = y"),
+    s!("main", "Mojo main", "mojo", "", "def main():\n    print(\"${0:Hello, Mojo!}\")"),
+    // ------------------------------------------------------------------ WGSL
+    s!("vs", "WGSL vertex shader", "wgsl", "", "@vertex\nfn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {\n    ${0:return vec4<f32>(0.0, 0.0, 0.0, 1.0);}\n}"),
+    s!("fs", "WGSL fragment shader", "wgsl", "", "@fragment\nfn fs_main() -> @location(0) vec4<f32> {\n    ${0:return vec4<f32>(0.5, 0.2, 1.0, 1.0);}\n}"),
+    s!("cs", "WGSL compute shader", "wgsl", "", "@compute @workgroup_size(${1:64})\nfn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n    ${0}\n}"),
+    s!("struct", "WGSL struct", "wgsl", "", "struct ${1:Uniforms} {\n    ${2:mvp: mat4x4<f32>},\n};"),
+    // ---------------------------------------------------------------- Prisma
+    s!("model", "Prisma model", "prisma", "", "model ${1:User} {\n    id        String   @id @default(cuid())\n    createdAt DateTime @default(now())\n    updatedAt DateTime @updatedAt\n    ${0}\n}"),
+    s!("enum", "Prisma enum", "prisma", "", "enum ${1:Role} {\n    ${2:USER}\n    ${3:ADMIN}\n}"),
+    s!("datasource", "Prisma datasource", "prisma", "", "datasource db {\n    provider = \"${1:postgresql}\"\n    url      = env(\"${2:DATABASE_URL}\")\n}"),
+    // ------------------------------------------------------------------- Nix
+    s!("flake", "Nix flake", "nix", "", "{\n  description = \"${1:My project}\";\n  inputs.nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";\n  outputs = { self, nixpkgs }: {\n    ${0}\n  };\n}"),
+    s!("devshell", "Nix devShell", "nix", "", "pkgs.mkShell {\n  packages = with pkgs; [\n    ${0}\n  ];\n}"),
+    s!("let", "Nix let/in", "nix", "", "let\n  ${1:name} = ${2:value};\nin\n  ${0:name}"),
+    // ---------------------------------------------------------------- Elixir
+    s!("defmodule", "Elixir module", "elixir", "", "defmodule ${1:MyApp.Module} do\n  @moduledoc \"${2}\"\n\n  ${0}\nend"),
+    s!("def", "Elixir function", "elixir", "", "def ${1:name}(${2:arg}) do\n  ${0}\nend"),
+    s!("defp", "Elixir private function", "elixir", "", "defp ${1:name}(${2:arg}) do\n  ${0}\nend"),
+    s!("case", "Elixir case", "elixir", "", "case ${1:value} do\n  {:ok, ${2:result}} -> ${3:result}\n  {:error, ${4:reason}} -> ${0}\nend"),
+    s!("with", "Elixir with chain", "elixir", "", "with {:ok, ${1:a}} <- ${2:step1()},\n     {:ok, ${3:b}} <- ${4:step2(a)} do\n  ${0:{:ok, b}}\nend"),
+    s!("genserver", "Elixir GenServer", "elixir", "", "defmodule ${1:MyApp.Worker} do\n  use GenServer\n\n  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)\n\n  @impl true\n  def init(state), do: {:ok, state}\nend"),
+    s!("test", "ExUnit test", "elixir", "", "test \"${1:does something}\" do\n  ${0:assert true}\nend"),
+    // --------------------------------------------------------------- Haskell
+    s!("module", "Haskell module", "haskell", "", "module ${1:Main} where\n\n${0}"),
+    s!("fn", "Haskell function", "haskell", "", "${1:name} :: ${2:a -> a}\n${1:name} ${3:x} = ${0:x}"),
+    s!("data", "Haskell data type", "haskell", "", "data ${1:MyType}\n  = ${2:CtorA}\n  | ${3:CtorB}\n  deriving (Show, Eq)"),
+    s!("case", "Haskell case expression", "haskell", "", "case ${1:expr} of\n  Just ${2:x} -> ${3:x}\n  Nothing -> ${0}"),
+    // ----------------------------------------------------------------- OCaml
+    s!("module", "OCaml module", "ocaml", "", "module ${1:Name} = struct\n  ${0}\nend"),
+    s!("match", "OCaml match", "ocaml", "", "match ${1:value} with\n| Some ${2:x} -> ${3:x}\n| None -> ${0}"),
+    s!("type", "OCaml variant type", "ocaml", "", "type ${1:t} =\n  | ${2:A}\n  | ${3:B}"),
+    // ------------------------------------------------------------------- F#
+    s!("module", "F# module", "fsharp", "", "module ${1:MyModule}\n\n${0}"),
+    s!("match", "F# match", "fsharp", "", "match ${1:value} with\n| Ok ${2:v} -> ${3:v}\n| Error ${4:e} -> ${0}"),
+    s!("type", "F# record type", "fsharp", "", "type ${1:User} = {\n    Id: ${2:int}\n    Name: ${3:string}\n}"),
+    // ------------------------------------------------------------------- Zig
+    s!("main", "Zig main", "zig", "", "const std = @import(\"std\");\n\npub fn main() !void {\n    ${0:std.debug.print(\"Hello\\n\", .{});}\n}"),
+    s!("fn", "Zig function", "zig", "", "pub fn ${1:name}(${2:x: i32}) ${3:i32} {\n    return ${0:x};\n}"),
+    s!("test", "Zig unit test", "zig", "", "test \"${1:behavior}\" {\n    try std.testing.expect(${0:true});\n}"),
+    // ------------------------------------------------------------------- Nim
+    s!("proc", "Nim proc", "nim", "", "proc ${1:name}(${2:x: int}): ${3:int} =\n  ${0:x}"),
+    s!("test", "Nim unittest", "nim", "", "test \"${1:behavior}\":\n  check ${0:true}"),
+    // --------------------------------------------------------------- Crystal
+    s!("class", "Crystal class", "crystal", "", "class ${1:Name}\n  def initialize(${2})\n    ${0}\n  end\nend"),
+    // --------------------------------------------------------------- Clojure
+    s!("defn", "Clojure defn", "clojure", "", "(defn ${1:name}\n  \"${2:doc}\"\n  [${3:x}]\n  ${0:x})"),
+    s!("ns", "Clojure namespace", "clojure", "", "(ns ${1:app.core}\n  (:require [${2:clojure.string :as str}]))"),
+    // ----------------------------------------------------------------- Julia
+    s!("function", "Julia function", "julia", "", "function ${1:name}(${2:x})\n    ${0:x}\nend"),
+    s!("struct", "Julia struct", "julia", "", "struct ${1:Point}\n    ${2:x::Float64}\n    ${3:y::Float64}\nend"),
+    // --------------------------------------------------- Frontend frameworks
+    s!("remix_loader", "Remix loader", "typescript", "remix", "export async function loader({ params }: LoaderFunctionArgs) {\n    return json({ ${0} });\n}"),
+    s!("remix_action", "Remix action", "typescript", "remix", "export async function action({ request }: ActionFunctionArgs) {\n    const form = await request.formData();\n    return redirect(\"${0:/}\");\n}"),
+    s!("nuxt_handler", "Nuxt Nitro handler", "typescript", "nuxt", "export default defineEventHandler(async (event) => {\n    return { ${0:ok: true} };\n});"),
+    s!("nuxt_config", "Nuxt config", "typescript", "nuxt", "export default defineNuxtConfig({\n    devtools: { enabled: true },\n    ${0}\n});"),
+    s!("qwik_comp", "Qwik component$", "typescript", "qwik", "export const ${1:MyComponent} = component$(() => {\n    return <div>${0}</div>;\n});"),
+    s!("qwik_loader", "Qwik routeLoader$", "typescript", "qwik", "export const use${1:Data} = routeLoader$(async () => {\n    return { ${0} };\n});"),
+    s!("htmx_get", "HTMX GET fragment", "html", "htmx", "<button hx-get=\"${1:/api/fragment}\" hx-target=\"${2:#content}\" hx-swap=\"${3:innerHTML}\">${0:Load}</button>"),
+    s!("htmx_post", "HTMX POST form", "html", "htmx", "<form hx-post=\"${1:/api/submit}\" hx-target=\"${2:#result}\" hx-swap=\"${3:outerHTML}\">\n    ${0}\n</form>"),
+    s!("tw_flex", "Tailwind flex center", "html", "tailwind", "class=\"flex items-center justify-center gap-${1:2}\""),
+    s!("tw_card", "Tailwind card", "html", "tailwind", "<div class=\"rounded-xl border border-zinc-800 bg-zinc-900/80 p-${1:4} shadow-lg\">\n    ${0}\n</div>"),
+    // ---------------------------------------------------- Backend frameworks
+    s!("phx_live", "Phoenix LiveView", "elixir", "phoenix", "defmodule ${1:MyAppWeb.PageLive} do\n  use ${2:MyAppWeb}, :live_view\n\n  @impl true\n  def mount(_params, _session, socket), do: {:ok, socket}\n\n  @impl true\n  def render(assigns) do\n    ~H\"\"\"\n    <div>${0}</div>\n    \"\"\"\n  end\nend"),
+    s!("ecto_schema", "Ecto schema", "elixir", "phoenix", "schema \"${1:items}\" do\n  field :${2:name}, :string\n  timestamps()\nend"),
+    s!("nest_ctrl", "NestJS controller", "typescript", "nestjs", "@Controller('${1:items}')\nexport class ${2:ItemsController} {\n    @Get()\n    findAll() {\n        return ${0:[]};\n    }\n}"),
+    s!("nest_svc", "NestJS injectable service", "typescript", "nestjs", "@Injectable()\nexport class ${1:ItemsService} {\n    ${0}\n}"),
+    s!("aspnet_api", "ASP.NET Core MapGet", "csharp", "aspnet", "app.MapGet(\"/${1:api/health}\", () => Results.Ok(new { status = \"${0:ok}\" }));"),
+    s!("aspnet_ctrl", "ASP.NET Core Controller", "csharp", "aspnet", "[ApiController]\n[Route(\"api/[controller]\")]\npublic class ${1:ItemsController} : ControllerBase\n{\n    [HttpGet]\n    public IActionResult Get() => Ok(${0});\n}"),
+    s!("sinatra_get", "Sinatra route", "ruby", "sinatra", "get '/${1:path}' do\n  content_type :json\n  { status: '${0:ok}' }.to_json\nend"),
+    s!("litestar_ctrl", "Litestar controller", "python", "litestar", "class ${1:ItemController}(Controller):\n    path = \"/${2:items}\"\n\n    @get()\n    async def list_items(self) -> list[dict]:\n        return ${0:[]}"),
+    s!("hono_route", "Hono route", "typescript", "hono", "app.${1:get}('/${2:api/health}', (c) => c.json({ status: '${0:ok}' }));"),
+    s!("trpc_router", "tRPC router", "typescript", "trpc", "export const ${1:appRouter} = router({\n    ${2:hello}: publicProcedure.query(() => ({ message: '${0:ok}' })),\n});"),
 ];
 
 /// All snippet items for a language + active framework overlays.
@@ -866,5 +973,40 @@ mod tests {
         let go = language_by_id("go").unwrap();
         let items = completions_for(go, "package main\nfunc ", 1, 5, &[]);
         assert!(items.iter().any(|i| i.label == "func"));
+    }
+
+    #[test]
+    fn expanded_languages_and_frameworks_provide_snippets() {
+        for lang_id in [
+            "pascal", "fortran", "cobol", "ada", "gleam", "mojo", "wgsl", "prisma", "nix",
+            "elixir", "haskell", "ocaml", "fsharp", "zig", "nim", "crystal", "clojure", "julia",
+        ] {
+            let items = snippet_items(lang_id, &[]);
+            assert!(
+                !items.is_empty(),
+                "expected real snippets for language '{lang_id}'"
+            );
+        }
+
+        for (lang_id, fw) in [
+            ("typescript", "remix"),
+            ("typescript", "nuxt"),
+            ("typescript", "qwik"),
+            ("html", "htmx"),
+            ("html", "tailwind"),
+            ("elixir", "phoenix"),
+            ("typescript", "nestjs"),
+            ("csharp", "aspnet"),
+            ("ruby", "sinatra"),
+            ("python", "litestar"),
+            ("typescript", "hono"),
+            ("typescript", "trpc"),
+        ] {
+            let items = snippet_items(lang_id, &[fw.to_string()]);
+            assert!(
+                items.iter().any(|i| i.label.contains(&format!("[{fw}]"))),
+                "expected framework snippets for '{fw}' on '{lang_id}'"
+            );
+        }
     }
 }

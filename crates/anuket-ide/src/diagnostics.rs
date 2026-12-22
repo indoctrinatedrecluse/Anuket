@@ -1449,6 +1449,204 @@ fn python_compile(root: &Path, relative_path: &str, text: &str) -> Vec<Diagnosti
     parse_python_compile(&capture.stderr, relative_path)
 }
 
+/// Parse Free Pascal (`fpc`) compiler diagnostics:
+/// `src/app.pas(12,5) Error: Identifier not found "foo"`
+pub fn parse_fpc_output(output: &str, relative_path: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        let Some((head, rest)) = line.split_once('(') else {
+            continue;
+        };
+        let Some((coords, after)) = rest.split_once(')') else {
+            continue;
+        };
+        let (ln, col) = coords
+            .split_once(',')
+            .map(|(l, c)| (l.trim().parse().unwrap_or(1), c.trim().parse().unwrap_or(1)))
+            .unwrap_or((coords.trim().parse().unwrap_or(1), 1));
+        let after = after.trim();
+        let (severity, msg) = if let Some(m) = after
+            .strip_prefix("Fatal:")
+            .or_else(|| after.strip_prefix("Error:"))
+        {
+            (DiagnosticSeverity::Error, m.trim())
+        } else if let Some(m) = after.strip_prefix("Warning:") {
+            (DiagnosticSeverity::Warning, m.trim())
+        } else if let Some(m) = after.strip_prefix("Note:") {
+            (DiagnosticSeverity::Info, m.trim())
+        } else {
+            continue;
+        };
+        let path = if head.trim().is_empty() {
+            relative_path.to_string()
+        } else {
+            head.trim().replace('\\', "/")
+        };
+        out.push(Diagnostic {
+            path,
+            line: ln,
+            col,
+            end_col: col,
+            severity,
+            source: "fpc".to_string(),
+            code: None,
+            message: msg.to_string(),
+            fix: None,
+        });
+    }
+    out
+}
+
+/// Parse GNU Fortran (`gfortran`) diagnostics:
+/// `src/main.f90:14:8:` followed by `Error: Syntax error ...`
+pub fn parse_gfortran_output(output: &str, relative_path: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let mut pending_loc: Option<(String, usize, usize)> = None;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if let Some((path, rest)) = line.split_once(':') {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 2 {
+                if let (Ok(ln), Ok(col)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+                    pending_loc = Some((
+                        if path.is_empty() {
+                            relative_path.to_string()
+                        } else {
+                            path.replace('\\', "/")
+                        },
+                        ln,
+                        col,
+                    ));
+                    continue;
+                }
+            }
+        }
+        let sev_msg = line
+            .strip_prefix("Error:")
+            .map(|m| (DiagnosticSeverity::Error, m.trim()))
+            .or_else(|| {
+                line.strip_prefix("Fatal Error:")
+                    .map(|m| (DiagnosticSeverity::Error, m.trim()))
+            })
+            .or_else(|| {
+                line.strip_prefix("Warning:")
+                    .map(|m| (DiagnosticSeverity::Warning, m.trim()))
+            });
+        if let Some((severity, msg)) = sev_msg {
+            if let Some((path, ln, col)) = pending_loc.take() {
+                out.push(Diagnostic {
+                    path,
+                    line: ln,
+                    col,
+                    end_col: col,
+                    severity,
+                    source: "gfortran".to_string(),
+                    code: None,
+                    message: msg.to_string(),
+                    fix: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Parse `clang-tidy` diagnostics:
+/// `src/foo.cpp:42:9: warning: use nullptr [modernize-use-nullptr]`
+pub fn parse_clang_tidy_output(output: &str, relative_path: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        let (severity, marker) = if line.contains(": error: ") {
+            (DiagnosticSeverity::Error, ": error: ")
+        } else if line.contains(": warning: ") {
+            (DiagnosticSeverity::Warning, ": warning: ")
+        } else if line.contains(": note: ") {
+            (DiagnosticSeverity::Info, ": note: ")
+        } else {
+            continue;
+        };
+        let Some((loc, rest)) = line.split_once(marker) else {
+            continue;
+        };
+        let parts: Vec<&str> = loc.rsplitn(3, ':').collect();
+        let (path, ln, col) = if parts.len() == 3 {
+            if let (Ok(c), Ok(l)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+                (parts[2].replace('\\', "/"), l, c)
+            } else {
+                (relative_path.to_string(), 1, 1)
+            }
+        } else {
+            (relative_path.to_string(), 1, 1)
+        };
+        let (message, code) = if let Some((msg, tail)) = rest.rsplit_once('[') {
+            if let Some(check) = tail.strip_suffix(']') {
+                (msg.trim().to_string(), Some(check.to_string()))
+            } else {
+                (rest.to_string(), None)
+            }
+        } else {
+            (rest.to_string(), None)
+        };
+        out.push(Diagnostic {
+            path,
+            line: ln,
+            col,
+            end_col: col,
+            severity,
+            source: "clang-tidy".to_string(),
+            code,
+            message,
+            fix: None,
+        });
+    }
+    out
+}
+
+/// Parse Gleam compiler diagnostics:
+/// `error: Unknown variable` followed by `┌─ src/main.gleam:4:5`
+pub fn parse_gleam_output(output: &str, relative_path: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let mut pending: Option<(DiagnosticSeverity, String)> = None;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if let Some(msg) = line.strip_prefix("error:") {
+            pending = Some((DiagnosticSeverity::Error, msg.trim().to_string()));
+            continue;
+        }
+        if let Some(msg) = line.strip_prefix("warning:") {
+            pending = Some((DiagnosticSeverity::Warning, msg.trim().to_string()));
+            continue;
+        }
+        if let (Some(loc), Some((severity, message))) = (line.strip_prefix("┌─ "), pending.as_ref()) {
+            let parts: Vec<&str> = loc.trim().rsplitn(3, ':').collect();
+            let (path, ln, col) = if parts.len() == 3 {
+                if let (Ok(c), Ok(l)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+                    (parts[2].replace('\\', "/"), l, c)
+                } else {
+                    (relative_path.to_string(), 1, 1)
+                }
+            } else {
+                (relative_path.to_string(), 1, 1)
+            };
+            out.push(Diagnostic {
+                path,
+                line: ln,
+                col,
+                end_col: col,
+                severity: *severity,
+                source: "gleam".to_string(),
+                code: None,
+                message: message.clone(),
+                fix: None,
+            });
+            pending = None;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1577,5 +1775,34 @@ mod tests {
         let parsed = parse_python_compile(py, "app.py");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].line, 4);
+    }
+
+    #[test]
+    fn parses_fpc_gfortran_clang_tidy_and_gleam() {
+        let fpc = "src/app.pas(12,5) Error: Identifier not found \"foo\"\n";
+        let fp = parse_fpc_output(fpc, "app.pas");
+        assert_eq!(fp.len(), 1);
+        assert_eq!(fp[0].source, "fpc");
+        assert_eq!(fp[0].line, 12);
+        assert_eq!(fp[0].col, 5);
+
+        let gf = "src/main.f90:14:8:\n    14 | x = y +\nError: Syntax error in expression\n";
+        let g = parse_gfortran_output(gf, "main.f90");
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].source, "gfortran");
+        assert_eq!(g[0].line, 14);
+
+        let ct = "src/foo.cpp:42:9: warning: use nullptr [modernize-use-nullptr]\n";
+        let c = parse_clang_tidy_output(ct, "foo.cpp");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].source, "clang-tidy");
+        assert_eq!(c[0].code.as_deref(), Some("modernize-use-nullptr"));
+
+        let gl = "error: Unknown variable\n  ┌─ src/main.gleam:4:5\n";
+        let gle = parse_gleam_output(gl, "main.gleam");
+        assert_eq!(gle.len(), 1);
+        assert_eq!(gle[0].source, "gleam");
+        assert_eq!(gle[0].line, 4);
+        assert_eq!(gle[0].col, 5);
     }
 }
