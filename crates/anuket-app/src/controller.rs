@@ -377,6 +377,31 @@ impl Worker {
     }
 }
 
+/// Build a compact, context-budgeted `<ide_intelligence>` block scoped to the
+/// workspace's fresh diagnostics only. Returns `None` when there are no fresh
+/// errors so normal prompts are never flooded with noise.
+#[allow(dead_code)]
+pub(crate) fn budgeted_bridge_context(
+    root: &std::path::Path,
+    active_file: Option<&str>,
+    max_diags: usize,
+) -> Option<String> {
+    let snap = anuket_ide::bridge::IdeIntelligenceSnapshot::load(root);
+    if snap.fresh_error_count() == 0 {
+        return None;
+    }
+    let mut scoped = snap.clone();
+    scoped.diagnostics = snap
+        .select_budgeted(active_file, max_diags)
+        .into_iter()
+        .filter(|d| !d.stale)
+        .collect();
+    if scoped.diagnostics.is_empty() {
+        return None;
+    }
+    Some(scoped.to_prompt_context(3_500))
+}
+
 /// Drain all pending broadcast events; returns true when at least one arrived.
 fn drain_events(events: &mut broadcast::Receiver<Event>) -> bool {
     let mut any = false;

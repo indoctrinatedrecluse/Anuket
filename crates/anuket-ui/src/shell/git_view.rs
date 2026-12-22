@@ -1083,15 +1083,20 @@ impl Shell {
                     };
                     graph = graph.child(
                         div()
-                            .w(px(13.))
+                            .w(px(14.))
                             .flex_none()
                             .flex()
+                            .items_center()
                             .justify_center()
                             .font_family(mono_font())
                             .text_size(px(10.))
                             .line_height(px(16.))
                             .text_color(rgb(color))
-                            .child(glyph),
+                            .child(if selected && row.map(|r| r.lane == lane).unwrap_or(false) {
+                                crate::shell::beacon(theme::ORANGE, 5.).into_any_element()
+                            } else {
+                                glyph.into_any_element()
+                            }),
                     );
                 }
                 let mut info = div()

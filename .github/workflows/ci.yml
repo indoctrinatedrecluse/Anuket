@@ -50,6 +50,11 @@ jobs:
       - name: Cargo test (workspace)
         run: cargo test --workspace --locked
 
+      - name: Cargo clippy (advisory)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       # If a confined probe is killed by Seatbelt, surface the sandbox denials
       # from the unified log so the failing operation is visible in CI.
       - name: Collect macOS sandbox denials
