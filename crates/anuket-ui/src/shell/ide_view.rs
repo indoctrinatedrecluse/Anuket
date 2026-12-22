@@ -1153,6 +1153,81 @@ impl Shell {
     fn ide_extensions_body(&self, cx: &mut Context<Self>) -> Div {
         let extensions = &self.model.extensions;
         let mut body = div().flex().flex_col().gap_2().p_2();
+        // Live Extension Health & Conflict Dashboard powered by subsidiary engines.
+        let audit = extensions.audit_conflicts();
+        let tc_report = extensions.toolchain_report(&self.model.sdk);
+        let tc_missing_count = tc_report.iter().filter(|r| !r.missing.is_empty()).count();
+        let tc_ok_count = tc_report.len().saturating_sub(tc_missing_count);
+        let health_color = if !audit.override_issues.is_empty() {
+            theme::RED
+        } else if !audit.collisions.is_empty() || tc_missing_count > 0 {
+            theme::AMBER
+        } else {
+            theme::GREEN
+        };
+        let mut health_card = section_card("EXTENSION HEALTH")
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::shell::beacon(health_color, 5.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::TEXT_SOFT))
+                            .child(format!(
+                                "{} collision(s) · {} rule issue(s)",
+                                audit.collisions.len(),
+                                audit.override_issues.len()
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::shell::hud_stat_chip(
+                        "sdk ok",
+                        tc_ok_count.to_string(),
+                        theme::GREEN,
+                    ))
+                    .child(crate::shell::hud_stat_chip(
+                        "missing",
+                        tc_missing_count.to_string(),
+                        if tc_missing_count > 0 {
+                            theme::AMBER
+                        } else {
+                            theme::TEXT_DIM
+                        },
+                    )),
+            );
+        for issue in audit.override_issues.iter().take(3) {
+            health_card = health_card.child(
+                div()
+                    .text_size(px(9.))
+                    .font_family(mono_font())
+                    .text_color(rgb(theme::RED))
+                    .child(truncate(&issue.detail, 56)),
+            );
+        }
+        for col in audit.collisions.iter().take(3) {
+            health_card = health_card.child(
+                div()
+                    .text_size(px(9.))
+                    .font_family(mono_font())
+                    .text_color(rgb(theme::AMBER))
+                    .child(truncate(
+                        &format!("{} -> {} ({})", col.pattern, col.winner, col.reason),
+                        56,
+                    )),
+            );
+        }
+        body = body.child(health_card);
         if let Some(status) = self.ide.ext_status.clone() {
             body = body.child(
                 div()
@@ -1824,6 +1899,56 @@ impl Shell {
     fn ide_context_body(&self, cx: &mut Context<Self>) -> Div {
         let handoff = &self.model.ide_handoff;
         let counts = handoff.diagnostic_counts();
+        let bridge_snap = anuket_ide::bridge::IdeIntelligenceSnapshot::load(
+            std::path::Path::new(&self.model.project_root),
+        );
+        let fresh_diags = bridge_snap.diagnostics.iter().filter(|d| !d.stale).count();
+        let stale_diags = bridge_snap.diagnostics.iter().filter(|d| d.stale).count();
+        let mut bridge_card = section_card("INTELLIGENCE BRIDGE")
+            .child(kv(
+                "Branch",
+                bridge_snap
+                    .execution
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| self.model.branch.clone()),
+            ))
+            .child(kv(
+                "Diagnostics",
+                format!("{fresh_diags} fresh · {stale_diags} stale"),
+            ));
+        if fresh_diags + stale_diags > 0 {
+            bridge_card = bridge_card.child(crate::shell::stacked_ratio_bar(
+                &[
+                    (fresh_diags as f32, theme::GREEN),
+                    (stale_diags as f32, theme::AMBER),
+                ],
+                4.0,
+            ));
+        }
+        if let Some(build) = bridge_snap.builds.first() {
+            bridge_card = bridge_card.child(kv(
+                "Last build",
+                format!("{} · {:?}", build.system, build.status),
+            ));
+        }
+        if let Some(dbg) = &bridge_snap.debug {
+            bridge_card = bridge_card.child(kv(
+                "Debugger",
+                format!(
+                    "{} · {} thread(s) · {} bp",
+                    if dbg.paused {
+                        "paused"
+                    } else if dbg.active {
+                        "active"
+                    } else {
+                        "idle"
+                    },
+                    dbg.threads.len(),
+                    dbg.breakpoints.len()
+                ),
+            ));
+        }
         let mut overview = section_card("SESSION HANDOFF")
             .child(kv("Surface", handoff.active_surface.clone()))
             .child(kv("Updated", age_seconds_label(handoff.updated_at_ms)))
@@ -2074,6 +2199,7 @@ impl Shell {
             .flex_col()
             .gap_2()
             .p_2()
+            .child(bridge_card)
             .child(overview)
             .child(pins_card)
             .child(actions)
@@ -2705,6 +2831,7 @@ impl Shell {
                     code = code.child(span_el);
                 }
             }
+            let swatches = extract_hex_colors(line_text);
             let row_el = div()
                 .id(format!("ide-line-{row}"))
                 .flex()
@@ -2716,6 +2843,28 @@ impl Shell {
                 .when(active_line, |el| el.bg(rgb(0x121821)))
                 .child(gutter)
                 .child(code)
+                .when(!swatches.is_empty(), |el| {
+                    let mut sw = div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .pr_2()
+                        .h(px(LINE_H));
+                    for color in swatches.into_iter().take(4) {
+                        sw = sw.child(
+                            div()
+                                .w(px(9.))
+                                .h(px(9.))
+                                .rounded(px(2.))
+                                .bg(rgb(color))
+                                .border_1()
+                                .border_color(rgb(0x475569)),
+                        );
+                    }
+                    el.child(sw)
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(active) = this.ide.active_tab {
                         this.ide.focus = IdeFocus::Editor;
@@ -3312,4 +3461,51 @@ fn terminal_line_row(line: &AnsiLine, cursor: Option<usize>) -> Div {
 
 fn list_has_path(list: &[String], path: &str) -> bool {
     list.iter().any(|item| item == path)
+}
+
+/// Extract `#rrggbb`, `#rgb`, and `0xrrggbb` color literals from a source line.
+fn extract_hex_colors(line: &str) -> Vec<u32> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && out.len() < 4 {
+        if bytes[i] == b'#' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let len = end - start;
+            if len == 6 {
+                if let Ok(v) = u32::from_str_radix(&line[start..end], 16) {
+                    out.push(v);
+                }
+            } else if len == 3 {
+                let s = &line[start..end];
+                let expanded: String = s.chars().flat_map(|c| [c, c]).collect();
+                if let Ok(v) = u32::from_str_radix(&expanded, 16) {
+                    out.push(v);
+                }
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+        {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end - start == 6 {
+                if let Ok(v) = u32::from_str_radix(&line[start..end], 16) {
+                    out.push(v);
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
