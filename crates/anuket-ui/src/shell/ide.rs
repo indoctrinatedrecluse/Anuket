@@ -36,17 +36,19 @@ pub(crate) enum IdePanel {
     Outline,
     Search,
     Problems,
+    Debug,
     Extensions,
     Sdk,
     Context,
 }
 
 impl IdePanel {
-    pub(crate) const ALL: [IdePanel; 7] = [
+    pub(crate) const ALL: [IdePanel; 8] = [
         IdePanel::Explorer,
         IdePanel::Outline,
         IdePanel::Search,
         IdePanel::Problems,
+        IdePanel::Debug,
         IdePanel::Extensions,
         IdePanel::Sdk,
         IdePanel::Context,
@@ -58,6 +60,7 @@ impl IdePanel {
             IdePanel::Outline => "Outline",
             IdePanel::Search => "Search",
             IdePanel::Problems => "Problems",
+            IdePanel::Debug => "Debug",
             IdePanel::Extensions => "Extensions",
             IdePanel::Sdk => "SDK & Toolchains",
             IdePanel::Context => "Context Handoff",
@@ -70,6 +73,7 @@ impl IdePanel {
             IdePanel::Outline => "SYM",
             IdePanel::Search => "FIND",
             IdePanel::Problems => "PROB",
+            IdePanel::Debug => "DBG",
             IdePanel::Extensions => "EXT",
             IdePanel::Sdk => "SDK",
             IdePanel::Context => "CTX",
@@ -82,6 +86,7 @@ impl IdePanel {
             IdePanel::Outline => "≡",
             IdePanel::Search => "⌕",
             IdePanel::Problems => "!",
+            IdePanel::Debug => "◉",
             IdePanel::Extensions => "⊞",
             IdePanel::Sdk => "⚙",
             IdePanel::Context => "⇄",
@@ -94,6 +99,7 @@ impl IdePanel {
             IdePanel::Outline => "outline",
             IdePanel::Search => "search",
             IdePanel::Problems => "problems",
+            IdePanel::Debug => "debug",
             IdePanel::Extensions => "extensions",
             IdePanel::Sdk => "sdk",
             IdePanel::Context => "context",
@@ -106,6 +112,7 @@ impl IdePanel {
             "outline" | "symbols" | "symbol" => Some(IdePanel::Outline),
             "search" | "find" => Some(IdePanel::Search),
             "problems" | "diagnostics" => Some(IdePanel::Problems),
+            "debug" | "dap" | "breakpoints" => Some(IdePanel::Debug),
             "extensions" | "ext" => Some(IdePanel::Extensions),
             "sdk" | "toolchains" => Some(IdePanel::Sdk),
             "context" | "handoff" => Some(IdePanel::Context),
@@ -316,6 +323,17 @@ pub(crate) struct IdeState {
     pub(crate) lsp_generation: u64,
     /// Toggle live Preview/Table view for Markdown and CSV/TSV buffers.
     pub(crate) preview_mode: bool,
+    /// Per-file 1-based breakpoints synced to any live DAP session.
+    pub(crate) breakpoints: std::collections::BTreeMap<String, std::collections::BTreeSet<u32>>,
+    /// Active stdio Debug Adapter Protocol client, if launched.
+    pub(crate) dap: Option<Arc<anuket_ide::DapClient>>,
+    /// Latest normalized DAP debug state snapshot.
+    pub(crate) dap_state: anuket_ide::DapDebugState,
+    /// Human-readable DAP status or last error.
+    pub(crate) dap_status: Option<String>,
+    /// Selected index into `ide_dap_available_adapters()`.
+    pub(crate) dap_adapter_idx: usize,
+    pub(crate) debug_scroll: ScrollHandle,
 }
 
 impl IdeState {
@@ -352,6 +370,12 @@ impl IdeState {
             lsp: None,
             lsp_generation: 0,
             preview_mode: false,
+            breakpoints: std::collections::BTreeMap::new(),
+            dap: None,
+            dap_state: anuket_ide::DapDebugState::default(),
+            dap_status: None,
+            dap_adapter_idx: 0,
+            debug_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -2914,4 +2938,251 @@ impl Shell {
             self.ide_after_edit(true, cx);
         }
     }
+
+    pub(crate) fn ide_toggle_breakpoint(&mut self, rel_path: &str, line: u32, cx: &mut Context<Self>) {
+        let lines: Vec<u32> = {
+            let set = self.ide.breakpoints.entry(rel_path.to_string()).or_default();
+            if !set.remove(&line) {
+                set.insert(line);
+            }
+            let out: Vec<u32> = set.iter().copied().collect();
+            if set.is_empty() {
+                self.ide.breakpoints.remove(rel_path);
+            }
+            out
+        };
+        if let Some(client) = self.ide.dap.clone() {
+            let root = PathBuf::from(&self.model.project_root);
+            let full = root.join(rel_path).display().to_string();
+            match client.set_breakpoints(&full, &lines, std::time::Duration::from_secs(2)) {
+                Ok(_) => {
+                    self.ide.dap_state = client.snapshot();
+                    self.ide.dap_status = Some(format!(
+                        "Synced {} breakpoint(s) for {rel_path}",
+                        lines.len()
+                    ));
+                }
+                Err(err) => {
+                    self.ide.dap_status = Some(format!("Breakpoint sync failed: {err}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ide_dap_available_adapters(&self) -> Vec<(String, String, Vec<String>)> {
+        let candidates: [(&str, &str, &[&str]); 5] = [
+            ("lldb-dap", "lldb-dap", &[]),
+            ("codelldb", "codelldb", &[]),
+            ("debugpy", "python", &["-m", "debugpy.adapter"]),
+            ("dlv dap", "dlv", &["dap"]),
+            ("gdb", "gdb", &["-i", "dap"]),
+        ];
+        let mut found = Vec::new();
+        for (label, bin, args) in candidates {
+            if let Some(path) = sdk_find_on_path(bin) {
+                found.push((
+                    label.to_string(),
+                    path.display().to_string(),
+                    args.iter().map(|s| s.to_string()).collect(),
+                ));
+            }
+        }
+        found
+    }
+
+    pub(crate) fn ide_dap_launch_active(&mut self, cx: &mut Context<Self>) {
+        let adapters = self.ide_dap_available_adapters();
+        if adapters.is_empty() {
+            let msg = "No DAP adapter found on PATH (install lldb-dap, codelldb, debugpy, dlv, or gdb)".to_string();
+            self.ide.dap_status = Some(msg.clone());
+            self.model.notifications.push(
+                NotificationDraft::new(
+                    NotificationLevel::Warning,
+                    NotificationCategory::Diagnostic,
+                    &msg,
+                )
+                .source("dap"),
+            );
+            cx.notify();
+            return;
+        }
+        let idx = self.ide.dap_adapter_idx.min(adapters.len() - 1);
+        let (label, program_bin, args) = adapters[idx].clone();
+        let root = PathBuf::from(&self.model.project_root);
+        let target = self
+            .ide
+            .active_tab
+            .and_then(|i| self.ide.tabs.get(i))
+            .map(|t| root.join(&t.path).display().to_string())
+            .unwrap_or_else(|| root.display().to_string());
+
+        if let Some(old) = self.ide.dap.take() {
+            old.disconnect();
+        }
+        match anuket_ide::DapClient::spawn(&program_bin, &args, Some(&root)) {
+            Ok(client) => {
+                let client = Arc::new(client);
+                let timeout = std::time::Duration::from_secs(3);
+                let init_res = client.initialize(timeout);
+                for (file, lines_set) in &self.ide.breakpoints {
+                    let lines: Vec<u32> = lines_set.iter().copied().collect();
+                    let full = root.join(file).display().to_string();
+                    let _ = client.set_breakpoints(&full, &lines, timeout);
+                }
+                let launch_cfg = anuket_ide::DapLaunchConfig {
+                    adapter_program: program_bin,
+                    adapter_args: args,
+                    program: target.clone(),
+                    args: Vec::new(),
+                    cwd: Some(root.display().to_string()),
+                    env: std::collections::HashMap::new(),
+                    stop_on_entry: true,
+                };
+                match init_res.and_then(|_| client.launch(&launch_cfg, timeout)) {
+                    Ok(_) => {
+                        self.ide.dap_state = client.snapshot();
+                        self.ide.dap = Some(client);
+                        self.ide.dap_status = Some(format!("Launched {label} on {target}"));
+                        self.model.notifications.push(
+                            NotificationDraft::new(
+                                NotificationLevel::Info,
+                                NotificationCategory::Diagnostic,
+                                &format!("DAP session started ({label})"),
+                            )
+                            .source("dap"),
+                        );
+                    }
+                    Err(err) => {
+                        self.ide.dap_state = client.snapshot();
+                        self.ide.dap = Some(client);
+                        let msg = format!("{label} launch reported: {err}");
+                        self.ide.dap_status = Some(msg.clone());
+                        self.model.notifications.push(
+                            NotificationDraft::new(
+                                NotificationLevel::Warning,
+                                NotificationCategory::Diagnostic,
+                                &msg,
+                            )
+                            .source("dap"),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = format!("Failed to spawn {label}: {err}");
+                self.ide.dap_status = Some(msg.clone());
+                self.model.notifications.push(
+                    NotificationDraft::new(
+                        NotificationLevel::Error,
+                        NotificationCategory::Diagnostic,
+                        &msg,
+                    )
+                    .source("dap"),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ide_dap_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.ide.dap.clone() else {
+            self.ide.dap_status = Some("No active DAP session".into());
+            cx.notify();
+            return;
+        };
+        let timeout = std::time::Duration::from_secs(2);
+        if let Err(err) = client.threads(timeout) {
+            self.ide.dap_status = Some(format!("DAP threads error: {err}"));
+        } else {
+            let snap = client.snapshot();
+            let tid = snap
+                .active_thread_id
+                .or_else(|| snap.threads.first().map(|t| t.id));
+            if let Some(id) = tid {
+                let _ = client.stack_trace(id, timeout);
+            }
+            self.ide.dap_state = client.snapshot();
+            self.ide.dap_status = Some(format!(
+                "{} thread(s), {} frame(s)",
+                self.ide.dap_state.threads.len(),
+                self.ide.dap_state.stack_frames.len()
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ide_dap_select_thread(&mut self, thread_id: i64, cx: &mut Context<Self>) {
+        let Some(client) = self.ide.dap.clone() else {
+            return;
+        };
+        let timeout = std::time::Duration::from_secs(2);
+        match client.stack_trace(thread_id, timeout) {
+            Ok(frames) => {
+                let mut snap = client.snapshot();
+                snap.active_thread_id = Some(thread_id);
+                self.ide.dap_state = snap;
+                self.ide.dap_status = Some(format!("Thread #{thread_id}: {} frame(s)", frames.len()));
+            }
+            Err(err) => {
+                self.ide.dap_status = Some(format!("stackTrace failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ide_dap_action(&mut self, action: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.ide.dap.clone() else {
+            return;
+        };
+        let timeout = std::time::Duration::from_secs(2);
+        if action == "disconnect" {
+            client.disconnect();
+            self.ide.dap = None;
+            self.ide.dap_state = anuket_ide::DapDebugState::default();
+            self.ide.dap_status = Some("DAP session disconnected".into());
+            cx.notify();
+            return;
+        }
+        let tid = self
+            .ide
+            .dap_state
+            .active_thread_id
+            .or_else(|| self.ide.dap_state.threads.first().map(|t| t.id))
+            .unwrap_or(1);
+        let res = match action {
+            "continue" => client.continue_exec(tid, timeout),
+            "next" => client.step_over(tid, timeout),
+            "stepIn" => client.step_in(tid, timeout),
+            "stepOut" => client.step_out(tid, timeout),
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                self.ide.dap_state = client.snapshot();
+                self.ide.dap_status = Some(format!("Sent {action} (thread #{tid})"));
+            }
+            Err(err) => {
+                self.ide.dap_status = Some(format!("DAP {action} failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn sdk_find_on_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: &[&str] = &[".exe", ".cmd", ".bat", ""];
+    #[cfg(not(windows))]
+    let exts: &[&str] = &[""];
+    for dir in std::env::split_paths(&path_var) {
+        for ext in exts {
+            let candidate = dir.join(format!("{bin}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }

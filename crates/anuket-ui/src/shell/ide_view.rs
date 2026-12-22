@@ -209,6 +209,21 @@ impl Shell {
                         .child(problem_badge.to_string()),
                 );
             }
+            if panel == IdePanel::Debug {
+                let bp_count: usize = self.ide.breakpoints.values().map(|s| s.len()).sum();
+                if bp_count > 0 {
+                    item = item.child(
+                        div()
+                            .px_1()
+                            .rounded_full()
+                            .bg(rgb(theme::RED))
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x0b0f12))
+                            .child(bp_count.to_string()),
+                    );
+                }
+            }
             bar = bar.child(item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.ide_focus_panel(panel, cx);
             })));
@@ -228,6 +243,7 @@ impl Shell {
             IdePanel::Outline => self.ide_outline_body(cx),
             IdePanel::Search => self.ide_search_body(cx),
             IdePanel::Problems => self.ide_problems_body(cx),
+            IdePanel::Debug => self.ide_debug_body(cx),
             IdePanel::Extensions => self.ide_extensions_body(cx),
             IdePanel::Sdk => self.ide_sdk_body(cx),
             IdePanel::Context => self.ide_context_body(cx),
@@ -235,6 +251,7 @@ impl Shell {
         let scroll = match panel {
             IdePanel::Search => &self.ide.search_scroll,
             IdePanel::Problems => &self.ide.problems_scroll,
+            IdePanel::Debug => &self.ide.debug_scroll,
             IdePanel::Extensions => &self.ide.ext_scroll,
             IdePanel::Sdk => &self.ide.sdk_scroll,
             IdePanel::Explorer | IdePanel::Outline | IdePanel::Context => &self.ide.explorer_scroll,
@@ -1003,6 +1020,414 @@ impl Shell {
     // -----------------------------------------------------------------------
     // Outline
     // -----------------------------------------------------------------------
+
+    fn ide_debug_body(&self, cx: &mut Context<Self>) -> Div {
+        let mut root = div().flex().flex_col().gap_2().p_3().w_full();
+        let st = &self.ide.dap_state;
+        let live = self.ide.dap.as_ref().is_some_and(|c| c.is_alive());
+        let state_label = if !live {
+            "IDLE"
+        } else if st.paused {
+            "PAUSED"
+        } else {
+            "RUNNING"
+        };
+        let state_color = if !live {
+            theme::TEXT_DIM
+        } else if st.paused {
+            theme::AMBER
+        } else {
+            theme::GREEN
+        };
+
+        let adapters = self.ide_dap_available_adapters();
+        let selected_idx = if adapters.is_empty() {
+            0
+        } else {
+            self.ide.dap_adapter_idx.min(adapters.len() - 1)
+        };
+
+        // Status header card
+        let mut status_card = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(theme::BG_CARD))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(crate::shell::widgets::beacon(state_color, if live { 7.0 } else { 5.0 }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(state_color))
+                                    .child(state_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(
+                                st.stop_reason
+                                    .as_deref()
+                                    .map(|r| format!("reason: {r}"))
+                                    .unwrap_or_else(|| "stdio DAP".into()),
+                            ),
+                    ),
+            );
+        if let Some(msg) = &self.ide.dap_status {
+            status_card = status_card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(truncate(msg, 72)),
+            );
+        }
+        root = root.child(status_card);
+
+        // Adapter chips
+        let mut adapter_row = div().flex().flex_row().flex_wrap().gap_1().items_center();
+        if adapters.is_empty() {
+            adapter_row = adapter_row.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("No DAP adapters found on PATH (lldb-dap, codelldb, debugpy, dlv, gdb)"),
+            );
+        } else {
+            for (idx, (label, _, _)) in adapters.iter().enumerate() {
+                let active = idx == selected_idx;
+                adapter_row = adapter_row.child(
+                    div()
+                        .id(format!("dap-adapter-{idx}"))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if active {
+                            theme::PURPLE
+                        } else {
+                            theme::BORDER
+                        }))
+                        .bg(rgb(if active {
+                            theme::PURPLE_SOFT
+                        } else {
+                            theme::BG_CARD
+                        }))
+                        .text_size(px(10.))
+                        .text_color(rgb(if active {
+                            theme::TEXT
+                        } else {
+                            theme::TEXT_MUTED
+                        }))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.ide.dap_adapter_idx = idx;
+                            cx.notify();
+                        }))
+                        .child(label.clone()),
+                );
+            }
+        }
+        root = root.child(adapter_row);
+
+        // Transport controls
+        let mut controls = div().flex().flex_row().flex_wrap().gap_1();
+        if live {
+            controls = controls
+                .child(
+                    div()
+                        .id("dap-stop")
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_sm()
+                        .bg(rgb(theme::RED))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x0b0f12))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.ide_dap_action("disconnect", cx);
+                        }))
+                        .child("Stop"),
+                )
+                .child(
+                    div()
+                        .id("dap-refresh")
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_sm()
+                        .bg(rgb(theme::BG_CARD_HOVER))
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.ide_dap_refresh(cx);
+                        }))
+                        .child("Sync"),
+                );
+            for (id, label, action) in [
+                ("dap-cont", "Continue", "continue"),
+                ("dap-over", "Over", "next"),
+                ("dap-in", "In", "stepIn"),
+                ("dap-out", "Out", "stepOut"),
+            ] {
+                controls = controls.child(
+                    div()
+                        .id(id)
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .bg(rgb(theme::BG_CARD))
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.ide_dap_action(action, cx);
+                        }))
+                        .child(label),
+                );
+            }
+        } else {
+            controls = controls.child(
+                div()
+                    .id("dap-launch")
+                    .px_2()
+                    .py(px(3.))
+                    .rounded_sm()
+                    .bg(rgb(theme::PURPLE))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x0b0f12))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.ide_dap_launch_active(cx);
+                    }))
+                    .child("▶ Launch Active"),
+            );
+        }
+        root = root.child(controls);
+
+        // Threads
+        if !st.threads.is_empty() {
+            root = root.child(
+                div()
+                    .pt_1()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("THREADS ({})", st.threads.len())),
+            );
+            for th in &st.threads {
+                let tid = th.id;
+                let active = st.active_thread_id == Some(tid);
+                root = root.child(
+                    div()
+                        .id(format!("dap-thread-{tid}"))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(rgb(if active {
+                            theme::PURPLE_SOFT
+                        } else {
+                            theme::BG_CARD
+                        }))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.ide_dap_select_thread(tid, cx);
+                        }))
+                        .child(format!("#{tid}  {}", th.name)),
+                );
+            }
+        }
+
+        // Stack frames
+        if !st.stack_frames.is_empty() {
+            root = root.child(
+                div()
+                    .pt_1()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("CALL STACK ({})", st.stack_frames.len())),
+            );
+            for (i, frame) in st.stack_frames.iter().enumerate() {
+                let target_file = frame.file.clone();
+                let line = frame.line;
+                let loc = target_file
+                    .as_deref()
+                    .map(|f| format!("{f}:{line}"))
+                    .unwrap_or_else(|| format!("line {line}"));
+                let mut row = div()
+                    .id(format!("dap-frame-{i}"))
+                    .flex()
+                    .flex_col()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_sm()
+                    .bg(rgb(theme::BG_CARD))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::TEXT))
+                            .child(truncate(&frame.name, 42)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(truncate(&loc, 48)),
+                    );
+                if let Some(file) = target_file {
+                    row = row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.ide_open_file(&file, Some(line as usize), true, cx);
+                    }));
+                }
+                root = root.child(row);
+            }
+        }
+
+        // Variables
+        if !st.variables.is_empty() {
+            root = root.child(
+                div()
+                    .pt_1()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("VARIABLES ({})", st.variables.len())),
+            );
+            for var in &st.variables {
+                root = root.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(rgb(theme::BG_CARD))
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .child(
+                            div()
+                                .text_color(rgb(theme::PURPLE))
+                                .child(truncate(&var.name, 20)),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(truncate(&var.value, 28)),
+                        ),
+                );
+            }
+        }
+
+        // Breakpoints across workspace
+        let bp_total: usize = self.ide.breakpoints.values().map(|s| s.len()).sum();
+        root = root.child(
+            div()
+                .pt_1()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(format!("BREAKPOINTS ({bp_total})")),
+        );
+        if bp_total == 0 {
+            root = root.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("Click any line number in the editor gutter to toggle a breakpoint."),
+            );
+        } else {
+            let mut idx = 0usize;
+            for (file, lines) in &self.ide.breakpoints {
+                for &line in lines {
+                    let f_open = file.clone();
+                    let f_rm = file.clone();
+                    root = root.child(
+                        div()
+                            .id(format!("dap-bp-{idx}"))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(rgb(theme::BG_CARD))
+                            .child(
+                                div()
+                                    .id(format!("dap-bp-open-{idx}"))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.ide_open_file(&f_open, Some(line as usize), true, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::RED))
+                                            .child("●"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_family(mono_font())
+                                            .text_color(rgb(theme::TEXT))
+                                            .child(truncate(&format!("{file}:{line}"), 36)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("dap-bp-rm-{idx}"))
+                                    .px_1()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.ide_toggle_breakpoint(&f_rm, line, cx);
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
+                    idx += 1;
+                }
+            }
+        }
+        root
+    }
 
     fn ide_outline_body(&self, cx: &mut Context<Self>) -> Div {
         let mut body = div().flex().flex_col().gap_1().p_2();
@@ -2885,12 +3310,20 @@ impl Shell {
             let marker = severity.map(|s| s.glyph()).unwrap_or("");
             let marker_color = severity.map(severity_color).unwrap_or(theme::TEXT_DIM);
             let active_line = row == cursor_row && self.ide.focus == IdeFocus::Editor;
+            let bp_here = self
+                .ide
+                .breakpoints
+                .get(&tab.path)
+                .is_some_and(|set| set.contains(&((row + 1) as u32)));
+            let bp_path = tab.path.clone();
+            let bp_line = (row + 1) as u32;
             let gutter_bar = tab.diff_gutter.get(&row).map(|kind| match kind {
                 crate::shell::ide::DiffGutterKind::Added => theme::GREEN,
                 crate::shell::ide::DiffGutterKind::Modified => theme::AMBER,
                 crate::shell::ide::DiffGutterKind::Deleted => theme::RED,
             });
             let gutter = div()
+                .id(format!("ide-gutter-{row}"))
                 .w(px(58.))
                 .flex_none()
                 .flex()
@@ -2899,12 +3332,16 @@ impl Shell {
                 .justify_end()
                 .gap_1()
                 .pr(px(2.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.ide_toggle_breakpoint(&bp_path, bp_line, cx);
+                }))
                 .child(
                     div()
                         .w(px(10.))
                         .text_size(px(10.))
-                        .text_color(rgb(marker_color))
-                        .child(marker),
+                        .text_color(rgb(if bp_here { theme::RED } else { marker_color }))
+                        .child(if bp_here { "●" } else { marker }),
                 )
                 .child(
                     div()
