@@ -173,6 +173,7 @@ impl Worker {
         let cancel = CancellationToken::new();
         let title = task_title(&prompt);
         let task_prompt = prompt.clone();
+        let prompt = self.prompt_with_bridge_context(&prompt);
         let result = {
             let future = async {
                 if fresh {
@@ -332,6 +333,20 @@ impl Worker {
         let _ = self.updates.send(ShellUpdate::Status(text.into()));
     }
 
+    /// Append a compact `<ide_intelligence>` block describing fresh workspace
+    /// diagnostics so models without the IDE tool bridge still see them.
+    fn prompt_with_bridge_context(&self, prompt: &str) -> String {
+        let Some(root) = self.core.project.as_ref().map(|project| project.root.clone()) else {
+            return prompt.to_string();
+        };
+        let snap = anuket_ide::bridge::IdeIntelligenceSnapshot::load(&root);
+        let active = snap.editor.active_path.clone();
+        match budgeted_bridge_context(&root, active.as_deref(), 12) {
+            Some(context) => format!("{prompt}\n\n{context}"),
+            None => prompt.to_string(),
+        }
+    }
+
     fn recover_view(&self) -> SessionView {
         match self.session_id {
             Some(session_id) => self
@@ -380,7 +395,6 @@ impl Worker {
 /// Build a compact, context-budgeted `<ide_intelligence>` block scoped to the
 /// workspace's fresh diagnostics only. Returns `None` when there are no fresh
 /// errors so normal prompts are never flooded with noise.
-#[allow(dead_code)]
 pub(crate) fn budgeted_bridge_context(
     root: &std::path::Path,
     active_file: Option<&str>,

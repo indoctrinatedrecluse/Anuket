@@ -333,6 +333,13 @@ impl NotificationCenter {
     /// Push a draft, deduplicating against active notifications with the same
     /// dedupe key. Returns the notification id.
     pub fn push(&mut self, draft: NotificationDraft) -> String {
+        self.push_new(draft).0
+    }
+
+    /// Push a draft and report whether a brand-new notification entry was
+    /// created (`true`) or an existing active entry with the same dedupe key
+    /// was updated in place (`false`).
+    pub fn push_new(&mut self, draft: NotificationDraft) -> (String, bool) {
         if let Some(key) = &draft.dedupe_key {
             if let Some(existing) = self
                 .items
@@ -363,7 +370,7 @@ impl NotificationCenter {
                     self.items.insert(0, item);
                 }
                 self.persist();
-                return id;
+                return (id, false);
             }
         }
         self.counter += 1;
@@ -395,7 +402,7 @@ impl NotificationCenter {
             }
         }
         self.persist();
-        id
+        (id, true)
     }
 
     pub fn items(&self) -> &[Notification] {
@@ -625,8 +632,10 @@ mod tests {
             .body("cargo check exited with errors")
             .source("cargo")
             .dedupe("build-failed");
-        let id1 = center.push(draft.clone());
-        let id2 = center.push(draft);
+        let (id1, created) = center.push_new(draft.clone());
+        assert!(created);
+        let (id2, created_again) = center.push_new(draft);
+        assert!(!created_again);
         assert_eq!(id1, id2);
         assert_eq!(center.items().len(), 1);
         let item = center.get(&id1).unwrap();

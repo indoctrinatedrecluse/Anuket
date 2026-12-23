@@ -15,7 +15,9 @@ use gpui::{
 
 use crate::Surface;
 use crate::shell::Shell;
-use crate::shell::ide::{IdeFocus, IdePanel, highlight_color, severity_color};
+use crate::shell::ide::{
+    IdeFocus, IdePanel, highlight_color, parse_delimited, replace_matches, severity_color,
+};
 use crate::shell::widgets::{mono_font, truncate};
 use crate::theme;
 
@@ -276,23 +278,70 @@ impl Shell {
             );
         match panel {
             IdePanel::Explorer => {
+                let shrink = div()
+                    .id("ide-explorer-shrink")
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                    .child("−")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.layout.explorer_width -= 32.0;
+                        this.layout.clamp();
+                        this.layout.save(&this.model.project_root);
+                        cx.notify();
+                    }));
+                let grow = div()
+                    .id("ide-explorer-grow")
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                    .child("+")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.layout.explorer_width += 32.0;
+                        this.layout.clamp();
+                        this.layout.save(&this.model.project_root);
+                        cx.notify();
+                    }));
+                let refresh = div()
+                    .id("ide-explorer-refresh")
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(rgb(theme::BG_CARD))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_SOFT))
+                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .child("Refresh")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.ide_refresh_workspace(cx);
+                    }));
                 header = header.child(
                     div()
-                        .id("ide-explorer-refresh")
-                        .px_2()
-                        .py(px(2.))
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(rgb(theme::BG_CARD))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_SOFT))
-                        .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
-                        .child("Refresh")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.ide_refresh_workspace(cx);
-                        })),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(shrink)
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .font_family(mono_font())
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child(format!("{:.0}", self.layout.explorer_width)),
+                        )
+                        .child(grow)
+                        .child(refresh),
                 );
             }
             IdePanel::Problems => {
@@ -339,7 +388,7 @@ impl Shell {
         }
         let flash = self.ide.status_flash.clone();
         div()
-            .w(px(318.))
+            .w(px(self.layout.explorer_width.clamp(180.0, 520.0)))
             .flex_none()
             .h_full()
             .flex()
@@ -735,25 +784,12 @@ impl Shell {
                         .child(hit.preview.clone()),
                 )
                 .when(!search.replace.is_empty() && !search.query.is_empty(), |el| {
-                    let preview_after = if search.case_sensitive {
-                        hit.preview.replace(&search.query, &search.replace)
-                    } else {
-                        let q_low = search.query.to_ascii_lowercase();
-                        let p_low = hit.preview.to_ascii_lowercase();
-                        if p_low.contains(&q_low) {
-                            let mut out = String::new();
-                            let mut rem = hit.preview.as_str();
-                            while let Some(pos) = rem.to_ascii_lowercase().find(&q_low) {
-                                out.push_str(&rem[..pos]);
-                                out.push_str(&search.replace);
-                                rem = &rem[pos + search.query.len()..];
-                            }
-                            out.push_str(rem);
-                            out
-                        } else {
-                            hit.preview.clone()
-                        }
-                    };
+                    let (preview_after, _) = replace_matches(
+                        &hit.preview,
+                        &search.query,
+                        &search.replace,
+                        search.case_sensitive,
+                    );
                     el.child(
                         div()
                             .flex()
@@ -1625,9 +1661,10 @@ impl Shell {
     fn ide_extensions_body(&self, cx: &mut Context<Self>) -> Div {
         let extensions = &self.model.extensions;
         let mut body = div().flex().flex_col().gap_2().p_2();
-        // Live Extension Health & Conflict Dashboard powered by subsidiary engines.
-        let audit = extensions.audit_conflicts();
-        let tc_report = extensions.toolchain_report(&self.model.sdk);
+        // Live Extension Health & Conflict Dashboard powered by subsidiary engines
+        // (cached in IdeState and refreshed on every extension/SDK mutation).
+        let audit = &self.ide.ext_audit;
+        let tc_report = &self.ide.ext_toolchains;
         let tc_missing_count = tc_report.iter().filter(|r| !r.missing.is_empty()).count();
         let tc_ok_count = tc_report.len().saturating_sub(tc_missing_count);
         let health_color = if !audit.override_issues.is_empty() {
@@ -3666,7 +3703,13 @@ impl Shell {
                 .into_any_element()
         };
 
-        let sticky_scope = find_enclosing_declaration(&tab.doc, cursor_row);
+        let sticky_scope = if preview_on {
+            None
+        } else {
+            let top_visible = self.ide.editor_scroll.top_item();
+            find_enclosing_declaration(&tab.doc, cursor_row)
+                .filter(|(decl_row, _)| *decl_row < top_visible)
+        };
         let active_path_for_sticky = tab.path.clone();
         let mut container = div()
             .relative()
@@ -3861,6 +3904,86 @@ impl Shell {
             }
             container = container.child(popup);
         }
+        let actions = &self.ide.code_actions;
+        if self.ide.code_actions_visible && !actions.is_empty() && self.ide.focus == IdeFocus::Editor {
+            let mut popup = div()
+                .absolute()
+                .left(px(120.))
+                .top(px(96.))
+                .w(px(430.))
+                .max_h(px(340.))
+                .flex()
+                .flex_col()
+                .bg(rgb(theme::BG_CARD))
+                .border_1()
+                .border_color(rgb(theme::PURPLE_BORDER))
+                .rounded_md()
+                .overflow_hidden();
+            popup = popup.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("CODE ACTIONS ({})", actions.len())),
+            );
+            for (ci, action) in actions.iter().take(14).enumerate() {
+                let selected = ci == self.ide.code_action_selected;
+                let preferred = if action.is_preferred { "★ " } else { "" };
+                let label = format!("{preferred}{}", truncate(&action.title, 46));
+                let kind = action.kind.clone().unwrap_or_default();
+                let mut row = div()
+                    .id(format!("ide-code-action-{ci}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(4.))
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(rgb(theme::PURPLE_SOFT)))
+                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.ide_accept_code_action_at(ci, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_family(mono_font())
+                            .text_color(rgb(if selected {
+                                theme::TEXT
+                            } else {
+                                theme::TEXT_SOFT
+                            }))
+                            .child(label),
+                    );
+                if !kind.is_empty() {
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(9.))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(truncate(&kind, 28)),
+                    );
+                }
+                popup = popup.child(row);
+            }
+            popup = popup.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::BG_PANEL))
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("↑↓ select · Enter apply · Esc dismiss"),
+            );
+            container = container.child(popup);
+        }
         if let Some(diag) = tab
             .diagnostics
             .iter()
@@ -4051,6 +4174,22 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .child(tbtn("ide-term-shrink", "−").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.layout.terminal_height -= 32.0;
+                            this.layout.clamp();
+                            this.layout.save(&this.model.project_root);
+                            cx.notify();
+                        },
+                    )))
+                    .child(tbtn("ide-term-grow", "+").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.layout.terminal_height += 32.0;
+                            this.layout.clamp();
+                            this.layout.save(&this.model.project_root);
+                            cx.notify();
+                        },
+                    )))
                     .child(tbtn("ide-term-new", "+ New").on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             this.ide_new_terminal(cx);
@@ -4165,7 +4304,7 @@ impl Shell {
             }
         };
         div()
-            .h(px(236.))
+            .h(px(self.layout.terminal_height.clamp(120.0, 520.0)))
             .flex_none()
             .flex()
             .flex_col()
@@ -4373,7 +4512,7 @@ fn find_enclosing_declaration(doc: &anuket_editor::Document, cursor_row: usize) 
         return None;
     }
     let start = cursor_row.min(count.saturating_sub(1));
-    for row in (0..start).rev() {
+    for row in (0..=start).rev() {
         let line = doc.line(row);
         if is_declaration_line(line) {
             return Some((row, line.trim().to_string()));
@@ -4397,6 +4536,83 @@ fn extract_symbol_outline(doc: &anuket_editor::Document, max_items: usize) -> Ve
     out
 }
 
+const MARKDOWN_PREVIEW_LINE_LIMIT: usize = 2000;
+const TABLE_ROW_LIMIT: usize = 200;
+const TABLE_COL_LIMIT: usize = 20;
+
+/// Split an ordered-list prefix (`"12. "` / `"3) "`) from its content.
+fn split_ordered_list_item(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i > 6 || i + 1 >= bytes.len() {
+        return None;
+    }
+    let sep = bytes[i];
+    if sep != b'.' && sep != b')' {
+        return None;
+    }
+    let rest = line[i + 1..].strip_prefix(' ')?;
+    Some((&line[..=i], rest))
+}
+
+/// Strip a leading heading marker (`#`..`######` followed by a space) and
+/// return `(level, text)`.
+fn split_heading(line: &str) -> Option<(usize, &str)> {
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = line[hashes..].strip_prefix(' ')?;
+    Some((hashes, rest.trim()))
+}
+
+/// True when `line` is a Markdown thematic break (`---`, `***`, `___`).
+fn is_horizontal_rule(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 3 {
+        return false;
+    }
+    let Some(first) = compact.chars().next() else {
+        return false;
+    };
+    matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
+}
+
+fn markdown_code_card(lang: &str, lines: &[String]) -> Div {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .p_2()
+        .rounded_sm()
+        .bg(rgb(0x0c1117))
+        .border_1()
+        .border_color(rgb(theme::BORDER));
+    if !lang.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(9.))
+                .font_family(mono_font())
+                .text_color(rgb(theme::BLUE))
+                .child(lang.to_string()),
+        );
+    }
+    for cl in lines {
+        let text = if cl.is_empty() { " ".to_string() } else { cl.clone() };
+        card = card.child(
+            div()
+                .font_family(mono_font())
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(rgb(crate::shell::widgets::code_color_for_line(cl)))
+                .child(text),
+        );
+    }
+    card
+}
+
 /// Live Markdown document preview for `.md` / `.markdown` / `.mdx` buffers.
 fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
     let mut body = div()
@@ -4410,40 +4626,24 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
         .bg(rgb(theme::BG_CODE))
         .p_4()
         .gap_2();
+    if text.trim().is_empty() {
+        return body.child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("Nothing to preview yet. Switch to Source to start writing."),
+        );
+    }
+    let total_lines = text.lines().count();
+    let mut shown = 0usize;
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_lines: Vec<String> = Vec::new();
-    for raw in text.lines().take(600) {
+    for raw in text.lines().take(MARKDOWN_PREVIEW_LINE_LIMIT) {
+        shown += 1;
         if let Some(fence) = raw.trim_start().strip_prefix("```") {
             if in_code {
-                let mut card = div()
-                    .flex()
-                    .flex_col()
-                    .p_2()
-                    .rounded_sm()
-                    .bg(rgb(0x0c1117))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER));
-                if !code_lang.is_empty() {
-                    card = card.child(
-                        div()
-                            .text_size(px(9.))
-                            .font_family(mono_font())
-                            .text_color(rgb(theme::BLUE))
-                            .child(code_lang.clone()),
-                    );
-                }
-                for cl in &code_lines {
-                    card = card.child(
-                        div()
-                            .font_family(mono_font())
-                            .text_xs()
-                            .whitespace_nowrap()
-                            .text_color(rgb(crate::shell::widgets::code_color_for_line(cl)))
-                            .child(cl.clone()),
-                    );
-                }
-                body = body.child(card);
+                body = body.child(markdown_code_card(&code_lang, &code_lines));
                 code_lines.clear();
                 code_lang.clear();
                 in_code = false;
@@ -4461,35 +4661,44 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
         if line.is_empty() {
             continue;
         }
-        if let Some(h) = line.strip_prefix("# ") {
+        if is_horizontal_rule(line) {
             body = body.child(
                 div()
+                    .w_full()
+                    .h(px(1.))
+                    .my_1()
+                    .bg(rgb(theme::BORDER_SOFT)),
+            );
+            continue;
+        }
+        if let Some((level, heading)) = split_heading(line) {
+            let heading_el = match level {
+                1 => div()
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme::TEXT))
                     .border_b_1()
                     .border_color(rgb(theme::BORDER_SOFT))
-                    .pb_1()
-                    .child(h.to_string()),
-            );
-        } else if let Some(h) = line.strip_prefix("## ") {
-            body = body.child(
-                div()
+                    .pb_1(),
+                2 => div()
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT))
-                    .pt_1()
-                    .child(h.to_string()),
-            );
-        } else if let Some(h) = line.strip_prefix("### ") {
-            body = body.child(
-                div()
+                    .pt_1(),
+                3 => div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SOFT))
-                    .child(h.to_string()),
-            );
-        } else if let Some(q) = line.strip_prefix("> ") {
+                    .text_color(rgb(theme::TEXT_SOFT)),
+                _ => div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_MUTED)),
+            };
+            body = body.child(heading_el.child(heading.to_string()));
+            continue;
+        }
+        if let Some(quote) = line.strip_prefix('>') {
+            let quote = quote.strip_prefix(' ').unwrap_or(quote);
             body = body.child(
                 div()
                     .pl_3()
@@ -4497,33 +4706,91 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                     .border_color(rgb(theme::PURPLE))
                     .text_xs()
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child(q.to_string()),
+                    .child(quote.to_string()),
             );
-        } else if let Some(b) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            continue;
+        }
+        let bullet = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "));
+        if let Some(item) = bullet {
+            let task = item
+                .strip_prefix("[ ] ")
+                .map(|rest| ("☐", rest))
+                .or_else(|| item.strip_prefix("[x] ").map(|rest| ("☑", rest)))
+                .or_else(|| item.strip_prefix("[X] ").map(|rest| ("☑", rest)));
+            let (glyph, content, color) = if let Some((glyph, rest)) = task {
+                (glyph, rest, theme::GREEN)
+            } else {
+                ("•", item, theme::PURPLE)
+            };
             body = body.child(
                 div()
                     .flex()
                     .flex_row()
+                    .items_start()
                     .gap_2()
                     .text_xs()
                     .text_color(rgb(theme::TEXT_SOFT))
-                    .child(div().text_color(rgb(theme::PURPLE)).child("•"))
-                    .child(b.to_string()),
+                    .child(div().flex_none().text_color(rgb(color)).child(glyph))
+                    .child(div().flex_1().min_w_0().child(content.to_string())),
             );
-        } else {
+            continue;
+        }
+        if let Some((marker, content)) = split_ordered_list_item(line) {
             body = body.child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
                     .text_xs()
-                    .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_SOFT))
-                    .child(line.to_string()),
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::CYAN))
+                            .child(marker.to_string()),
+                    )
+                    .child(div().flex_1().min_w_0().child(content.to_string())),
             );
+            continue;
         }
+        body = body.child(
+            div()
+                .text_xs()
+                .line_height(px(18.))
+                .text_color(rgb(theme::TEXT_SOFT))
+                .child(line.to_string()),
+        );
+    }
+    if in_code {
+        body = body.child(markdown_code_card(&code_lang, &code_lines));
+    }
+    if total_lines > shown {
+        body = body.child(
+            div()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(theme::AMBER_SOFT))
+                .border_1()
+                .border_color(rgb(theme::AMBER_BORDER))
+                .text_size(px(10.))
+                .text_color(rgb(theme::AMBER))
+                .child(format!(
+                    "Preview truncated to the first {shown} of {total_lines} lines. Switch to Source to view the rest."
+                )),
+        );
     }
     body
 }
 
-/// Live delimited table explorer for `.csv` and `.tsv` buffers.
+/// Live delimited table explorer for `.csv` and `.tsv` buffers. Parses the
+/// buffer with an RFC-4180 reader so quoted fields, escaped quotes and embedded
+/// newlines render as real cells instead of being split on every delimiter.
 fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
     let mut table = div()
         .id("ide-table-scroll")
@@ -4535,8 +4802,24 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
         .overflow_y_scroll()
         .bg(rgb(theme::BG_CODE))
         .p_2();
-    for (row_idx, raw) in text.lines().take(200).enumerate() {
-        let cells: Vec<&str> = raw.split(delim).collect();
+    let rows = parse_delimited(text, delim);
+    if rows.is_empty() {
+        return table.child(
+            div()
+                .p_3()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(if delim == '\t' {
+                    "Empty TSV buffer — no rows to display."
+                } else {
+                    "Empty CSV buffer — no rows to display."
+                }),
+        );
+    }
+    let total_rows = rows.len();
+    let total_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let shown_cols = total_cols.min(TABLE_COL_LIMIT);
+    for (row_idx, cells) in rows.iter().take(TABLE_ROW_LIMIT).enumerate() {
         let is_header = row_idx == 0;
         let mut row = div()
             .flex()
@@ -4566,7 +4849,9 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
                         row_idx.to_string()
                     }),
             );
-        for cell in cells.iter().take(12) {
+        for col in 0..shown_cols {
+            let cell = cells.get(col).map(String::as_str).unwrap_or("");
+            let display = cell.replace(['\n', '\r'], " ");
             row = row.child(
                 div()
                     .flex_1()
@@ -4589,10 +4874,36 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
                     } else {
                         theme::TEXT_SOFT
                     }))
-                    .child(truncate(cell.trim(), 48)),
+                    .child(truncate(display.trim(), 48)),
             );
         }
         table = table.child(row);
+    }
+    if total_rows > TABLE_ROW_LIMIT {
+        table = table.child(
+            div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .text_size(px(10.))
+                .text_color(rgb(theme::AMBER))
+                .child(format!(
+                    "Showing the first {TABLE_ROW_LIMIT} of {total_rows} rows. Switch to Source to view the rest."
+                )),
+        );
+    }
+    if total_cols > shown_cols {
+        table = table.child(
+            div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .text_size(px(10.))
+                .text_color(rgb(theme::AMBER))
+                .child(format!(
+                    "Showing the first {shown_cols} of {total_cols} columns."
+                )),
+        );
     }
     table
 }

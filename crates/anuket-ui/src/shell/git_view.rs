@@ -987,7 +987,22 @@ impl Shell {
                             .font_family(mono_font())
                             .text_size(px(10.))
                             .text_color(rgb(if *added { theme::GREEN } else { theme::RED }))
-                            .child(format!("{} {}", if *added { "+" } else { "-" }, truncate(entry, 68))),
+                            .child(format!(
+                                "{} {}",
+                                if *added { "+" } else { "-" },
+                                truncate(entry, 96)
+                            )),
+                    );
+                }
+                if dep_changes.len() > 24 {
+                    dep_card = dep_card.child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!(
+                                "… {} more dependency change(s)",
+                                dep_changes.len() - 24
+                            )),
                     );
                 }
                 lines = lines.child(dep_card);
@@ -3655,47 +3670,649 @@ fn diff_line_row(number: usize, line: &str) -> Div {
         )
 }
 
-/// Real side-by-side aligned diff viewer built directly from unified diff hunks.
-/// Extract real dependency changes from unified diffs touching manifest files.
+#[derive(Clone, Copy)]
+enum DiffSide {
+    Old,
+    New,
+}
+
+/// Extract real dependency changes from unified diffs touching manifests and
+/// lockfiles. Handles git `diff --git` sections as well as plain unified diffs
+/// (`---` / `+++` headers) and tracks per-manifest section/state so removals
+/// and additions are attributed to the right dependency table or package
+/// block instead of matching any line with an `=` or `:`.
 fn parse_dependency_diff_entries(diff_text: &str) -> Vec<(bool, String)> {
-    let mut in_manifest = false;
-    let mut out = Vec::new();
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut path: Option<String> = None;
+    let mut fallback_path: Option<String> = None;
+    let mut parser = ManifestParser::None;
+    let mut in_hunk = false;
+
     for line in diff_text.lines() {
-        if let Some(hdr) = line.strip_prefix("diff --git ") {
-            let low = hdr.to_ascii_lowercase();
-            in_manifest = low.contains("cargo.toml")
-                || low.contains("package.json")
-                || low.contains("pyproject.toml")
-                || low.contains("go.mod")
-                || low.contains("requirements.txt");
+        if let Some(raw_path) = diff_git_path(line) {
+            fallback_path = Some(raw_path.clone());
+            parser = ManifestParser::for_path(&raw_path);
+            path = Some(raw_path);
+            in_hunk = false;
             continue;
         }
-        if !in_manifest || line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+        if !in_hunk && line.starts_with("--- ") {
+            // Plain unified diff file section boundary (old header).
+            path = None;
+            parser = ManifestParser::None;
             continue;
         }
-        let (is_add, body) = if let Some(b) = line.strip_prefix('+') {
-            (true, b.trim())
-        } else if let Some(b) = line.strip_prefix('-') {
-            (false, b.trim())
-        } else {
-            continue;
-        };
-        if body.is_empty()
-            || body.starts_with('#')
-            || body.starts_with('[')
-            || body == "{"
-            || body == "}"
-            || body == "],"
-        {
+        if !in_hunk && line.starts_with("+++ ") {
+            let resolved = diff_target_path(line).or_else(|| fallback_path.clone());
+            if let Some(new_path) = resolved {
+                parser = ManifestParser::for_path(&new_path);
+                path = Some(new_path);
+            }
             continue;
         }
-        if body.contains('=') || body.contains(':') || body.contains(' ') {
-            out.push((is_add, body.to_string()));
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            let labels = parser.apply(DiffSide::New, rest);
+            if let Some(p) = path.as_deref() {
+                for label in labels {
+                    out.push((true, format!("{p}: {label}")));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix('-') {
+            let labels = parser.apply(DiffSide::Old, rest);
+            if let Some(p) = path.as_deref() {
+                for label in labels {
+                    out.push((false, format!("{p}: {label}")));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            // Context lines keep section/package/object tracking in sync on
+            // both the pre- and post-image sides without emitting entries.
+            let _ = parser.apply(DiffSide::Old, rest);
+            let _ = parser.apply(DiffSide::New, rest);
         }
     }
     out
 }
 
+fn diff_git_path(line: &str) -> Option<String> {
+    let header = line.strip_prefix("diff --git ")?;
+    if let Some(idx) = header.rfind(" b/") {
+        let path = header[idx + 3..].trim();
+        return Some(path.trim_matches('"').to_string());
+    }
+    if let Some(idx) = header.rfind("\"b/") {
+        let path = header[idx + 3..].trim();
+        return Some(path.trim_end_matches('"').to_string());
+    }
+    None
+}
+
+fn diff_target_path(line: &str) -> Option<String> {
+    let raw = line.strip_prefix("+++ ")?;
+    let raw = raw.split('\t').next().unwrap_or(raw).trim();
+    if raw.is_empty() || raw == "/dev/null" {
+        return None;
+    }
+    let raw = raw.trim_matches('"');
+    let raw = raw.strip_prefix("b/").unwrap_or(raw);
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+enum ManifestParser {
+    None,
+    CargoToml(CargoTomlState),
+    CargoLock(CargoLockState),
+    PackageJson(PackageJsonState),
+    PyProject(PyProjectState),
+    GoMod,
+    Requirements,
+}
+
+impl ManifestParser {
+    fn for_path(path: &str) -> Self {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let lower = name.to_ascii_lowercase();
+        match name {
+            "Cargo.toml" => Self::CargoToml(CargoTomlState::default()),
+            "Cargo.lock" => Self::CargoLock(CargoLockState::default()),
+            "package.json" => Self::PackageJson(PackageJsonState::default()),
+            "pyproject.toml" => Self::PyProject(PyProjectState::default()),
+            "go.mod" => Self::GoMod,
+            _ if lower.starts_with("requirements")
+                && (lower.ends_with(".txt") || lower.ends_with(".in")) =>
+            {
+                Self::Requirements
+            }
+            _ => Self::None,
+        }
+    }
+
+    fn apply(&mut self, side: DiffSide, text: &str) -> Vec<String> {
+        match self {
+            Self::CargoToml(state) => state.apply(side, text),
+            Self::CargoLock(state) => state.apply(side, text),
+            Self::PackageJson(state) => state.apply(side, text),
+            Self::PyProject(state) => state.apply(side, text),
+            Self::GoMod => go_mod_labels(text),
+            Self::Requirements => requirement_labels(text),
+            Self::None => Vec::new(),
+        }
+    }
+}
+
+fn split_toml_kv(line: &str) -> Option<(String, String)> {
+    let (lhs, rhs) = line.split_once('=')?;
+    let key = lhs.trim();
+    if key.is_empty()
+        || key.contains(' ')
+        || key.contains('\t')
+        || key.contains('[')
+        || key.contains(']')
+    {
+        return None;
+    }
+    let key = key.trim_matches('"').trim_matches('\'').to_string();
+    let value = rhs.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some((key, value.to_string()))
+}
+
+enum CargoSectionKind<'a> {
+    Table,
+    SubTable(&'a str),
+    None,
+}
+
+fn cargo_section_kind(section: &str) -> CargoSectionKind<'_> {
+    let s = section.trim();
+    if let Some(rest) = s.strip_prefix("patch.") {
+        if !rest.is_empty() && !rest.contains('.') {
+            return CargoSectionKind::Table;
+        }
+    }
+    for base in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if s == base || s.ends_with(&format!(".{base}")) {
+            return CargoSectionKind::Table;
+        }
+        let marker = format!(".{base}.");
+        if let Some(idx) = s.find(&marker) {
+            let name = &s[idx + marker.len()..];
+            if !name.is_empty() && !name.contains('.') {
+                return CargoSectionKind::SubTable(name);
+            }
+        }
+        if let Some(name) = s.strip_prefix(&format!("{base}.")) {
+            if !name.is_empty() && !name.contains('.') {
+                return CargoSectionKind::SubTable(name);
+            }
+        }
+    }
+    CargoSectionKind::None
+}
+
+#[derive(Default)]
+struct CargoTomlState {
+    old_section: String,
+    new_section: String,
+}
+
+impl CargoTomlState {
+    fn apply(&mut self, side: DiffSide, text: &str) -> Vec<String> {
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
+            match side {
+                DiffSide::Old => self.old_section = section,
+                DiffSide::New => self.new_section = section,
+            }
+            return Vec::new();
+        }
+        let section = match side {
+            DiffSide::Old => self.old_section.as_str(),
+            DiffSide::New => self.new_section.as_str(),
+        };
+        match cargo_section_kind(section) {
+            CargoSectionKind::Table => split_toml_kv(trimmed)
+                .map(|(k, v)| vec![format!("{k} = {v}")])
+                .unwrap_or_default(),
+            CargoSectionKind::SubTable(dep) => split_toml_kv(trimmed)
+                .map(|(k, v)| vec![format!("{dep}.{k} = {v}")])
+                .unwrap_or_default(),
+            CargoSectionKind::None => Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CargoLockState {
+    old_name: Option<String>,
+    new_name: Option<String>,
+}
+
+impl CargoLockState {
+    fn apply_field(name: &mut Option<String>, key: &str, value: &str) -> Option<String> {
+        match key {
+            "name" => {
+                *name = Some(value.to_string());
+                None
+            }
+            "version" => name.as_ref().map(|n| format!("{n} {value}")),
+            _ => None,
+        }
+    }
+
+    fn apply(&mut self, side: DiffSide, text: &str) -> Vec<String> {
+        let trimmed = text.trim();
+        if trimmed == "[[package]]" {
+            match side {
+                DiffSide::Old => self.old_name = None,
+                DiffSide::New => self.new_name = None,
+            }
+            return Vec::new();
+        }
+        let Some((key, value)) = split_toml_kv(trimmed) else {
+            return Vec::new();
+        };
+        let value = value.trim_matches('"').to_string();
+        match side {
+            DiffSide::Old => Self::apply_field(&mut self.old_name, &key, &value)
+                .into_iter()
+                .collect(),
+            DiffSide::New => Self::apply_field(&mut self.new_name, &key, &value)
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PackageJsonState {
+    old_ctx: Option<usize>,
+    new_ctx: Option<usize>,
+}
+
+impl PackageJsonState {
+    fn apply_side(ctx: &mut Option<usize>, text: &str) -> Vec<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let indent = text.len() - text.trim_start().len();
+        if trimmed.starts_with('}') {
+            if let Some(open_indent) = *ctx {
+                if indent <= open_indent {
+                    *ctx = None;
+                }
+            }
+            return Vec::new();
+        }
+        if let Some((key, rest)) = split_json_key(trimmed) {
+            if is_json_dependency_group(key) && rest.starts_with('{') {
+                let inner = &rest[1..];
+                if let Some(close) = inner.rfind('}') {
+                    return json_inline_dep_pairs(&inner[..close]);
+                }
+                *ctx = Some(indent);
+                return Vec::new();
+            }
+            if ctx.is_some() {
+                if let Some(value) = json_string_value(rest) {
+                    return vec![format!("{key}: {value}")];
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn apply(&mut self, side: DiffSide, text: &str) -> Vec<String> {
+        match side {
+            DiffSide::Old => Self::apply_side(&mut self.old_ctx, text),
+            DiffSide::New => Self::apply_side(&mut self.new_ctx, text),
+        }
+    }
+}
+
+fn is_json_dependency_group(key: &str) -> bool {
+    key.ends_with("ependencies") || key == "resolutions" || key == "overrides"
+}
+
+fn split_json_key(trimmed: &str) -> Option<(&str, &str)> {
+    let rest = trimmed.strip_prefix('"')?;
+    let mut escaped = false;
+    let mut end = None;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            end = Some(idx);
+            break;
+        }
+    }
+    let end = end?;
+    let key = &rest[..end];
+    let after = rest[end + 1..].trim_start();
+    let after = after.strip_prefix(':')?.trim_start();
+    Some((key, after))
+}
+
+fn json_string_value(rest: &str) -> Option<String> {
+    let body = rest.strip_prefix('"')?;
+    let mut escaped = false;
+    for (idx, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(body[..idx].to_string());
+        }
+    }
+    None
+}
+
+fn json_inline_dep_pairs(raw: &str) -> Vec<String> {
+    extract_quoted_strings(raw)
+        .into_iter()
+        .collect::<Vec<_>>()
+        .chunks_exact(2)
+        .map(|pair| format!("{}: {}", pair[0], pair[1]))
+        .collect()
+}
+
+fn extract_quoted_strings(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '"' {
+            continue;
+        }
+        let mut value = String::new();
+        let mut closed = false;
+        while let Some(inner) = chars.next() {
+            match inner {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        value.push(escaped);
+                    }
+                }
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                other => value.push(other),
+            }
+        }
+        if closed {
+            out.push(value);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum PySectionKind {
+    DepTable,
+    ProjectArray,
+    KeyedArrays,
+    None,
+}
+
+fn py_section_kind(section: &str) -> PySectionKind {
+    let s = section.trim();
+    if s == "tool.poetry.dependencies" || s == "tool.poetry.dev-dependencies" {
+        PySectionKind::DepTable
+    } else if let Some(rest) = s.strip_prefix("tool.poetry.group.") {
+        if rest.ends_with(".dependencies") {
+            PySectionKind::DepTable
+        } else {
+            PySectionKind::None
+        }
+    } else if s == "project" {
+        PySectionKind::ProjectArray
+    } else if s == "project.optional-dependencies"
+        || s == "dependency-groups"
+        || s == "tool.poetry.extras"
+    {
+        PySectionKind::KeyedArrays
+    } else {
+        PySectionKind::None
+    }
+}
+
+#[derive(Default)]
+struct PySideState {
+    section: String,
+    array_label: Option<String>,
+}
+
+#[derive(Default)]
+struct PyProjectState {
+    old: PySideState,
+    new: PySideState,
+}
+
+impl PyProjectState {
+    fn format_array_dep(label: &str, item: &str) -> String {
+        if label.is_empty() {
+            item.to_string()
+        } else {
+            format!("{label}: {item}")
+        }
+    }
+
+    fn apply_side(side: &mut PySideState, text: &str) -> Vec<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Vec::new();
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            side.section = trimmed
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
+            side.array_label = None;
+            return Vec::new();
+        }
+        if let Some(label) = side.array_label.clone() {
+            let out: Vec<String> = extract_quoted_strings(trimmed)
+                .iter()
+                .map(|item| Self::format_array_dep(&label, item))
+                .collect();
+            if trimmed.contains(']') {
+                side.array_label = None;
+            }
+            return out;
+        }
+        match py_section_kind(&side.section) {
+            PySectionKind::DepTable => split_toml_kv(trimmed)
+                .map(|(k, v)| vec![format!("{k} = {v}")])
+                .unwrap_or_default(),
+            PySectionKind::ProjectArray => {
+                let Some((key, value)) = split_toml_kv(trimmed) else {
+                    return Vec::new();
+                };
+                if key != "dependencies" || !value.starts_with('[') {
+                    return Vec::new();
+                }
+                let out = extract_quoted_strings(&value);
+                if !value.contains(']') {
+                    side.array_label = Some(String::new());
+                }
+                out
+            }
+            PySectionKind::KeyedArrays => {
+                let Some((key, value)) = split_toml_kv(trimmed) else {
+                    return Vec::new();
+                };
+                if !value.starts_with('[') {
+                    return Vec::new();
+                }
+                let out: Vec<String> = extract_quoted_strings(&value)
+                    .iter()
+                    .map(|item| Self::format_array_dep(&key, item))
+                    .collect();
+                if !value.contains(']') {
+                    side.array_label = Some(key);
+                }
+                out
+            }
+            PySectionKind::None => Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, side: DiffSide, text: &str) -> Vec<String> {
+        match side {
+            DiffSide::Old => Self::apply_side(&mut self.old, text),
+            DiffSide::New => Self::apply_side(&mut self.new, text),
+        }
+    }
+}
+
+fn go_mod_labels(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return Vec::new();
+    }
+    let code = trimmed
+        .split_once("//")
+        .map(|(code, _)| code.trim())
+        .unwrap_or(trimmed);
+    if code.is_empty()
+        || code == ")"
+        || code == "("
+        || code.ends_with('(')
+        || code.starts_with("module ")
+        || code.starts_with("go ")
+        || code.starts_with("toolchain ")
+    {
+        return Vec::new();
+    }
+    let normalized = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        Vec::new()
+    } else {
+        vec![normalized]
+    }
+}
+
+fn requirement_labels(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Vec::new();
+    }
+    let mut line = trimmed;
+    if let Some(idx) = line.find(" #") {
+        line = line[..idx].trim();
+    }
+    if let Some(idx) = line.find("\t#") {
+        line = line[..idx].trim();
+    }
+    let line = line.trim_end_matches('\\').trim();
+    if line.is_empty() || line.starts_with('-') {
+        return Vec::new();
+    }
+    vec![line.to_string()]
+}
+
+const MAX_SPLIT_DIFF_ROWS: usize = 1200;
+
+fn split_diff_cell(
+    line_no: Option<usize>,
+    text: Option<String>,
+    fg: u32,
+    bg: Option<u32>,
+    border_left: bool,
+) -> Div {
+    let mut cell = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .px_2()
+        .gap_2()
+        .when_some(bg, |el, color| el.bg(rgb(color)));
+    if border_left {
+        cell = cell.border_l_1().border_color(rgb(theme::BORDER_SOFT));
+    }
+    cell.child(
+        div()
+            .w(px(30.))
+            .flex_none()
+            .text_right()
+            .font_family(mono_font())
+            .text_size(px(10.))
+            .text_color(rgb(theme::TEXT_DIM))
+            .child(line_no.map(|n| n.to_string()).unwrap_or_default()),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .font_family(mono_font())
+            .text_size(px(11.))
+            .line_height(px(17.))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_color(rgb(fg))
+            .child(text.unwrap_or_default()),
+    )
+}
+
+fn split_diff_row(left: Div, right: Div) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_w_0()
+        .child(left)
+        .child(right)
+}
+
+fn split_diff_meta_row(label: &str, bg: u32, fg: u32) -> Div {
+    div()
+        .px_3()
+        .py(px(2.))
+        .bg(rgb(bg))
+        .font_family(mono_font())
+        .text_size(px(10.))
+        .text_color(rgb(fg))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(label.to_string())
+}
+
+/// Real side-by-side aligned diff viewer built directly from unified diff
+/// hunks. Tracks whether the cursor is inside a hunk so content lines that
+/// happen to start with `---` / `+++` are treated as removed/added lines
+/// rather than file headers, keeping both columns and line numbers aligned.
 fn render_git_split_diff(text: &str) -> Div {
     let mut rows = div().flex().flex_col().w_full();
     let mut old_ln: usize = 1;
@@ -3703,126 +4320,110 @@ fn render_git_split_diff(text: &str) -> Div {
     let mut removed: Vec<(usize, &str)> = Vec::new();
     let mut added: Vec<(usize, &str)> = Vec::new();
     let mut emitted = 0usize;
+    let mut in_hunk = false;
+    let mut truncated = false;
 
     let flush_pending = |rows: &mut Div,
                          removed: &mut Vec<(usize, &str)>,
                          added: &mut Vec<(usize, &str)>,
-                         emitted: &mut usize| {
+                         emitted: &mut usize|
+     -> bool {
         let count = removed.len().max(added.len());
+        let mut dropped = false;
         for i in 0..count {
-            if *emitted >= 1200 {
+            if *emitted >= MAX_SPLIT_DIFF_ROWS {
+                dropped = true;
                 break;
             }
             let left = removed.get(i).copied();
             let right = added.get(i).copied();
-            let l_bg = if left.is_some() { 0x2b171b } else { theme::BG_DEEP };
-            let r_bg = if right.is_some() { 0x13271e } else { theme::BG_DEEP };
-            let l_cell = div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .bg(rgb(l_bg))
-                .px_2()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(30.))
-                        .flex_none()
-                        .text_right()
-                        .font_family(mono_font())
-                        .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .child(left.map(|(n, _)| n.to_string()).unwrap_or_default()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono_font())
-                        .text_size(px(11.))
-                        .line_height(px(17.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_color(rgb(if left.is_some() { theme::RED } else { theme::TEXT_DIM }))
-                        .child(left.map(|(_, s)| format!("-{s}")).unwrap_or_default()),
-                );
-            let r_cell = div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .bg(rgb(r_bg))
-                .border_l_1()
-                .border_color(rgb(theme::BORDER_SOFT))
-                .px_2()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(30.))
-                        .flex_none()
-                        .text_right()
-                        .font_family(mono_font())
-                        .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .child(right.map(|(n, _)| n.to_string()).unwrap_or_default()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono_font())
-                        .text_size(px(11.))
-                        .line_height(px(17.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_color(rgb(if right.is_some() { theme::GREEN } else { theme::TEXT_DIM }))
-                        .child(right.map(|(_, s)| format!("+{s}")).unwrap_or_default()),
-                );
-            *rows = std::mem::replace(rows, div()).child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .min_w_0()
-                    .child(l_cell)
-                    .child(r_cell),
+            let l_cell = split_diff_cell(
+                left.map(|(n, _)| n),
+                left.map(|(_, s)| format!("-{s}")),
+                if left.is_some() {
+                    theme::RED
+                } else {
+                    theme::TEXT_DIM
+                },
+                Some(if left.is_some() {
+                    0x2b171b
+                } else {
+                    theme::BG_DEEP
+                }),
+                false,
             );
+            let r_cell = split_diff_cell(
+                right.map(|(n, _)| n),
+                right.map(|(_, s)| format!("+{s}")),
+                if right.is_some() {
+                    theme::GREEN
+                } else {
+                    theme::TEXT_DIM
+                },
+                Some(if right.is_some() {
+                    0x13271e
+                } else {
+                    theme::BG_DEEP
+                }),
+                true,
+            );
+            *rows = std::mem::replace(rows, div()).child(split_diff_row(l_cell, r_cell));
             *emitted += 1;
         }
         removed.clear();
         added.clear();
+        dropped
     };
 
     for line in text.lines() {
-        if emitted >= 1200 {
+        if emitted >= MAX_SPLIT_DIFF_ROWS {
+            truncated = true;
             break;
         }
-        if line.starts_with("diff --git")
-            || line.starts_with("index ")
-            || line.starts_with("--- ")
-            || line.starts_with("+++ ")
+        if line.starts_with("diff --git") {
+            if flush_pending(&mut rows, &mut removed, &mut added, &mut emitted) {
+                truncated = true;
+            }
+            if emitted >= MAX_SPLIT_DIFF_ROWS {
+                truncated = true;
+                break;
+            }
+            in_hunk = false;
+            rows = rows.child(split_diff_meta_row(line, theme::BG_PANEL, theme::TEXT_DIM));
+            emitted += 1;
+            continue;
+        }
+        if !in_hunk
+            && (line.starts_with("index ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ ")
+                || line.starts_with("new file mode")
+                || line.starts_with("deleted file mode")
+                || line.starts_with("similarity index")
+                || line.starts_with("rename from")
+                || line.starts_with("rename to")
+                || line.starts_with("Binary files "))
         {
-            flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py(px(2.))
-                    .bg(rgb(theme::BG_PANEL))
-                    .font_family(mono_font())
-                    .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(line.to_string()),
-            );
+            if flush_pending(&mut rows, &mut removed, &mut added, &mut emitted) {
+                truncated = true;
+            }
+            if emitted >= MAX_SPLIT_DIFF_ROWS {
+                truncated = true;
+                break;
+            }
+            rows = rows.child(split_diff_meta_row(line, theme::BG_PANEL, theme::TEXT_DIM));
             emitted += 1;
             continue;
         }
         if line.starts_with("@@") {
-            flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
+            if flush_pending(&mut rows, &mut removed, &mut added, &mut emitted) {
+                truncated = true;
+            }
+            if emitted >= MAX_SPLIT_DIFF_ROWS {
+                truncated = true;
+                break;
+            }
+            in_hunk = true;
             if let Some(inner) = line.strip_prefix("@@").and_then(|s| s.split("@@").next()) {
                 let mut parts = inner.split_whitespace();
                 if let Some(o) = parts.next().and_then(|s| s.strip_prefix('-')) {
@@ -3836,105 +4437,75 @@ fn render_git_split_diff(text: &str) -> Div {
                     }
                 }
             }
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py(px(2.))
-                    .bg(rgb(theme::BLUE_SOFT))
-                    .font_family(mono_font())
-                    .text_size(px(10.))
-                    .text_color(rgb(theme::BLUE))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(line.to_string()),
-            );
+            rows = rows.child(split_diff_meta_row(line, theme::BLUE_SOFT, theme::BLUE));
             emitted += 1;
+            continue;
+        }
+        if !in_hunk {
             continue;
         }
         if let Some(rest) = line.strip_prefix('-') {
             removed.push((old_ln, rest));
             old_ln += 1;
-        } else if let Some(rest) = line.strip_prefix('+') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
             added.push((new_ln, rest));
             new_ln += 1;
-        } else if let Some(rest) = line.strip_prefix(' ') {
-            flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
-            let l_cell = div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .px_2()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(30.))
-                        .flex_none()
-                        .text_right()
-                        .font_family(mono_font())
-                        .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .child(old_ln.to_string()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono_font())
-                        .text_size(px(11.))
-                        .line_height(px(17.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(rest.to_string()),
-                );
-            let r_cell = div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .border_l_1()
-                .border_color(rgb(theme::BORDER_SOFT))
-                .px_2()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(30.))
-                        .flex_none()
-                        .text_right()
-                        .font_family(mono_font())
-                        .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .child(new_ln.to_string()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono_font())
-                        .text_size(px(11.))
-                        .line_height(px(17.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(rest.to_string()),
-                );
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .min_w_0()
-                    .child(l_cell)
-                    .child(r_cell),
-            );
-            old_ln += 1;
-            new_ln += 1;
-            emitted += 1;
+            continue;
         }
+        let context = if let Some(rest) = line.strip_prefix(' ') {
+            Some(rest)
+        } else if line.is_empty() {
+            // Some diff producers strip the leading space from empty context lines.
+            Some("")
+        } else {
+            None
+        };
+        let Some(rest) = context else {
+            // `\ No newline at end of file` and other non-line annotations.
+            continue;
+        };
+        if flush_pending(&mut rows, &mut removed, &mut added, &mut emitted) {
+            truncated = true;
+        }
+        if emitted >= MAX_SPLIT_DIFF_ROWS {
+            truncated = true;
+            break;
+        }
+        let l_cell = split_diff_cell(
+            Some(old_ln),
+            Some(rest.to_string()),
+            theme::TEXT_MUTED,
+            None,
+            false,
+        );
+        let r_cell = split_diff_cell(
+            Some(new_ln),
+            Some(rest.to_string()),
+            theme::TEXT_MUTED,
+            None,
+            true,
+        );
+        rows = rows.child(split_diff_row(l_cell, r_cell));
+        old_ln += 1;
+        new_ln += 1;
+        emitted += 1;
     }
-    flush_pending(&mut rows, &mut removed, &mut added, &mut emitted);
+    if flush_pending(&mut rows, &mut removed, &mut added, &mut emitted) {
+        truncated = true;
+    }
+    if truncated {
+        rows = rows.child(
+            div()
+                .px_3()
+                .py_1()
+                .text_size(px(10.))
+                .text_color(rgb(theme::AMBER))
+                .child(format!(
+                    "Split diff truncated at {MAX_SPLIT_DIFF_ROWS} rows. Use Unified view for the full diff."
+                )),
+        );
+    }
     rows
 }

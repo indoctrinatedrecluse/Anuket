@@ -52,7 +52,8 @@ pub use highlight::{HighlightKind, LexState, Span};
 pub use languages::{DetectedFramework, LanguageDef, LexerKind};
 pub use lsp::{
     LspClient, LspCodeAction, LspCompletionItem, LspHover, LspLaunch, LspLocation, LspManager,
-    LspPosition, LspRange, LspStatus, launch_for_language, parse_code_action_result,
+    LspPosition, LspRange, LspStatus, launch_for_language, parse_code_action_result, path_to_uri,
+    uri_to_path,
 };
 pub use notifications::{
     ActionKind, Notification, NotificationAction, NotificationCategory, NotificationCenter,

@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
@@ -199,62 +199,71 @@ pub(crate) struct EditorTab {
     pub(crate) lsp_synced_version: u64,
     /// Per-line Git HEAD diff gutter status (0-based row -> Added/Modified/Deleted).
     pub(crate) diff_gutter: std::collections::HashMap<usize, DiffGutterKind>,
+    /// Git `HEAD` blob content for this file (`None` when the workspace is not a
+    /// Git work tree, `Some("")` for untracked or newly added files).
+    pub(crate) diff_baseline: Option<String>,
     pub(crate) external_checked: bool,
     pub(crate) resolution: Option<FileResolution>,
 }
 
-/// Compute real per-line Git diff gutter status for `rel_path` relative to `HEAD`.
-pub(crate) fn compute_diff_gutter(
-    root: &std::path::Path,
-    rel_path: &str,
-) -> std::collections::HashMap<usize, DiffGutterKind> {
-    let mut map = std::collections::HashMap::new();
+/// Read the `HEAD` blob for `rel_path` from the Git repository containing
+/// `root`. Returns `None` when `root` is not inside a Git work tree,
+/// `Some("")` when the path does not exist in `HEAD` (untracked, staged-new or
+/// unborn `HEAD`), and `Some(text)` for tracked files.
+pub(crate) fn read_head_baseline(root: &Path, rel_path: &str) -> Option<String> {
+    let inside = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .ok()?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return None;
+    }
+    let prefix = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    let spec = format!("HEAD:{}{}", prefix, rel_path.replace('\\', "/"));
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["diff", "-U0", "HEAD", "--", rel_path])
-        .output();
-    let Ok(out) = output else {
-        return map;
+        .args(["show", &spec])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        // Path is not tracked in HEAD: mark the whole file as newly added.
+        Some(String::new())
+    }
+}
+
+/// Compute gutter marks from a stored `HEAD` baseline and the current buffer
+/// text. Returns an empty map when the workspace is not a Git work tree.
+pub(crate) fn diff_gutter_for(
+    baseline: Option<&str>,
+    current: &str,
+) -> std::collections::HashMap<usize, DiffGutterKind> {
+    let Some(baseline) = baseline else {
+        return std::collections::HashMap::new();
     };
-    if !out.status.success() {
-        return map;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if !line.starts_with("@@ ") {
-            continue;
-        }
-        let Some(inner) = line.strip_prefix("@@ ").and_then(|s| s.split(" @@").next()) else {
-            continue;
-        };
-        let mut parts = inner.split_whitespace();
-        let old_part = parts.next().and_then(|s| s.strip_prefix('-')).unwrap_or("0,0");
-        let new_part = parts.next().and_then(|s| s.strip_prefix('+')).unwrap_or("0,0");
-        let parse_range = |spec: &str| -> (usize, usize) {
-            let mut it = spec.split(',');
-            let start = it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-            let count = it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
-            (start, count)
-        };
-        let (_old_start, old_count) = parse_range(old_part);
-        let (new_start, new_count) = parse_range(new_part);
-        if new_count == 0 {
-            let row = new_start.saturating_sub(1);
-            map.insert(row, DiffGutterKind::Deleted);
-        } else {
-            let kind = if old_count == 0 {
-                DiffGutterKind::Added
-            } else {
-                DiffGutterKind::Modified
+    anuket_git::diff_line_marks(baseline, current)
+        .into_iter()
+        .map(|(row, kind)| {
+            let kind = match kind {
+                anuket_git::LineDiffKind::Added => DiffGutterKind::Added,
+                anuket_git::LineDiffKind::Modified => DiffGutterKind::Modified,
+                anuket_git::LineDiffKind::Deleted => DiffGutterKind::Deleted,
             };
-            let first = new_start.saturating_sub(1);
-            for offset in 0..new_count {
-                map.insert(first + offset, kind);
-            }
-        }
-    }
-    map
+            (row, kind)
+        })
+        .collect()
 }
 
 impl EditorTab {
@@ -325,10 +334,16 @@ pub(crate) struct IdeState {
     pub(crate) preview_mode: bool,
     /// Per-file 1-based breakpoints synced to any live DAP session.
     pub(crate) breakpoints: std::collections::BTreeMap<String, std::collections::BTreeSet<u32>>,
+    /// Code actions returned by the language server for the cursor position.
+    pub(crate) code_actions: Vec<anuket_ide::LspCodeAction>,
+    pub(crate) code_action_selected: usize,
+    pub(crate) code_actions_visible: bool,
     /// Active stdio Debug Adapter Protocol client, if launched.
     pub(crate) dap: Option<Arc<anuket_ide::DapClient>>,
     /// Latest normalized DAP debug state snapshot.
     pub(crate) dap_state: anuket_ide::DapDebugState,
+    /// Last observed `DapClient::state_version()` for the live session.
+    pub(crate) dap_version: u64,
     /// Human-readable DAP status or last error.
     pub(crate) dap_status: Option<String>,
     /// Selected index into `ide_dap_available_adapters()`.
@@ -336,6 +351,10 @@ pub(crate) struct IdeState {
     pub(crate) debug_scroll: ScrollHandle,
     /// Cached real `git blame` line summary `(rel_path, line_1based, text)`.
     pub(crate) blame_info: Option<(String, u32, String)>,
+    /// Cached conflict audit refreshed whenever extensions or SDK state change.
+    pub(crate) ext_audit: anuket_ide::ConflictAudit,
+    /// Cached installed/missing toolchain report per enabled extension.
+    pub(crate) ext_toolchains: Vec<anuket_ide::ExtensionToolchainReport>,
 }
 
 impl IdeState {
@@ -373,12 +392,18 @@ impl IdeState {
             lsp_generation: 0,
             preview_mode: false,
             breakpoints: std::collections::BTreeMap::new(),
+            code_actions: Vec::new(),
+            code_action_selected: 0,
+            code_actions_visible: false,
             dap: None,
             dap_state: anuket_ide::DapDebugState::default(),
+            dap_version: 0,
             dap_status: None,
             dap_adapter_idx: 0,
             debug_scroll: ScrollHandle::new(),
             blame_info: None,
+            ext_audit: anuket_ide::ConflictAudit::default(),
+            ext_toolchains: Vec::new(),
         }
     }
 }
@@ -479,6 +504,37 @@ fn char_col_to_utf16(line: &str, char_col: usize) -> u32 {
         .sum()
 }
 
+/// Convert a UTF-16 code-unit column (LSP) back into a scalar-value column.
+fn utf16_col_to_char_col(line: &str, utf16_col: u32) -> usize {
+    let mut units = 0u32;
+    for (index, ch) in line.chars().enumerate() {
+        if units >= utf16_col {
+            return index;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    line.chars().count()
+}
+
+/// Apply a set of LSP text edits (UTF-16 ranges) to a document. Edits are
+/// applied from the end of the buffer backwards so earlier offsets stay valid.
+fn apply_lsp_edits_to_doc(doc: &mut Document, edits: &[(anuket_ide::LspRange, String)]) {
+    let mut ordered: Vec<&(anuket_ide::LspRange, String)> = edits.iter().collect();
+    ordered.sort_by(|a, b| {
+        (b.0.start.line, b.0.start.character).cmp(&(a.0.start.line, a.0.start.character))
+    });
+    for (range, new_text) in ordered {
+        let rows = doc.line_count();
+        let sr = (range.start.line as usize).min(rows.saturating_sub(1));
+        let er = (range.end.line as usize).min(rows.saturating_sub(1));
+        let sline = doc.line(sr).to_string();
+        let eline = doc.line(er).to_string();
+        let sc = utf16_col_to_char_col(&sline, range.start.character);
+        let ec = utf16_col_to_char_col(&eline, range.end.character);
+        let _ = doc.replace_range(sr, sc, er, ec, new_text);
+    }
+}
+
 fn lsp_completion_kind(kind: Option<u64>) -> CompletionKind {
     match kind {
         Some(2) => CompletionKind::Method,
@@ -542,6 +598,7 @@ fn recompute_tab(tab: &mut EditorTab) {
         .unwrap_or_else(|| languages::detect_language(&tab.path, Some(&text)));
     tab.highlight = highlight::highlight_text(language, &text);
     tab.highlight_version = tab.doc.version;
+    tab.diff_gutter = diff_gutter_for(tab.diff_baseline.as_deref(), &text);
     recompute_tab_diagnostics(tab);
 }
 
@@ -629,9 +686,47 @@ pub(crate) fn char_input(key: &str, key_char: Option<&str>, mods: Modifiers) -> 
     None
 }
 
+/// Lowercase `line` using full Unicode folding while recording, for every
+/// folded char, the original byte range it came from: `(fold_start, fold_end,
+/// orig_start, orig_end)`. Expansion such as `İ` -> `i` + combining dot is
+/// preserved so matches can be mapped back onto the original line safely.
+fn fold_with_map(line: &str) -> (String, Vec<(usize, usize, usize, usize)>) {
+    let mut folded = String::with_capacity(line.len());
+    let mut map: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(line.len());
+    for (orig_start, ch) in line.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            let fold_start = folded.len();
+            folded.push(lower);
+            let fold_end = folded.len();
+            map.push((fold_start, fold_end, orig_start, orig_end));
+        }
+    }
+    (folded, map)
+}
+
+/// Map a byte offset in folded text to the start of the originating char.
+fn orig_start_for_fold(map: &[(usize, usize, usize, usize)], fold_byte: usize) -> Option<usize> {
+    map.iter()
+        .find(|(fold_start, fold_end, _, _)| fold_byte >= *fold_start && fold_byte < *fold_end)
+        .map(|(_, _, orig_start, _)| *orig_start)
+}
+
+/// Map an exclusive end offset in folded text to the end of the originating
+/// char. An offset landing mid-expansion maps to the end of that char so the
+/// replacement never splits a multi-byte scalar.
+fn orig_end_for_fold(map: &[(usize, usize, usize, usize)], fold_end: usize) -> Option<usize> {
+    map.iter()
+        .find(|(fold_start, fold_end_byte, _, _)| {
+            fold_end > *fold_start && fold_end <= *fold_end_byte
+        })
+        .map(|(_, _, _, orig_end)| *orig_end)
+}
+
 /// Replace every occurrence of `query` (line by line) returning the new text
-/// and the replacement count. Case-insensitive matching uses ASCII folding so
-/// byte offsets stay aligned for column reporting.
+/// and the replacement count. Case-insensitive matching uses full Unicode
+/// lowercasing with a byte map back to the original line so offsets stay on
+/// char boundaries for non-ASCII text.
 pub(crate) fn replace_matches(
     text: &str,
     query: &str,
@@ -646,31 +741,106 @@ pub(crate) fn replace_matches(
     let needle = if case_sensitive {
         query.to_string()
     } else {
-        query.to_ascii_lowercase()
+        query.to_lowercase()
     };
     for (idx, line) in text.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
-        let haystack = if case_sensitive {
-            line.to_string()
-        } else {
-            line.to_ascii_lowercase()
-        };
-        let mut from = 0usize;
+        if case_sensitive {
+            let mut from = 0usize;
+            loop {
+                let Some(pos) = line[from..].find(&needle) else {
+                    out.push_str(&line[from..]);
+                    break;
+                };
+                let byte_idx = from + pos;
+                out.push_str(&line[from..byte_idx]);
+                out.push_str(replacement);
+                count += 1;
+                from = byte_idx + needle.len();
+            }
+            continue;
+        }
+        let (haystack, map) = fold_with_map(line);
+        let mut fold_from = 0usize;
+        let mut orig_from = 0usize;
         loop {
-            let Some(pos) = haystack[from..].find(&needle) else {
-                out.push_str(&line[from..]);
+            let Some(pos) = haystack[fold_from..].find(&needle) else {
+                out.push_str(&line[orig_from..]);
                 break;
             };
-            let byte_idx = from + pos;
-            out.push_str(&line[from..byte_idx]);
+            let fold_start = fold_from + pos;
+            let fold_end = fold_start + needle.len();
+            let orig_start = orig_start_for_fold(&map, fold_start)
+                .unwrap_or(line.len())
+                .max(orig_from);
+            let orig_end = orig_end_for_fold(&map, fold_end)
+                .unwrap_or(line.len())
+                .max(orig_start);
+            out.push_str(&line[orig_from..orig_start]);
             out.push_str(replacement);
             count += 1;
-            from = byte_idx + needle.len();
+            fold_from = fold_end;
+            orig_from = orig_end;
         }
     }
     (out, count)
+}
+
+/// Parse RFC-4180 style delimited text (CSV/TSV) into rows of fields.
+///
+/// Handles double-quoted fields, escaped quotes (`""`), embedded delimiters
+/// and newlines, CRLF/LF line endings and a leading UTF-8 BOM. Blank lines
+/// between records are skipped and a trailing newline does not emit a phantom
+/// empty row.
+pub(crate) fn parse_delimited(text: &str, delim: char) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' && !field_started {
+            in_quotes = true;
+            field_started = true;
+        } else if ch == delim {
+            row.push(std::mem::take(&mut field));
+            field_started = false;
+        } else if ch == '\n' || ch == '\r' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if field_started || !field.is_empty() || !row.is_empty() {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            field_started = false;
+        } else {
+            field.push(ch);
+            field_started = true;
+        }
+    }
+    if field_started || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
 }
 
 // ---------------------------------------------------------------------------
@@ -811,8 +981,6 @@ impl Shell {
         snap.diagnostics
             .retain(|d| !changed_norm.contains(&d.location.file.replace('\\', "/")));
 
-        let mut total_errors = 0usize;
-        let mut total_warnings = 0usize;
         for tab in &self.ide.tabs {
             let norm = tab.path.replace('\\', "/");
             if !changed_norm.contains(&norm) {
@@ -833,8 +1001,6 @@ impl Shell {
                     exec.clone(),
                 ));
             }
-            total_errors += file_errors;
-            total_warnings += file_warnings;
             self.model
                 .push_event(anuket_events::Event::now(anuket_events::EventKind::DiagnosticsUpdated {
                     source: "lsp".to_string(),
@@ -862,7 +1028,34 @@ impl Shell {
             .map(|t| t.path.clone())
             .collect();
         let _ = snap.save(&root);
-        let _ = (total_errors, total_warnings);
+    }
+
+    /// Persist the current debugger state into `.anuket/intelligence.json` so
+    /// the agent bridge (`ide_get_debug_state`) and prompt context observe
+    /// live breakpoints, threads, frames and variables.
+    fn ide_publish_debug_state(&self) {
+        if self.model.project_root.trim().is_empty() {
+            return;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let mut snap = anuket_ide::bridge::IdeIntelligenceSnapshot::load(&root);
+        let has_session = self.ide.dap.is_some()
+            || self.ide.dap_state.active
+            || self.ide.dap_state.paused
+            || !self.ide.dap_state.breakpoints.is_empty();
+        snap.debug = if has_session {
+            Some(self.ide.dap_state.clone())
+        } else {
+            None
+        };
+        snap.updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if snap.execution.workspace_root.is_empty() {
+            snap.execution.workspace_root = self.model.project_root.clone();
+        }
+        let _ = snap.save(&root);
     }
 
     /// Entering the IDE: spawn the terminal, restore/open the focus plan files
@@ -947,7 +1140,9 @@ impl Shell {
             Some(plan.clone())
         };
         self.model.ide_focus = plan;
+        self.ide_sync_extensions();
         self.ide.initialized = true;
+        self.refresh_ide_diff_baselines();
         self.ide_sync_handoff_diagnostics();
         self.model.persist_handoff();
         cx.notify();
@@ -1053,6 +1248,8 @@ impl Shell {
             .min(doc.line_count().saturating_sub(1));
         let highlight_version = doc.version;
         let external_checked = false;
+        let diff_baseline = read_head_baseline(&root, &rel);
+        let diff_gutter = diff_gutter_for(diff_baseline.as_deref(), &text);
         let tab = EditorTab {
             path: rel.clone(),
             language_id,
@@ -1066,7 +1263,8 @@ impl Shell {
             diagnostics: tab_diagnostics,
             lsp_diagnostics: Vec::new(),
             lsp_synced_version: u64::MAX,
-            diff_gutter: compute_diff_gutter(&PathBuf::from(&self.model.project_root), &rel),
+            diff_gutter,
+            diff_baseline,
             external_checked,
             resolution: Some(resolution),
         };
@@ -1159,8 +1357,10 @@ impl Shell {
             let path = tab.path.clone();
             match tab.doc.save() {
                 Ok(()) => {
-                    tab.diff_gutter =
-                        compute_diff_gutter(&PathBuf::from(&self.model.project_root), &path);
+                    tab.diff_baseline =
+                        read_head_baseline(&PathBuf::from(&self.model.project_root), &path);
+                    let text = tab.doc.text();
+                    tab.diff_gutter = diff_gutter_for(tab.diff_baseline.as_deref(), &text);
                     Ok(path)
                 }
                 Err(err) => Err((path, err)),
@@ -1270,6 +1470,8 @@ impl Shell {
             clamp_cursor(tab);
             recompute_tab(tab);
         }
+        self.ide.code_actions_visible = false;
+        self.ide.code_actions.clear();
         if let Some(path) = path {
             self.model.ide_handoff.note_ide_change(&path);
         }
@@ -1566,17 +1768,23 @@ impl Shell {
         let root = PathBuf::from(&self.model.project_root);
         let computed = self.ide.tabs.get(idx).map(|tab| {
             let text = tab.doc.text();
-            let mut checked = diagnostics::check_text(
+            let (mut checked, external) = diagnostics::check_text_parts(
                 Some(&root),
                 &tab.path,
                 &tab.language_id,
                 &text,
                 true,
             );
+            merge_tab_diagnostics(&mut checked, &external);
             merge_tab_diagnostics(&mut checked, &tab.lsp_diagnostics);
-            (tab.path.clone(), checked)
+            let ext_id = tab
+                .resolution
+                .as_ref()
+                .map(|res| res.extension_id.clone())
+                .unwrap_or_else(|| "external-checker".to_string());
+            (tab.path.clone(), ext_id, external, checked)
         });
-        let Some((path, checked)) = computed else {
+        let Some((path, ext_id, external, checked)) = computed else {
             return;
         };
         let errors = checked
@@ -1594,6 +1802,14 @@ impl Shell {
         self.ide.panel = IdePanel::Problems;
         self.ide_sync_handoff_diagnostics();
         self.ide_notify_problem_status();
+        if !external.is_empty() {
+            self.model.extensions.report_external_check_results(
+                &mut self.model.notifications,
+                &ext_id,
+                &path,
+                &external,
+            );
+        }
         self.model.persist_handoff();
         self.ide.status_flash = Some(format!(
             "External checks on {path}: {errors} error(s), {warnings} warning(s)"
@@ -1603,7 +1819,9 @@ impl Shell {
 
     pub(crate) fn ide_recheck_all(&mut self, cx: &mut Context<Self>) {
         let mut count = 0usize;
+        let root = PathBuf::from(&self.model.project_root);
         for tab in &mut self.ide.tabs {
+            tab.diff_baseline = read_head_baseline(&root, &tab.path);
             recompute_tab(tab);
             tab.external_checked = false;
             count += 1;
@@ -1617,6 +1835,22 @@ impl Shell {
             counts.errors, counts.warnings
         ));
         cx.notify();
+    }
+
+    /// Re-read the Git `HEAD` baseline for every open editor tab and rebuild its
+    /// diff gutter against the live buffer. Keeps the gutter accurate after Git
+    /// operations (commit, checkout, stash, discard) and when returning from
+    /// another surface.
+    pub(crate) fn refresh_ide_diff_baselines(&mut self) {
+        if self.ide.tabs.is_empty() {
+            return;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        for tab in &mut self.ide.tabs {
+            tab.diff_baseline = read_head_baseline(&root, &tab.path);
+            let text = tab.doc.text();
+            tab.diff_gutter = diff_gutter_for(tab.diff_baseline.as_deref(), &text);
+        }
     }
 
     /// Update the shared problems notification: dedupe keeps one entry that
@@ -1703,10 +1937,22 @@ impl Shell {
         self.model.notifications.push(draft);
     }
 
+    /// Re-run the extension conflict/toolchain engines, publishing deduped
+    /// notifications and refreshing the cached dashboard snapshot.
+    pub(crate) fn ide_sync_extensions(&mut self) {
+        let report = self
+            .model
+            .extensions
+            .reconcile(&self.model.sdk, &mut self.model.notifications);
+        self.ide.ext_audit = report.conflicts;
+        self.ide.ext_toolchains = report.toolchains;
+    }
+
     pub(crate) fn ide_refresh_workspace(&mut self, cx: &mut Context<Self>) {
         self.refresh_workspace();
         let root = PathBuf::from(&self.model.project_root);
         self.model.sdk = sdk::detect(&root);
+        self.ide_sync_extensions();
         self.ide_refresh_tab_resolutions(cx);
         self.ide.status_flash = Some(format!(
             "Workspace refreshed · {} entries · {} toolchain(s)",
@@ -1732,6 +1978,8 @@ impl Shell {
         }
         let root = PathBuf::from(&self.model.project_root);
         self.model.sdk = sdk::detect(&root);
+        self.ide_sync_extensions();
+        self.ide_refresh_tab_resolutions(cx);
         let message = format!(
             "Detected {} toolchain(s), {} manifest(s), {} framework(s)",
             self.model.sdk.toolchains.len(),
@@ -1766,10 +2014,26 @@ impl Shell {
         let currently = self.model.extensions.is_enabled(id);
         if self.model.extensions.set_enabled(id, !currently) {
             let _ = self.model.extensions.save();
+            let next = if currently { "disabled" } else { "enabled" };
             self.ide.ext_status = Some(format!(
                 "{} {name}",
                 if currently { "Disabled" } else { "Enabled" }
             ));
+            self.model.extensions.report_extension_event(
+                &mut self.model.notifications,
+                id,
+                NotificationLevel::Info,
+                &format!(
+                    "{} · {name}",
+                    if currently {
+                        "Extension disabled"
+                    } else {
+                        "Extension enabled"
+                    }
+                ),
+                &format!("Extension '{name}' ({id}) was {next} in this workspace."),
+            );
+            self.ide_sync_extensions();
             self.ide_refresh_tab_resolutions(cx);
             self.ide_notify_problem_status();
             self.model.persist_handoff();
@@ -1781,6 +2045,14 @@ impl Shell {
         if self.model.extensions.set_override(pattern, extension_id) {
             let _ = self.model.extensions.save();
             self.ide.ext_status = Some(format!("Override {pattern} → {extension_id}"));
+            self.model.extensions.report_extension_event(
+                &mut self.model.notifications,
+                extension_id,
+                NotificationLevel::Info,
+                &format!("Override set · {pattern}"),
+                &format!("Files matching '{pattern}' now resolve via '{extension_id}'."),
+            );
+            self.ide_sync_extensions();
             self.ide_refresh_tab_resolutions(cx);
             self.ide_notify_problem_status();
             self.model.persist_handoff();
@@ -1789,9 +2061,24 @@ impl Shell {
     }
 
     pub(crate) fn ide_clear_override(&mut self, pattern: &str, cx: &mut Context<Self>) {
+        let previous = self
+            .model
+            .extensions
+            .overrides()
+            .get(pattern)
+            .cloned()
+            .unwrap_or_default();
         if self.model.extensions.clear_override(pattern) {
             let _ = self.model.extensions.save();
             self.ide.ext_status = Some(format!("Cleared override {pattern}"));
+            self.model.extensions.report_extension_event(
+                &mut self.model.notifications,
+                &previous,
+                NotificationLevel::Info,
+                &format!("Override cleared · {pattern}"),
+                &format!("Removed explicit resolution override for '{pattern}'."),
+            );
+            self.ide_sync_extensions();
             self.ide_refresh_tab_resolutions(cx);
             self.ide_notify_problem_status();
             self.model.persist_handoff();
@@ -2318,6 +2605,179 @@ impl Shell {
         cx.notify();
     }
 
+    /// Ask the language server for code actions (quick fixes, refactors) at the
+    /// cursor and surface them in a picker. Enter applies the selected action.
+    pub(crate) fn ide_lsp_code_actions(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to request code actions".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(tab) = self.ide.tabs.get(idx) else {
+            return;
+        };
+        let root = PathBuf::from(&self.model.project_root);
+        let abs = root.join(&tab.path);
+        let row = tab.cursor_row.min(tab.doc.line_count().saturating_sub(1));
+        let line_text = tab.doc.line(row).to_string();
+        let col = tab.cursor_col.min(line_text.chars().count());
+        let position = char_col_to_utf16(&line_text, col);
+        let actions = manager.code_actions(&abs, &tab.language_id, row as u32, position);
+        if actions.is_empty() {
+            let hint = match manager.status(&tab.language_id) {
+                anuket_ide::LspStatus::Running { program } => {
+                    format!(" ({program} returned no actions)")
+                }
+                anuket_ide::LspStatus::Starting { program } => {
+                    format!(" ({program} is still starting)")
+                }
+                anuket_ide::LspStatus::Unavailable { reason } => {
+                    format!(" ({})", truncate(&reason, 56))
+                }
+                anuket_ide::LspStatus::NotConfigured => {
+                    " (no language server configured)".to_string()
+                }
+            };
+            self.ide.code_actions.clear();
+            self.ide.code_actions_visible = false;
+            self.ide.status_flash = Some(format!("No code actions at cursor{hint}"));
+            cx.notify();
+            return;
+        }
+        let count = actions.len();
+        let preferred = actions.iter().position(|a| a.is_preferred).unwrap_or(0);
+        self.ide.code_actions = actions;
+        self.ide.code_action_selected = preferred.min(count.saturating_sub(1));
+        self.ide.code_actions_visible = true;
+        self.ide.completions.visible = false;
+        self.ide.status_flash =
+            Some(format!("{count} code action(s) — Enter to apply, Esc to dismiss"));
+        cx.notify();
+    }
+
+    pub(crate) fn ide_code_action_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.ide.code_actions.len();
+        if count == 0 {
+            return;
+        }
+        let next = if delta < 0 {
+            self.ide.code_action_selected.saturating_sub(1)
+        } else {
+            (self.ide.code_action_selected + 1).min(count - 1)
+        };
+        self.ide.code_action_selected = next;
+        cx.notify();
+    }
+
+    pub(crate) fn ide_dismiss_code_actions(&mut self, cx: &mut Context<Self>) {
+        self.ide.code_actions_visible = false;
+        self.ide.code_actions.clear();
+        self.ide.code_action_selected = 0;
+        cx.notify();
+    }
+
+    /// Apply the text edits of the code action at `index` across open tabs and
+    /// disk files. Multi-file edits are grouped per file and applied from the
+    /// end of each buffer so earlier offsets stay valid.
+    pub(crate) fn ide_accept_code_action_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(action) = self.ide.code_actions.get(index).cloned() else {
+            return;
+        };
+        self.ide.code_actions_visible = false;
+        self.ide.code_actions.clear();
+        self.ide.code_action_selected = 0;
+        if action.edits.is_empty() {
+            self.ide.status_flash = Some(format!("`{}` has no text edits to apply", action.title));
+            cx.notify();
+            return;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let root_str = self.model.project_root.clone();
+        let mut by_path: std::collections::BTreeMap<String, Vec<(anuket_ide::LspRange, String)>> =
+            std::collections::BTreeMap::new();
+        for (uri, range, new_text) in &action.edits {
+            let raw_path = if uri.starts_with("file://") {
+                anuket_ide::uri_to_path(uri)
+            } else {
+                uri.clone()
+            };
+            let rel = normalize_relative(&root_str, &raw_path);
+            by_path
+                .entry(rel)
+                .or_default()
+                .push((*range, new_text.clone()));
+        }
+        let mut applied_files: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut focus_tab: Option<usize> = None;
+        for (rel, edits) in by_path {
+            if let Some(idx) = self.ide.tabs.iter().position(|t| t.path == rel) {
+                {
+                    let tab = &mut self.ide.tabs[idx];
+                    apply_lsp_edits_to_doc(&mut tab.doc, &edits);
+                    clamp_cursor(tab);
+                    recompute_tab(tab);
+                }
+                self.model.ide_handoff.note_ide_change(&rel);
+                applied_files.push(rel);
+                focus_tab = Some(idx);
+            } else {
+                let abs = if Path::new(&rel).is_absolute() {
+                    PathBuf::from(&rel)
+                } else {
+                    root.join(&rel)
+                };
+                match fs::read_to_string(&abs) {
+                    Ok(text) => {
+                        let mut doc = Document::from_text(abs.clone(), &text);
+                        apply_lsp_edits_to_doc(&mut doc, &edits);
+                        match fs::write(&abs, doc.text()) {
+                            Ok(()) => {
+                                self.model.ide_handoff.note_ide_change(&rel);
+                                applied_files.push(rel);
+                            }
+                            Err(err) => errors.push(format!("{rel}: {err}")),
+                        }
+                    }
+                    Err(err) => errors.push(format!("{rel}: {err}")),
+                }
+            }
+        }
+        if let Some(idx) = focus_tab {
+            self.ide.active_tab = Some(idx);
+            self.ide.focus = IdeFocus::Editor;
+        }
+        self.ide.completions.visible = false;
+        self.ide_sync_handoff_diagnostics();
+        self.ide_notify_problem_status();
+        self.model.persist_handoff();
+        if errors.is_empty() {
+            let files = applied_files.len();
+            self.ide.status_flash = Some(format!(
+                "Applied code action: {} ({files} file{}, Ctrl+S to save)",
+                action.title,
+                if files == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.ide.status_flash = Some(format!(
+                "Code action partially failed: {}",
+                errors.join("; ")
+            ));
+        }
+        cx.notify();
+    }
+
     /// Ensure the language-server manager exists for the current project root.
     pub(crate) fn ide_ensure_lsp(&mut self) -> Option<LspManager> {
         let root = PathBuf::from(&self.model.project_root);
@@ -2409,9 +2869,14 @@ impl Shell {
                     } else {
                         false
                     };
+                    let dap = if shell.model.active == Surface::Ide {
+                        shell.drain_dap()
+                    } else {
+                        false
+                    };
                     let changed = updater
                         || match shell.model.active {
-                            Surface::Ide => terminal || live || lsp,
+                            Surface::Ide => terminal || live || lsp || dap,
                             Surface::GitStudio => git || live,
                             Surface::ApiClient => api || live,
                             _ => live,
@@ -2701,6 +3166,28 @@ impl Shell {
         let Some(idx) = self.ide.active_tab else {
             return;
         };
+        if self.ide.code_actions_visible && !self.ide.code_actions.is_empty() {
+            match key {
+                "down" => {
+                    self.ide_code_action_move(1, cx);
+                    return;
+                }
+                "up" => {
+                    self.ide_code_action_move(-1, cx);
+                    return;
+                }
+                "enter" | "tab" => {
+                    let index = self.ide.code_action_selected;
+                    self.ide_accept_code_action_at(index, cx);
+                    return;
+                }
+                "escape" => {
+                    self.ide_dismiss_code_actions(cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.ide.completions.visible && !self.ide.completions.items.is_empty() {
             match key {
                 "down" => {
@@ -2960,6 +3447,7 @@ impl Shell {
             match client.set_breakpoints(&full, &lines, std::time::Duration::from_secs(2)) {
                 Ok(_) => {
                     self.ide.dap_state = client.snapshot();
+                    self.ide.dap_version = client.state_version();
                     self.ide.dap_status = Some(format!(
                         "Synced {} breakpoint(s) for {rel_path}",
                         lines.len()
@@ -2969,7 +3457,22 @@ impl Shell {
                     self.ide.dap_status = Some(format!("Breakpoint sync failed: {err}"));
                 }
             }
+        } else {
+            self.ide.dap_state.breakpoints = self
+                .ide
+                .breakpoints
+                .iter()
+                .flat_map(|(file, lines)| {
+                    lines.iter().map(move |&line| anuket_ide::DapBreakpoint {
+                        file: file.clone(),
+                        line,
+                        verified: false,
+                        condition: None,
+                    })
+                })
+                .collect();
         }
+        self.ide_publish_debug_state();
         cx.notify();
     }
 
@@ -2994,6 +3497,124 @@ impl Shell {
         found
     }
 
+    /// Resolve the debug target for `adapter_id` from the active editor tab and
+    /// workspace layout. `debugpy` needs a source file, `dlv` debugs a Go
+    /// package directory, and native adapters need a compiled executable.
+    fn ide_dap_resolve_target(
+        &self,
+        adapter_id: &str,
+        root: &Path,
+    ) -> Result<(String, Vec<String>), String> {
+        let active = self.ide.active_tab.and_then(|idx| self.ide.tabs.get(idx));
+        match adapter_id {
+            "debugpy" => {
+                let tab = active.ok_or_else(|| {
+                    "Open a Python file before launching debugpy".to_string()
+                })?;
+                if tab.language_id != "python" {
+                    return Err(format!(
+                        "debugpy requires an active Python file (active: {})",
+                        tab.language_id
+                    ));
+                }
+                Ok((root.join(&tab.path).display().to_string(), Vec::new()))
+            }
+            "dlv" => {
+                let dir = active
+                    .map(|tab| {
+                        root.join(&tab.path)
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| root.to_path_buf())
+                    })
+                    .unwrap_or_else(|| root.to_path_buf());
+                Ok((dir.display().to_string(), Vec::new()))
+            }
+            _ => {
+                let mut names: Vec<String> = Vec::new();
+                if let Some(tab) = active {
+                    if let Some(stem) = Path::new(&tab.path).file_stem().and_then(|s| s.to_str()) {
+                        names.push(stem.to_string());
+                    }
+                }
+                if let Some(pkg) = cargo_package_name(root) {
+                    if !names.iter().any(|n| n == &pkg) {
+                        names.push(pkg);
+                    }
+                }
+                if let Some(dir) = root.file_name().and_then(|s| s.to_str()) {
+                    let dir = dir.to_string();
+                    if !names.iter().any(|n| n == &dir) {
+                        names.push(dir);
+                    }
+                }
+                let dirs = ["target/debug", "target/release", "build", "bin", "dist", "."];
+                #[cfg(windows)]
+                let exts: &[&str] = &[".exe", ""];
+                #[cfg(not(windows))]
+                let exts: &[&str] = &[""];
+                for name in &names {
+                    for dir in dirs {
+                        for ext in exts {
+                            let candidate = root.join(dir).join(format!("{name}{ext}"));
+                            if candidate.is_file() {
+                                return Ok((candidate.display().to_string(), Vec::new()));
+                            }
+                        }
+                    }
+                }
+                Err(format!(
+                    "No compiled binary found for `{}` under target/debug or target/release — build first (e.g. `cargo build`)",
+                    names.first().map(String::as_str).unwrap_or("workspace")
+                ))
+            }
+        }
+    }
+
+    /// Pull live threads, stack frames and variables from `client`, update the
+    /// UI snapshot/status and persist the debug state for the agent bridge.
+    fn ide_dap_sync(&mut self, client: &Arc<anuket_ide::DapClient>, prefix: Option<&str>) {
+        let timeout = std::time::Duration::from_secs(2);
+        let mut sync_err: Option<String> = None;
+        if client.is_alive() {
+            match client.threads(timeout) {
+                Ok(threads) => {
+                    let snap = client.snapshot();
+                    let tid = snap
+                        .active_thread_id
+                        .or_else(|| threads.first().map(|t| t.id));
+                    if let Some(id) = tid {
+                        match client.stack_trace(id, timeout) {
+                            Ok(frames) => {
+                                if let Some(frame) = frames.first() {
+                                    if let Err(err) = client.variables_for_frame(frame.id, timeout) {
+                                        sync_err = Some(format!("variables: {err}"));
+                                    }
+                                }
+                            }
+                            Err(err) => sync_err = Some(format!("stackTrace: {err}")),
+                        }
+                    }
+                }
+                Err(err) => sync_err = Some(format!("threads: {err}")),
+            }
+        }
+        self.ide.dap_state = client.snapshot();
+        self.ide.dap_version = client.state_version();
+        let summary = format!(
+            "{} thread(s), {} frame(s), {} variable(s)",
+            self.ide.dap_state.threads.len(),
+            self.ide.dap_state.stack_frames.len(),
+            self.ide.dap_state.variables.len()
+        );
+        self.ide.dap_status = Some(match (prefix, sync_err) {
+            (Some(base), _) => format!("{base} · {summary}"),
+            (None, Some(err)) => format!("{summary} ({err})"),
+            (None, None) => summary,
+        });
+        self.ide_publish_debug_state();
+    }
+
     pub(crate) fn ide_dap_launch_active(&mut self, cx: &mut Context<Self>) {
         let adapters = self.ide_dap_available_adapters();
         if adapters.is_empty() {
@@ -3012,41 +3633,68 @@ impl Shell {
         }
         let idx = self.ide.dap_adapter_idx.min(adapters.len() - 1);
         let (label, program_bin, args) = adapters[idx].clone();
+        let adapter_id = dap_adapter_id(&label);
         let root = PathBuf::from(&self.model.project_root);
-        let target = self
-            .ide
-            .active_tab
-            .and_then(|i| self.ide.tabs.get(i))
-            .map(|t| root.join(&t.path).display().to_string())
-            .unwrap_or_else(|| root.display().to_string());
+        let (target_program, target_args) = match self.ide_dap_resolve_target(adapter_id, &root) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.ide.dap_status = Some(msg.clone());
+                self.model.notifications.push(
+                    NotificationDraft::new(
+                        NotificationLevel::Warning,
+                        NotificationCategory::Diagnostic,
+                        &msg,
+                    )
+                    .source("dap"),
+                );
+                cx.notify();
+                return;
+            }
+        };
 
         if let Some(old) = self.ide.dap.take() {
             old.disconnect();
         }
+        self.ide.dap_state = anuket_ide::DapDebugState::default();
+        self.ide.dap_version = 0;
         match anuket_ide::DapClient::spawn(&program_bin, &args, Some(&root)) {
             Ok(client) => {
                 let client = Arc::new(client);
-                let timeout = std::time::Duration::from_secs(3);
-                let init_res = client.initialize(timeout);
-                for (file, lines_set) in &self.ide.breakpoints {
-                    let lines: Vec<u32> = lines_set.iter().copied().collect();
-                    let full = root.join(file).display().to_string();
-                    let _ = client.set_breakpoints(&full, &lines, timeout);
+                let timeout = std::time::Duration::from_secs(5);
+                let init_res = client.initialize(adapter_id, timeout);
+                if init_res.is_ok() {
+                    // Adapters signal readiness for configuration with an
+                    // `initialized` event; breakpoints must be set after it.
+                    let _ = client.wait_initialized(std::time::Duration::from_secs(3));
+                    for (file, lines_set) in &self.ide.breakpoints {
+                        let lines: Vec<u32> = lines_set.iter().copied().collect();
+                        let full = root.join(file).display().to_string();
+                        let _ = client.set_breakpoints(&full, &lines, timeout);
+                    }
                 }
                 let launch_cfg = anuket_ide::DapLaunchConfig {
                     adapter_program: program_bin,
                     adapter_args: args,
-                    program: target.clone(),
-                    args: Vec::new(),
+                    adapter: adapter_id.to_string(),
+                    program: target_program.clone(),
+                    args: target_args,
                     cwd: Some(root.display().to_string()),
                     env: std::collections::HashMap::new(),
                     stop_on_entry: true,
                 };
                 match init_res.and_then(|_| client.launch(&launch_cfg, timeout)) {
                     Ok(_) => {
-                        self.ide.dap_state = client.snapshot();
-                        self.ide.dap = Some(client);
-                        self.ide.dap_status = Some(format!("Launched {label} on {target}"));
+                        let config_err = client.configuration_done(timeout).err();
+                        self.ide.dap = Some(client.clone());
+                        self.ide_dap_sync(
+                            &client,
+                            Some(&format!("Launched {label} on {target_program}")),
+                        );
+                        if let Some(err) = config_err {
+                            if let Some(status) = &mut self.ide.dap_status {
+                                status.push_str(&format!(" (configurationDone: {err})"));
+                            }
+                        }
                         self.model.notifications.push(
                             NotificationDraft::new(
                                 NotificationLevel::Info,
@@ -3057,10 +3705,13 @@ impl Shell {
                         );
                     }
                     Err(err) => {
-                        self.ide.dap_state = client.snapshot();
-                        self.ide.dap = Some(client);
-                        let msg = format!("{label} launch reported: {err}");
+                        client.disconnect();
+                        self.ide.dap = None;
+                        self.ide.dap_state = anuket_ide::DapDebugState::default();
+                        self.ide.dap_version = 0;
+                        let msg = format!("{label} launch failed: {err}");
                         self.ide.dap_status = Some(msg.clone());
+                        self.ide_publish_debug_state();
                         self.model.notifications.push(
                             NotificationDraft::new(
                                 NotificationLevel::Warning,
@@ -3094,25 +3745,29 @@ impl Shell {
             cx.notify();
             return;
         };
-        let timeout = std::time::Duration::from_secs(2);
-        if let Err(err) = client.threads(timeout) {
-            self.ide.dap_status = Some(format!("DAP threads error: {err}"));
-        } else {
-            let snap = client.snapshot();
-            let tid = snap
-                .active_thread_id
-                .or_else(|| snap.threads.first().map(|t| t.id));
-            if let Some(id) = tid {
-                let _ = client.stack_trace(id, timeout);
-            }
-            self.ide.dap_state = client.snapshot();
-            self.ide.dap_status = Some(format!(
-                "{} thread(s), {} frame(s)",
-                self.ide.dap_state.threads.len(),
-                self.ide.dap_state.stack_frames.len()
-            ));
-        }
+        self.ide_dap_sync(&client, None);
         cx.notify();
+    }
+
+    /// Poll adapter-pushed state changes (stopped/continued/terminated) and
+    /// refresh threads, frames and variables when they occur.
+    pub(crate) fn drain_dap(&mut self) -> bool {
+        let Some(client) = self.ide.dap.clone() else {
+            return false;
+        };
+        let version = client.state_version();
+        if version == self.ide.dap_version {
+            return false;
+        }
+        if !client.is_alive() {
+            self.ide.dap_state = client.snapshot();
+            self.ide.dap_version = client.state_version();
+            self.ide.dap_status = Some("DAP session ended".into());
+            self.ide_publish_debug_state();
+            return true;
+        }
+        self.ide_dap_sync(&client, None);
+        true
     }
 
     pub(crate) fn ide_dap_select_thread(&mut self, thread_id: i64, cx: &mut Context<Self>) {
@@ -3120,12 +3775,17 @@ impl Shell {
             return;
         };
         let timeout = std::time::Duration::from_secs(2);
+        client.set_active_thread(thread_id);
         match client.stack_trace(thread_id, timeout) {
             Ok(frames) => {
-                let mut snap = client.snapshot();
-                snap.active_thread_id = Some(thread_id);
-                self.ide.dap_state = snap;
+                if let Some(frame) = frames.first() {
+                    let _ = client.variables_for_frame(frame.id, timeout);
+                }
+                self.ide.dap_state = client.snapshot();
+                self.ide.dap_state.active_thread_id = Some(thread_id);
+                self.ide.dap_version = client.state_version();
                 self.ide.dap_status = Some(format!("Thread #{thread_id}: {} frame(s)", frames.len()));
+                self.ide_publish_debug_state();
             }
             Err(err) => {
                 self.ide.dap_status = Some(format!("stackTrace failed: {err}"));
@@ -3143,7 +3803,9 @@ impl Shell {
             client.disconnect();
             self.ide.dap = None;
             self.ide.dap_state = anuket_ide::DapDebugState::default();
+            self.ide.dap_version = 0;
             self.ide.dap_status = Some("DAP session disconnected".into());
+            self.ide_publish_debug_state();
             cx.notify();
             return;
         }
@@ -3162,8 +3824,14 @@ impl Shell {
         };
         match res {
             Ok(()) => {
-                self.ide.dap_state = client.snapshot();
-                self.ide.dap_status = Some(format!("Sent {action} (thread #{tid})"));
+                if action == "continue" {
+                    self.ide.dap_state = client.snapshot();
+                    self.ide.dap_version = client.state_version();
+                    self.ide.dap_status = Some(format!("Sent continue (thread #{tid})"));
+                    self.ide_publish_debug_state();
+                } else {
+                    self.ide_dap_sync(&client, Some(&format!("Sent {action} (thread #{tid})")));
+                }
             }
             Err(err) => {
                 self.ide.dap_status = Some(format!("DAP {action} failed: {err}"));
@@ -3223,6 +3891,42 @@ impl Shell {
     }
 }
 
+fn dap_adapter_id(label: &str) -> &'static str {
+    match label {
+        "lldb-dap" => "lldb-dap",
+        "codelldb" => "codelldb",
+        "debugpy" => "debugpy",
+        "dlv dap" => "dlv",
+        "gdb" => "gdb",
+        _ => "anuket",
+    }
+}
+
+/// Read the `[package] name` from a workspace `Cargo.toml`, if present.
+fn cargo_package_name(root: &Path) -> Option<String> {
+    let text = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    let mut in_package = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("name") {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn sdk_find_on_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
@@ -3239,3 +3943,66 @@ fn sdk_find_on_path(bin: &str) -> Option<PathBuf> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_matches_handles_unicode_case_folding() {
+        let (out, count) = replace_matches("Café CAFÉ café", "CAFÉ", "Tea", false);
+        assert_eq!(count, 3);
+        assert_eq!(out, "Tea Tea Tea");
+
+        let (out, count) = replace_matches("Straße STRASSE", "straße", "x", false);
+        // `ß` does not fold to `ss` under simple lowercasing; only the exact
+        // `ß`-spelled match is replaced.
+        assert_eq!(count, 1);
+        assert_eq!(out, "x STRASSE");
+
+        let (out, count) = replace_matches("alpha beta\nALPHA\n", "alpha", "A", false);
+        assert_eq!(count, 2);
+        assert_eq!(out, "A beta\nA\n");
+    }
+
+    #[test]
+    fn replace_matches_preserves_multibyte_prefix() {
+        let (out, count) = replace_matches("héllo wörld HELLO", "hello", "hi", false);
+        assert_eq!(count, 1);
+        assert_eq!(out, "héllo wörld hi");
+    }
+
+    #[test]
+    fn parse_delimited_handles_quotes_newlines_and_bom() {
+        let input = "\u{feff}name,note\r\n\"Ada, Lovelace\",\"line1\nline2\"\r\n\"quote \"\"here\"\"\",\"\"\r\n";
+        let rows = parse_delimited(input, ',');
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], vec!["name", "note"]);
+        assert_eq!(rows[1], vec!["Ada, Lovelace", "line1\nline2"]);
+        assert_eq!(rows[2], vec!["quote \"here\"", ""]);
+    }
+
+    #[test]
+    fn parse_delimited_keeps_trailing_and_empty_fields() {
+        let rows = parse_delimited("a,,b\n1,\n", ',');
+        assert_eq!(rows, vec![vec!["a", "", "b"], vec!["1", ""]]);
+        let tsv = parse_delimited("a\tb\n1\t2", '\t');
+        assert_eq!(tsv, vec![vec!["a", "b"], vec!["1", "2"]]);
+        assert!(parse_delimited("\n\n", ',').is_empty());
+    }
+
+    #[test]
+    fn diff_gutter_for_handles_untracked_and_modified_rows() {
+        // Non-Git workspaces never show gutter markers.
+        assert!(diff_gutter_for(None, "line\n").is_empty());
+        // Untracked / newly added files mark every content line as added.
+        let added = diff_gutter_for(Some(""), "one\ntwo\n");
+        assert_eq!(added.get(&0), Some(&DiffGutterKind::Added));
+        assert_eq!(added.get(&1), Some(&DiffGutterKind::Added));
+        // Tracked files only mark the changed rows.
+        let modified = diff_gutter_for(Some("a\nb\nc\n"), "a\nB\nc\n");
+        assert_eq!(modified.len(), 1);
+        assert_eq!(modified.get(&1), Some(&DiffGutterKind::Modified));
+    }
+}
+

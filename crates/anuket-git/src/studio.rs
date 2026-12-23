@@ -1138,7 +1138,12 @@ impl GitService {
         if untracked {
             let full = self.root.join(path);
             let content = fs::read_to_string(&full).unwrap_or_else(|_| "<binary file>".to_string());
-            return Ok(crate::unified_diff("", &content));
+            return Ok(crate::unified_diff_named(
+                "",
+                &content,
+                "/dev/null",
+                &format!("b/{path}"),
+            ));
         }
         Ok(diff)
     }

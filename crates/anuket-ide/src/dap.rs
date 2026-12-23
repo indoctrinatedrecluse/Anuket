@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -26,6 +26,10 @@ pub struct DapLaunchConfig {
     pub adapter_program: String,
     #[serde(default)]
     pub adapter_args: Vec<String>,
+    /// Logical adapter kind (`lldb-dap`, `codelldb`, `debugpy`, `dlv`, `gdb`)
+    /// used to shape adapter-specific `launch` arguments.
+    #[serde(default)]
+    pub adapter: String,
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -190,6 +194,72 @@ pub fn parse_variables(body: &Value) -> Vec<DapVariable> {
         .unwrap_or_default()
 }
 
+/// Build the `launch` request arguments for `config`, shading in
+/// adapter-specific keys that the adapters require (`type`/`request`/`mode`).
+pub fn launch_arguments(config: &DapLaunchConfig) -> Value {
+    let mut args = json!({
+        "program": config.program,
+        "args": config.args,
+        "cwd": config.cwd,
+        "env": config.env,
+        "stopOnEntry": config.stop_on_entry,
+        "request": "launch",
+    });
+    let Some(obj) = args.as_object_mut() else {
+        return args;
+    };
+    match config.adapter.as_str() {
+        "debugpy" => {
+            obj.insert("type".into(), json!("python"));
+            obj.insert("console".into(), json!("internalConsole"));
+            obj.insert("justMyCode".into(), json!(true));
+        }
+        "dlv" => {
+            obj.insert("type".into(), json!("go"));
+            obj.insert("mode".into(), json!("debug"));
+        }
+        "lldb-dap" | "codelldb" => {
+            obj.insert("type".into(), json!("lldb"));
+        }
+        "gdb" => {
+            obj.insert("type".into(), json!("cppdbg"));
+        }
+        _ => {}
+    }
+    args
+}
+
+/// A `scopes` entry from a stack frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DapScope {
+    pub name: String,
+    pub variables_reference: i64,
+    pub expensive: bool,
+}
+
+pub fn parse_scopes(body: &Value) -> Vec<DapScope> {
+    body.get("scopes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    Some(DapScope {
+                        name: s.get("name")?.as_str()?.to_string(),
+                        variables_reference: s
+                            .get("variablesReference")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        expensive: s
+                            .get("expensive")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Live stdio DAP client managing one debug adapter subprocess.
 pub struct DapClient {
     stdin: Mutex<ChildStdin>,
@@ -198,6 +268,10 @@ pub struct DapClient {
     next_seq: AtomicI64,
     alive: Arc<AtomicBool>,
     child: Mutex<Child>,
+    /// Set once the adapter emits the `initialized` event.
+    initialized: Arc<(Mutex<bool>, Condvar)>,
+    /// Monotonic counter bumped whenever debugger state changes.
+    state_version: Arc<AtomicU64>,
 }
 
 impl DapClient {
@@ -207,6 +281,12 @@ impl DapClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -223,10 +303,14 @@ impl DapClient {
             ..DapDebugState::default()
         }));
         let alive = Arc::new(AtomicBool::new(true));
+        let initialized: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+        let state_version = Arc::new(AtomicU64::new(0));
 
         let pending_r = pending.clone();
         let state_r = state.clone();
         let alive_r = alive.clone();
+        let initialized_r = initialized.clone();
+        let version_r = state_version.clone();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(msg)) = read_dap_message(&mut reader) {
@@ -243,6 +327,14 @@ impl DapClient {
                     Some("event") => {
                         let event_name = msg.get("event").and_then(Value::as_str).unwrap_or("");
                         let body = msg.get("body").cloned().unwrap_or(Value::Null);
+                        if event_name == "initialized" {
+                            if let Ok(mut flag) = initialized_r.0.lock() {
+                                *flag = true;
+                            }
+                            initialized_r.1.notify_all();
+                            continue;
+                        }
+                        let mut changed = false;
                         if let Ok(mut st) = state_r.lock() {
                             match event_name {
                                 "stopped" => {
@@ -253,17 +345,25 @@ impl DapClient {
                                         .map(ToOwned::to_owned);
                                     st.active_thread_id =
                                         body.get("threadId").and_then(Value::as_i64);
+                                    changed = true;
                                 }
                                 "continued" => {
                                     st.paused = false;
                                     st.stop_reason = None;
+                                    st.stack_frames.clear();
+                                    st.variables.clear();
+                                    changed = true;
                                 }
                                 "terminated" | "exited" => {
                                     st.active = false;
                                     st.paused = false;
+                                    changed = true;
                                 }
                                 _ => {}
                             }
+                        }
+                        if changed {
+                            version_r.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                     _ => {}
@@ -272,7 +372,14 @@ impl DapClient {
             alive_r.store(false, Ordering::SeqCst);
             if let Ok(mut st) = state_r.lock() {
                 st.active = false;
+                st.paused = false;
             }
+            // Wake anyone waiting on the `initialized` event so teardown never hangs.
+            if let Ok(mut flag) = initialized_r.0.lock() {
+                *flag = true;
+            }
+            initialized_r.1.notify_all();
+            version_r.fetch_add(1, Ordering::SeqCst);
         });
 
         Ok(Self {
@@ -282,11 +389,40 @@ impl DapClient {
             next_seq: AtomicI64::new(1),
             alive,
             child: Mutex::new(child),
+            initialized,
+            state_version,
         })
+    }
+
+    /// Monotonic counter bumped whenever the debugger state changes.
+    pub fn state_version(&self) -> u64 {
+        self.state_version.load(Ordering::SeqCst)
+    }
+
+    /// Block until the adapter sends the `initialized` event or `timeout`
+    /// elapses. Returns true when the event was observed.
+    pub fn wait_initialized(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.initialized;
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        let (guard, _) = match cv.wait_timeout_while(guard, timeout, |done| !*done) {
+            Ok(result) => result,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard
     }
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Record the user-selected active thread for subsequent refreshes.
+    pub fn set_active_thread(&self, thread_id: i64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.active_thread_id = Some(thread_id);
+        }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn snapshot(&self) -> DapDebugState {
@@ -306,19 +442,42 @@ impl DapClient {
             .lock()
             .map_err(|_| anyhow!("DAP pending lock poisoned"))?
             .insert(seq, tx);
+        if !self.is_alive() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&seq);
+            }
+            return Err(anyhow!("{command}: debug adapter is not running"));
+        }
         {
             let mut stdin = self
                 .stdin
                 .lock()
                 .map_err(|_| anyhow!("DAP stdin lock poisoned"))?;
-            stdin
+            if let Err(err) = stdin
                 .write_all(&encode_dap_message(&msg))
-                .context("write DAP request")?;
-            stdin.flush().context("flush DAP stdin")?;
+                .context("write DAP request")
+            {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&seq);
+                }
+                return Err(err);
+            }
+            if let Err(err) = stdin.flush().context("flush DAP stdin") {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&seq);
+                }
+                return Err(err);
+            }
         }
-        let resp = rx
-            .recv_timeout(timeout)
-            .with_context(|| format!("DAP request '{command}' timed out"))?;
+        let resp = match rx.recv_timeout(timeout) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&seq);
+                }
+                return Err(anyhow!("DAP request '{command}' failed: {err}"));
+            }
+        };
         if resp.get("success").and_then(Value::as_bool) == Some(false) {
             let err = resp
                 .get("message")
@@ -329,15 +488,23 @@ impl DapClient {
         Ok(resp.get("body").cloned().unwrap_or(Value::Null))
     }
 
-    pub fn initialize(&self, timeout: Duration) -> Result<Value> {
+    pub fn initialize(&self, adapter_id: &str, timeout: Duration) -> Result<Value> {
+        let adapter_id = if adapter_id.trim().is_empty() {
+            "anuket"
+        } else {
+            adapter_id
+        };
         self.request(
             "initialize",
             json!({
                 "clientID": "anuket",
                 "clientName": "Anuket",
-                "adapterID": "anuket",
+                "adapterID": adapter_id,
+                "locale": "en-US",
                 "linesStartAt1": true,
                 "columnsStartAt1": true,
+                "supportsVariableType": true,
+                "supportsVariablePaging": false,
                 "pathFormat": "path",
             }),
             timeout,
@@ -345,17 +512,13 @@ impl DapClient {
     }
 
     pub fn launch(&self, config: &DapLaunchConfig, timeout: Duration) -> Result<Value> {
-        self.request(
-            "launch",
-            json!({
-                "program": config.program,
-                "args": config.args,
-                "cwd": config.cwd,
-                "env": config.env,
-                "stopOnEntry": config.stop_on_entry,
-            }),
-            timeout,
-        )
+        self.request("launch", launch_arguments(config), timeout)
+    }
+
+    /// Signal the adapter that configuration (breakpoints, etc.) is complete.
+    pub fn configuration_done(&self, timeout: Duration) -> Result<()> {
+        self.request("configurationDone", json!({}), timeout)?;
+        Ok(())
     }
 
     pub fn set_breakpoints(
@@ -399,6 +562,7 @@ impl DapClient {
             st.breakpoints.retain(|b| b.file != file);
             st.breakpoints.extend(out.clone());
         }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(out)
     }
 
@@ -408,6 +572,7 @@ impl DapClient {
         if let Ok(mut st) = self.state.lock() {
             st.threads = threads.clone();
         }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(threads)
     }
 
@@ -420,8 +585,17 @@ impl DapClient {
         let frames = parse_stack_frames(&body);
         if let Ok(mut st) = self.state.lock() {
             st.stack_frames = frames.clone();
+            if frames.is_empty() {
+                st.variables.clear();
+            }
         }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(frames)
+    }
+
+    pub fn scopes(&self, frame_id: i64, timeout: Duration) -> Result<Vec<DapScope>> {
+        let body = self.request("scopes", json!({ "frameId": frame_id }), timeout)?;
+        Ok(parse_scopes(&body))
     }
 
     pub fn variables(&self, variables_reference: i64, timeout: Duration) -> Result<Vec<DapVariable>> {
@@ -434,40 +608,100 @@ impl DapClient {
         if let Ok(mut st) = self.state.lock() {
             st.variables = vars.clone();
         }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(vars)
+    }
+
+    /// Collect variables across every non-expensive scope of `frame_id` and
+    /// replace the snapshot's variable list with the merged result.
+    pub fn variables_for_frame(
+        &self,
+        frame_id: i64,
+        timeout: Duration,
+    ) -> Result<Vec<DapVariable>> {
+        const MAX_SCOPES: usize = 12;
+        const MAX_VARIABLES: usize = 400;
+        let scopes = self.scopes(frame_id, timeout)?;
+        let mut merged: Vec<DapVariable> = Vec::new();
+        for scope in scopes
+            .into_iter()
+            .filter(|scope| !scope.expensive && scope.variables_reference > 0)
+            .take(MAX_SCOPES)
+        {
+            let Ok(vars) = self.variables(scope.variables_reference, timeout) else {
+                continue;
+            };
+            for mut var in vars {
+                if merged.len() >= MAX_VARIABLES {
+                    break;
+                }
+                if var.kind.is_none() {
+                    var.kind = Some(scope.name.clone());
+                }
+                merged.push(var);
+            }
+            if merged.len() >= MAX_VARIABLES {
+                break;
+            }
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.variables = merged.clone();
+        }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
+        Ok(merged)
     }
 
     pub fn continue_exec(&self, thread_id: i64, timeout: Duration) -> Result<()> {
         self.request("continue", json!({ "threadId": thread_id }), timeout)?;
+        if let Ok(mut st) = self.state.lock() {
+            st.paused = false;
+            st.stop_reason = None;
+        }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     pub fn step_over(&self, thread_id: i64, timeout: Duration) -> Result<()> {
         self.request("next", json!({ "threadId": thread_id }), timeout)?;
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     pub fn step_in(&self, thread_id: i64, timeout: Duration) -> Result<()> {
         self.request("stepIn", json!({ "threadId": thread_id }), timeout)?;
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     pub fn step_out(&self, thread_id: i64, timeout: Duration) -> Result<()> {
         self.request("stepOut", json!({ "threadId": thread_id }), timeout)?;
+        self.state_version.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     pub fn disconnect(&self) {
-        let _ = self.request(
-            "disconnect",
-            json!({ "terminateDebuggee": true }),
-            Duration::from_millis(500),
-        );
+        if self.alive.load(Ordering::SeqCst) {
+            let _ = self.request(
+                "disconnect",
+                json!({ "terminateDebuggee": true }),
+                Duration::from_millis(500),
+            );
+        }
         self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut st) = self.state.lock() {
+            st.active = false;
+            st.paused = false;
+        }
+        // Wake any thread blocked on the `initialized` event.
+        if let Ok(mut flag) = self.initialized.0.lock() {
+            *flag = true;
+        }
+        self.initialized.1.notify_all();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.state_version.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -482,6 +716,44 @@ mod tests {
         let mut cursor = BufReader::new(std::io::Cursor::new(bytes));
         let decoded = read_dap_message(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded["command"], "threads");
+    }
+
+    #[test]
+    fn launch_arguments_are_adapter_specific() {
+        let base = DapLaunchConfig {
+            adapter_program: "lldb-dap".into(),
+            adapter_args: vec![],
+            adapter: "debugpy".into(),
+            program: "app.py".into(),
+            args: vec!["--flag".into()],
+            cwd: Some("D:/proj".into()),
+            env: HashMap::new(),
+            stop_on_entry: true,
+        };
+        let args = launch_arguments(&base);
+        assert_eq!(args["program"], "app.py");
+        assert_eq!(args["type"], "python");
+        assert_eq!(args["request"], "launch");
+        assert_eq!(args["stopOnEntry"], true);
+
+        let dlv = DapLaunchConfig { adapter: "dlv".into(), ..base };
+        let args = launch_arguments(&dlv);
+        assert_eq!(args["type"], "go");
+        assert_eq!(args["mode"], "debug");
+    }
+
+    #[test]
+    fn parses_scopes() {
+        let scopes = parse_scopes(&json!({
+            "scopes": [
+                { "name": "Locals", "variablesReference": 3, "expensive": false },
+                { "name": "Globals", "variablesReference": 4, "expensive": true }
+            ]
+        }));
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].name, "Locals");
+        assert_eq!(scopes[0].variables_reference, 3);
+        assert!(scopes[1].expensive);
     }
 
     #[test]

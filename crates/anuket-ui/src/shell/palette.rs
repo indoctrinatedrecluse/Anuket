@@ -693,6 +693,13 @@ impl Shell {
                 "lsp hover documentation info type",
             ),
             command_entry(
+                "cmd:lsp-code-actions",
+                "Code Actions / Quick Fixes",
+                "Ask the language server for code actions at the cursor and apply one",
+                None,
+                "lsp code action quick fix refactor organize import",
+            ),
+            command_entry(
                 "cmd:notifications",
                 "Toggle Notifications Drawer",
                 "Open or close the notification center",
@@ -1283,6 +1290,10 @@ impl Shell {
             "lsp-hover" => {
                 self.palette_ensure_ide(cx);
                 self.ide_lsp_hover(cx);
+            }
+            "lsp-code-actions" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_code_actions(cx);
             }
             "external-check" => {
                 self.palette_ensure_ide(cx);

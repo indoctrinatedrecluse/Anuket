@@ -228,6 +228,96 @@ pub struct RunReviewView {
     pub guardrails: Vec<String>,
 }
 
+/// Flattened, render-ready capability snapshot mirrored from the model
+/// layer's capability manifest so the shell crate stays independent of model
+/// configuration types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityBadges {
+    /// Manifest family (`byok`, `subscription_acp`, `subscription_headless`).
+    pub family: String,
+    pub streaming: bool,
+    pub tool_calling: bool,
+    pub cancellation: bool,
+    pub context_window: Option<usize>,
+    pub permission_requests: bool,
+    pub session_resume: bool,
+    pub parallel_execution: bool,
+    /// `push` | `pull` | `context` | `none`
+    pub ide_bridge: String,
+    /// `json-schema` | `mcp` | `prompt-xml` | `none`
+    pub tool_schema_format: String,
+}
+
+impl Default for CapabilityBadges {
+    fn default() -> Self {
+        Self {
+            family: "generic".to_string(),
+            streaming: false,
+            tool_calling: false,
+            cancellation: true,
+            context_window: None,
+            permission_requests: false,
+            session_resume: false,
+            parallel_execution: false,
+            ide_bridge: "context".to_string(),
+            tool_schema_format: "prompt-xml".to_string(),
+        }
+    }
+}
+
+impl CapabilityBadges {
+    /// Full bridge badge, e.g. `bridge:push`.
+    pub fn bridge_badge(&self) -> String {
+        format!("bridge:{}", self.ide_bridge)
+    }
+
+    /// Compact matrix cell for the IDE bridge mode.
+    pub fn bridge_short(&self) -> &'static str {
+        match self.ide_bridge.as_str() {
+            "push" => "push",
+            "pull" => "pull",
+            "context" => "ctx",
+            _ => "-",
+        }
+    }
+
+    /// Full tool-schema wire format badge, e.g. `schema:mcp`.
+    pub fn schema_badge(&self) -> String {
+        format!("schema:{}", self.tool_schema_format)
+    }
+
+    /// Compact matrix cell for the tool-schema wire format.
+    pub fn schema_short(&self) -> &'static str {
+        match self.tool_schema_format.as_str() {
+            "json-schema" => "js",
+            "mcp" => "mcp",
+            "prompt-xml" => "xml",
+            _ => "-",
+        }
+    }
+
+    /// Short context-window badge when the manifest declares one.
+    pub fn context_label(&self) -> Option<String> {
+        self.context_window.map(format_context_window)
+    }
+}
+
+/// Compact human-readable token window label (`128k`, `1.2m`).
+pub fn format_context_window(window: usize) -> String {
+    if window >= 1_000_000 {
+        let millions = window as f64 / 1_000_000.0;
+        if (millions.fract()).abs() < 0.05 {
+            format!("{millions:.0}m")
+        } else {
+            format!("{millions:.1}m")
+        }
+    } else if window >= 1_000 {
+        format!("{}k", window / 1_000)
+    } else {
+        window.to_string()
+    }
+}
+
 /// One BYOK / local provider shown in the Models panel.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOption {
@@ -239,6 +329,7 @@ pub struct ProviderOption {
     pub local: bool,
     pub requires_key: bool,
     pub tool_calling: bool,
+    pub capabilities: CapabilityBadges,
     pub active: bool,
 }
 
@@ -257,6 +348,7 @@ pub struct SubscriptionOption {
     pub mode: String,
     pub ack_status: String,
     pub ack_accepted: bool,
+    pub capabilities: CapabilityBadges,
     pub active: bool,
 }
 
@@ -1068,6 +1160,39 @@ pub fn run_shell_with(
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn capability_badge_helpers_format_manifest_values() {
+        let caps = CapabilityBadges {
+            family: "subscription_acp".to_string(),
+            streaming: true,
+            tool_calling: true,
+            cancellation: true,
+            context_window: Some(128_000),
+            permission_requests: true,
+            session_resume: true,
+            parallel_execution: true,
+            ide_bridge: "push".to_string(),
+            tool_schema_format: "mcp".to_string(),
+        };
+        assert_eq!(caps.bridge_badge(), "bridge:push");
+        assert_eq!(caps.bridge_short(), "push");
+        assert_eq!(caps.schema_badge(), "schema:mcp");
+        assert_eq!(caps.schema_short(), "mcp");
+        assert_eq!(caps.context_label().as_deref(), Some("128k"));
+
+        let headless = CapabilityBadges {
+            ide_bridge: "context".to_string(),
+            tool_schema_format: "prompt-xml".to_string(),
+            ..CapabilityBadges::default()
+        };
+        assert_eq!(headless.bridge_short(), "ctx");
+        assert_eq!(headless.schema_short(), "xml");
+        assert!(headless.context_label().is_none());
+        assert_eq!(format_context_window(1_000_000), "1m");
+        assert_eq!(format_context_window(1_200_000), "1.2m");
+        assert_eq!(format_context_window(512), "512");
+    }
 
     #[test]
     fn surface_slugs_roundtrip() {

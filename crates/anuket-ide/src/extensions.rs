@@ -1644,13 +1644,26 @@ impl ExtensionManager {
                     .then_with(|| a.id.cmp(&b.id))
             });
             let (winner, reason) = if let Some(override_id) = self.overrides.get(&pattern) {
-                if by_id.contains_key(override_id.as_str()) && self.is_enabled(override_id) {
+                let target = by_id.get(override_id.as_str()).copied();
+                let claims_pattern = target.is_some_and(|def| {
+                    def.patterns
+                        .iter()
+                        .any(|p| p.trim().eq_ignore_ascii_case(&pattern))
+                });
+                if target.is_some() && self.is_enabled(override_id) && claims_pattern {
                     (override_id.clone(), "explicit override".to_string())
                 } else {
+                    let why = if target.is_none() {
+                        "missing"
+                    } else if !self.is_enabled(override_id) {
+                        "disabled"
+                    } else {
+                        "does not claim pattern"
+                    };
                     (
                         claimants[0].id.clone(),
                         format!(
-                            "priority {} (override '{}' invalid or disabled)",
+                            "priority {} (override '{}' {why})",
                             claimants[0].priority, override_id
                         ),
                     )
@@ -1741,11 +1754,13 @@ impl ExtensionManager {
         sdk: &crate::sdk::SdkSnapshot,
     ) -> Option<crate::sdk::DetectedToolchain> {
         let def = self.defs.iter().find(|d| d.id == ext_id)?;
+        if !self.is_enabled(ext_id) {
+            return None;
+        }
         let allowed = def
             .requires_tools
             .iter()
-            .any(|t| t.eq_ignore_ascii_case(tool_id))
-            || def.requires_tools.is_empty();
+            .any(|t| t.eq_ignore_ascii_case(tool_id));
         if !allowed {
             return None;
         }
@@ -1821,7 +1836,7 @@ impl ExtensionManager {
                 OverrideIssueKind::MissingTarget => "Missing override target",
                 OverrideIssueKind::DisabledTarget => "Disabled override target",
             };
-            notifications.push(
+            let (_, created) = notifications.push_new(
                 NotificationDraft::new(
                     NotificationLevel::Error,
                     NotificationCategory::Extension,
@@ -1832,7 +1847,9 @@ impl ExtensionManager {
                 .dedupe(&format!("ext-override-{}-{:?}", issue.key, issue.kind))
                 .action(ActionKind::OpenSurface, "Open Extensions", "extensions"),
             );
-            emitted += 1;
+            if created {
+                emitted += 1;
+            }
         }
 
         for collision in &conflicts.collisions {
@@ -1843,7 +1860,7 @@ impl ExtensionManager {
                 collision.winner,
                 collision.reason
             );
-            notifications.push(
+            let (_, created) = notifications.push_new(
                 NotificationDraft::new(
                     NotificationLevel::Warning,
                     NotificationCategory::Extension,
@@ -1854,7 +1871,9 @@ impl ExtensionManager {
                 .dedupe(&format!("ext-collision-{}", collision.pattern))
                 .action(ActionKind::OpenSurface, "Review Conflicts", "extensions"),
             );
-            emitted += 1;
+            if created {
+                emitted += 1;
+            }
         }
 
         for tc in &toolchains {
@@ -1864,7 +1883,7 @@ impl ExtensionManager {
                     tc.extension_name,
                     tc.missing.join(", ")
                 );
-                notifications.push(
+                let (_, created) = notifications.push_new(
                     NotificationDraft::new(
                         NotificationLevel::Warning,
                         NotificationCategory::Sdk,
@@ -1875,7 +1894,9 @@ impl ExtensionManager {
                     .dedupe(&format!("ext-sdk-missing-{}", tc.extension_id))
                     .action(ActionKind::OpenSurface, "Open SDK Panel", "sdk"),
                 );
-                emitted += 1;
+                if created {
+                    emitted += 1;
+                }
             }
         }
 
@@ -2149,6 +2170,63 @@ mod tests {
             vec!["custom-compiler".to_string()]
         );
         assert!(report.notifications_emitted >= 3);
+        // Re-running reconcile with identical state only updates deduped
+        // notifications in place and reports zero newly emitted alerts.
+        let second = mgr.reconcile(&sdk, &mut notifications);
+        assert_eq!(second.notifications_emitted, 0);
+
+        // Overrides only win collisions when the target actually claims the
+        // collided pattern.
+        assert!(mgr.set_override("*.xyz", "anuket.lang.rust"));
+        let audit_override = mgr.audit_conflicts();
+        let collision_override = audit_override
+            .collisions
+            .iter()
+            .find(|c| c.pattern == "*.xyz")
+            .expect("*.xyz collision persists under invalid override");
+        assert_eq!(collision_override.winner, "test.parser.b");
+        assert!(collision_override.reason.contains("does not claim pattern"));
+        assert!(mgr.set_override("*.xyz", "test.parser.a"));
+        let audit_valid = mgr.audit_conflicts();
+        assert_eq!(
+            audit_valid
+                .collisions
+                .iter()
+                .find(|c| c.pattern == "*.xyz")
+                .map(|c| c.winner.as_str()),
+            Some("test.parser.a")
+        );
+        assert!(mgr.clear_override("*.xyz"));
+
+        // Tool resolution is restricted to the extension's declared tools and
+        // requires the extension to be enabled.
+        let sdk_with_tool = crate::sdk::SdkSnapshot {
+            toolchains: vec![crate::sdk::DetectedToolchain {
+                id: "custom-compiler".into(),
+                name: "Custom Compiler".into(),
+                kind: crate::sdk::ToolKind::Compiler,
+                language: "langa".into(),
+                command: "custom-compiler".into(),
+                path: "C:/tools/custom-compiler".into(),
+                version: "1.0".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(mgr
+            .resolve_tool("test.parser.a", "custom-compiler", &sdk_with_tool)
+            .is_some());
+        // Empty requires_tools is not a wildcard.
+        assert!(mgr
+            .resolve_tool("test.parser.b", "custom-compiler", &sdk_with_tool)
+            .is_none());
+        assert!(mgr
+            .resolve_tool("test.parser.a", "other-tool", &sdk_with_tool)
+            .is_none());
+        mgr.set_enabled("test.parser.a", false);
+        assert!(mgr
+            .resolve_tool("test.parser.a", "custom-compiler", &sdk_with_tool)
+            .is_none());
+        mgr.set_enabled("test.parser.a", true);
 
         // Verify self-referencing cycle and direct extension/diagnostic reporting.
         let self_cycle = ExtensionDef {

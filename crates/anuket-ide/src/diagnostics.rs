@@ -212,16 +212,9 @@ pub fn check_text(
     text: &str,
     run_external: bool,
 ) -> Vec<Diagnostic> {
-    let language = language_by_id(language_id)
-        .or_else(|| Some(detect_language(relative_path, Some(text))))
-        .unwrap_or(&crate::languages::LANGUAGES[0]);
-    let mut diagnostics = analyze_document(relative_path, language, text);
-    diagnostics.extend(tree_sitter_diagnostics(relative_path, language.id, text));
-    if run_external {
-        if let Some(root) = root {
-            diagnostics.extend(external_diagnostics(root, relative_path, language_id, text));
-        }
-    }
+    let (mut diagnostics, external) =
+        check_text_parts(root, relative_path, language_id, text, run_external);
+    diagnostics.extend(external);
     dedupe_diagnostics(&mut diagnostics);
     diagnostics.sort_by(|a, b| {
         b.severity
@@ -231,6 +224,32 @@ pub fn check_text(
             .then_with(|| a.message.cmp(&b.message))
     });
     diagnostics
+}
+
+/// Built-in diagnostics and external-checker diagnostics for a file, returned
+/// separately and deduped within each source. External checkers are only
+/// executed when `run_external` is true and a workspace `root` is provided.
+pub fn check_text_parts(
+    root: Option<&Path>,
+    relative_path: &str,
+    language_id: &str,
+    text: &str,
+    run_external: bool,
+) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let language = language_by_id(language_id)
+        .or_else(|| Some(detect_language(relative_path, Some(text))))
+        .unwrap_or(&crate::languages::LANGUAGES[0]);
+    let mut builtin = analyze_document(relative_path, language, text);
+    builtin.extend(tree_sitter_diagnostics(relative_path, language.id, text));
+    dedupe_diagnostics(&mut builtin);
+    let mut external = if run_external {
+        root.map(|root| external_diagnostics(root, relative_path, language_id, text))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    dedupe_diagnostics(&mut external);
+    (builtin, external)
 }
 
 /// Convenience: built-in diagnostics with automatic language detection.
@@ -1696,11 +1715,26 @@ fn clang_tidy_check(root: &Path, relative_path: &str) -> Vec<Diagnostic> {
     if find_executable("clang-tidy").is_none() {
         return Vec::new();
     }
+    // clang-tidy without a compilation database or project config is slow and
+    // noisy; only run it when the project provides one.
+    let compile_db = [root.join("compile_commands.json"), root.join("build").join("compile_commands.json")]
+        .into_iter()
+        .find(|path| path.is_file());
+    if compile_db.is_none() && !root.join(".clang-tidy").is_file() {
+        return Vec::new();
+    }
     let abs = root.join(relative_path);
+    let mut args: Vec<String> = vec!["--quiet".to_string()];
+    if let Some(dir) = compile_db.as_ref().and_then(|path| path.parent()) {
+        args.push("-p".to_string());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args.push(abs.to_string_lossy().into_owned());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let Some(capture) = run_capture(
         Some(root),
         "clang-tidy",
-        &["--quiet", &abs.to_string_lossy()],
+        &arg_refs,
         None,
         Duration::from_secs(12),
     ) else {

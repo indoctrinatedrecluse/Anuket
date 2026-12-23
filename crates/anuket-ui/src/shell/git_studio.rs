@@ -460,6 +460,7 @@ impl Shell {
             if self.git.workflow_index >= self.git.workflows.len() {
                 self.git.workflow_index = 0;
             }
+            self.refresh_ide_diff_baselines();
         }
         cx.notify();
     }

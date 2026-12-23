@@ -291,6 +291,7 @@ impl Shell {
         self.api.method_menu_open = false;
         self.api.response = None;
         self.api.response_request_id = None;
+        self.api.json_collapsed.clear();
         self.pick_active_request();
         cx.notify();
     }
@@ -302,6 +303,7 @@ impl Shell {
         if self.api.workspace.active_request_id.as_deref() != Some(id.as_str()) {
             self.api.response = None;
             self.api.response_request_id = None;
+            self.api.json_collapsed.clear();
         }
         self.api.workspace.active_request_id = Some(id);
         self.api.focus = ApiFocus::None;
@@ -318,6 +320,7 @@ impl Shell {
         self.api.workspace.add_request(&collection_id, request);
         self.api.response = None;
         self.api.response_request_id = None;
+        self.api.json_collapsed.clear();
         self.api.focus = ApiFocus::RequestName;
         self.api.request_tab = ApiTab::Params;
         self.api.method_menu_open = false;
@@ -341,6 +344,9 @@ impl Shell {
         let id = copy.id.clone();
         self.api.workspace.add_request(&collection_id, copy);
         self.api.workspace.active_request_id = Some(id);
+        self.api.response = None;
+        self.api.response_request_id = None;
+        self.api.json_collapsed.clear();
         self.api_flash_ok("Duplicated request");
         self.api_persist();
         cx.notify();
@@ -354,6 +360,7 @@ impl Shell {
             self.pick_active_request();
             self.api.response = None;
             self.api.response_request_id = None;
+            self.api.json_collapsed.clear();
             self.api.focus = ApiFocus::None;
             self.api_flash_ok("Deleted request");
             self.api_persist();
@@ -469,6 +476,7 @@ impl Shell {
             if self.api.response_request_id != active {
                 self.api.response = None;
                 self.api.response_request_id = None;
+                self.api.json_collapsed.clear();
             }
             self.api_flash_ok("Removed collection");
             self.api_persist();
@@ -609,6 +617,7 @@ impl Shell {
         self.api.method_menu_open = false;
         self.api.response = None;
         self.api.response_request_id = None;
+        self.api.json_collapsed.clear();
         thread::spawn(move || {
             let response = execute(&request, &variables, Duration::from_secs(30));
             let _ = tx.send(ApiOutcome {
@@ -640,6 +649,7 @@ impl Shell {
         self.api.workspace.active_request_id = Some(id);
         self.api.response = None;
         self.api.response_request_id = None;
+        self.api.json_collapsed.clear();
         self.api.focus = ApiFocus::None;
         self.api.request_tab = ApiTab::Params;
         self.api_flash_ok("Loaded request from history");
@@ -672,6 +682,7 @@ impl Shell {
             if self.api.workspace.active_request_id.as_deref() == Some(outcome.request_id.as_str()) {
                 self.api.response = Some(response);
                 self.api.response_request_id = Some(outcome.request_id.clone());
+                self.api.json_collapsed.clear();
                 self.api.resp_tab = ApiRespTab::Body;
                 self.api.response_scroll.set_offset(point(px(0.), px(0.)));
             }

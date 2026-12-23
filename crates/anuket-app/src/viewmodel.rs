@@ -20,17 +20,18 @@ use anuket_ide::{
     sdk::detect as detect_sdk,
 };
 use anuket_models::{
-    ChatMessage, ProviderKind, RISK_NOTICE_VERSION, SubscriptionKind, WireProtocol,
+    CapabilityManifest, ChatMessage, IdeBridgeMode, ProviderKind, RISK_NOTICE_VERSION,
+    SubscriptionKind, SubscriptionMode, ToolSchemaFormat, WireProtocol,
 };
 use anuket_storage::{
     CompactionRow, RunReviewRow, SessionRow, Storage, TaskRow, ToolExecutionRow, UsageSummary,
     WorkspaceChangeRow,
 };
 use anuket_ui::{
-    ActivityItem, AgentSummary, ChangedFile, ChecklistItem, GuardrailNotice, MessageView,
-    OpenDocument, PendingApprovalView, ProviderOption, ReasoningTurn, ReviewFile, RunReviewView,
-    SubscriptionOption, TaskSummary, ToolRun, UiModel, UsageView, activity_from_event,
-    intelligence::scan_project, minimized,
+    ActivityItem, AgentSummary, CapabilityBadges, ChangedFile, ChecklistItem, GuardrailNotice,
+    MessageView, OpenDocument, PendingApprovalView, ProviderOption, ReasoningTurn, ReviewFile,
+    RunReviewView, SubscriptionOption, TaskSummary, ToolRun, UiModel, UsageView,
+    activity_from_event, intelligence::scan_project, minimized,
 };
 use uuid::Uuid;
 
@@ -300,6 +301,34 @@ pub fn build_ui_model(
     model
 }
 
+/// Flatten a model-layer capability manifest into render-ready UI badges.
+fn capability_badges(manifest: &CapabilityManifest) -> CapabilityBadges {
+    CapabilityBadges {
+        family: manifest.family.clone(),
+        streaming: manifest.streaming,
+        tool_calling: manifest.tool_calling,
+        cancellation: manifest.cancellation,
+        context_window: manifest.context_window,
+        permission_requests: manifest.permission_requests,
+        session_resume: manifest.session_resume,
+        parallel_execution: manifest.parallel_execution,
+        ide_bridge: match manifest.ide_bridge {
+            IdeBridgeMode::NativePush => "push",
+            IdeBridgeMode::ToolPull => "pull",
+            IdeBridgeMode::ContextInjection => "context",
+            IdeBridgeMode::None => "none",
+        }
+        .to_string(),
+        tool_schema_format: match manifest.tool_schema_format {
+            ToolSchemaFormat::JsonSchema => "json-schema",
+            ToolSchemaFormat::JsonRpcMcp => "mcp",
+            ToolSchemaFormat::PromptXml => "prompt-xml",
+            ToolSchemaFormat::None => "none",
+        }
+        .to_string(),
+    }
+}
+
 fn provider_options(active_provider: &str) -> Vec<ProviderOption> {
     ProviderKind::ALL
         .iter()
@@ -320,6 +349,7 @@ fn provider_options(active_provider: &str) -> Vec<ProviderOption> {
                 local: preset.local,
                 requires_key: preset.requires_api_key,
                 tool_calling: preset.tool_calling,
+                capabilities: capability_badges(&CapabilityManifest::for_provider(preset)),
                 active: active_provider == kind.as_str(),
             }
         })
@@ -354,6 +384,13 @@ fn subscription_options(storage: &Storage, active_provider: &str) -> Vec<Subscri
                 Some(version) => format!("stale (v{version} -> v{RISK_NOTICE_VERSION})"),
                 None => "not accepted".to_string(),
             };
+            // Same default-mode rule the CLI applies: ACP when the preset
+            // supports it, otherwise headless print mode.
+            let mode = if preset.supports_acp {
+                SubscriptionMode::Acp
+            } else {
+                SubscriptionMode::Headless
+            };
             SubscriptionOption {
                 id: kind.as_str().to_string(),
                 label: preset.label.to_string(),
@@ -363,11 +400,8 @@ fn subscription_options(storage: &Storage, active_provider: &str) -> Vec<Subscri
                 install_hint: preset.install_hint.to_string(),
                 auth_hint: preset.auth_hint.to_string(),
                 commands: preset.commands.join(", "),
-                mode: if preset.supports_acp {
-                    "acp".to_string()
-                } else {
-                    "headless".to_string()
-                },
+                mode: mode.as_str().to_string(),
+                capabilities: capability_badges(&CapabilityManifest::for_subscription(preset, mode)),
                 ack_status,
                 ack_accepted: accepted,
                 active: active_provider == format!("subscription:{}", kind.as_str()),

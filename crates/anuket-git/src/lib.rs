@@ -97,10 +97,86 @@ impl GitService {
 
 /// Line-level unified diff helper using `similar` (for the review surface).
 pub fn unified_diff(old: &str, new: &str) -> String {
+    unified_diff_named(old, new, "old", "new")
+}
+
+/// Kind of change for a single line in the new text of a line diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineDiffKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Like [`unified_diff`] but with explicit old/new header paths so callers can
+/// render real file names (e.g. `--- /dev/null` / `+++ b/path` for new files).
+pub fn unified_diff_named(old: &str, new: &str, old_name: &str, new_name: &str) -> String {
     similar::TextDiff::from_lines(old, new)
         .unified_diff()
-        .header("old", "new")
+        .header(old_name, new_name)
         .to_string()
+}
+
+/// Normalize CRLF and lone CR line endings so files checked out with different
+/// newline styles never produce a full-file diff.
+fn normalize_newlines(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Compute per-line gutter marks mapping 0-based rows in `new` to their change
+/// kind relative to `old`. Untracked/new files can pass an empty `old` to mark
+/// every line as added. Pure deletions are anchored on the line immediately
+/// above the deletion point (clamped to row 0) so a marker appears where lines
+/// were removed.
+pub fn diff_line_marks(old: &str, new: &str) -> Vec<(usize, LineDiffKind)> {
+    use std::collections::BTreeMap;
+
+    let old = normalize_newlines(old);
+    let new = normalize_newlines(new);
+    let diff = similar::TextDiff::from_lines(old.as_ref(), new.as_ref());
+    let mut marks: BTreeMap<usize, LineDiffKind> = BTreeMap::new();
+    let mut mark = |row: usize, kind: LineDiffKind| {
+        marks
+            .entry(row)
+            .and_modify(|existing| {
+                // Content changes win over a deletion anchored on the same row.
+                if kind != LineDiffKind::Deleted {
+                    *existing = kind;
+                }
+            })
+            .or_insert(kind);
+    };
+    for op in diff.ops() {
+        match *op {
+            similar::DiffOp::Equal { .. } => {}
+            similar::DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for offset in 0..new_len {
+                    mark(new_index + offset, LineDiffKind::Added);
+                }
+            }
+            similar::DiffOp::Replace {
+                new_index, new_len, ..
+            } => {
+                for offset in 0..new_len {
+                    mark(new_index + offset, LineDiffKind::Modified);
+                }
+            }
+            similar::DiffOp::Delete {
+                new_index, old_len, ..
+            } => {
+                if old_len > 0 {
+                    mark(new_index.saturating_sub(1), LineDiffKind::Deleted);
+                }
+            }
+        }
+    }
+    marks.into_iter().collect()
 }
 
 #[cfg(feature = "libgit2")]
@@ -143,7 +219,12 @@ mod libgit2_backend {
         let status = repo.status_file(Path::new(relative))?;
         if status.contains(Status::WT_NEW) {
             let content = std::fs::read_to_string(root.join(relative)).unwrap_or_default();
-            return Ok(crate::unified_diff("", &content));
+            return Ok(crate::unified_diff_named(
+                "",
+                &content,
+                "/dev/null",
+                &format!("b/{relative}"),
+            ));
         }
 
         let tree = match repo.head() {
@@ -167,7 +248,12 @@ mod libgit2_backend {
         if out.is_empty() && status.contains(Status::INDEX_NEW) {
             let content = std::fs::read_to_string(root.join(relative)).unwrap_or_default();
             if !content.is_empty() {
-                return Ok(crate::unified_diff("", &content));
+                return Ok(crate::unified_diff_named(
+                    "",
+                    &content,
+                    "/dev/null",
+                    &format!("b/{relative}"),
+                ));
             }
         }
         Ok(out)
@@ -183,5 +269,35 @@ mod tests {
         let diff = unified_diff("alpha\nbeta\n", "alpha\ngamma\n");
         assert!(diff.contains("-beta"));
         assert!(diff.contains("+gamma"));
+    }
+
+    #[test]
+    fn diff_line_marks_tracks_added_modified_and_deleted() {
+        // Added line in the middle.
+        let marks = diff_line_marks("a\nb\n", "a\nx\nb\n");
+        assert_eq!(marks, vec![(1, LineDiffKind::Added)]);
+        // Modified line.
+        let marks = diff_line_marks("a\nb\nc\n", "a\nB\nc\n");
+        assert_eq!(marks, vec![(1, LineDiffKind::Modified)]);
+        // Deleted line anchors on the row above the deletion.
+        let marks = diff_line_marks("a\nb\nc\n", "a\nc\n");
+        assert_eq!(marks, vec![(0, LineDiffKind::Deleted)]);
+    }
+
+    #[test]
+    fn diff_line_marks_treats_empty_baseline_as_untracked() {
+        let marks = diff_line_marks("", "one\ntwo\n");
+        assert_eq!(
+            marks,
+            vec![(0, LineDiffKind::Added), (1, LineDiffKind::Added)]
+        );
+    }
+
+    #[test]
+    fn diff_line_marks_ignores_line_ending_only_differences() {
+        let marks = diff_line_marks("alpha\r\nbeta\r\n", "alpha\nbeta\n");
+        assert!(marks.is_empty());
+        let marks = diff_line_marks("alpha\r\nbeta\r\n", "alpha\r\nbeta\r\ngamma\r\n");
+        assert_eq!(marks, vec![(2, LineDiffKind::Added)]);
     }
 }

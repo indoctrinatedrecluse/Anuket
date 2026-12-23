@@ -5,9 +5,140 @@
 
 use gpui::{Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div, prelude::*, px, rgb};
 
+use crate::CapabilityBadges;
 use crate::shell::Shell;
 use crate::shell::widgets::{dot, mono_font, truncate, ui_font};
 use crate::theme;
+
+/// On/off capability pill derived directly from a manifest flag.
+fn capability_pill(label: &str, on: bool) -> Div {
+    div()
+        .px_1()
+        .py(px(1.))
+        .rounded_sm()
+        .bg(rgb(if on { theme::GREEN_SOFT } else { theme::BG_DEEP }))
+        .border_1()
+        .border_color(rgb(if on { theme::GREEN_BORDER } else { theme::BORDER_SOFT }))
+        .text_size(px(9.))
+        .font_family(mono_font())
+        .text_color(rgb(if on { theme::GREEN } else { theme::TEXT_DIM }))
+        .child(format!("{}{label}", if on { "+" } else { "-" }))
+}
+
+fn capability_chip(label: String, fg: u32, bg: u32, border: u32) -> Div {
+    div()
+        .px_1()
+        .py(px(1.))
+        .rounded_sm()
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .text_size(px(9.))
+        .font_family(mono_font())
+        .text_color(rgb(fg))
+        .child(label)
+}
+
+/// Render every manifest-declared capability as honest badges: boolean flags,
+/// bridge delivery mode, tool-schema wire format and context window when set.
+fn capability_pills(caps: &CapabilityBadges) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_1()
+        .child(capability_pill("stream", caps.streaming))
+        .child(capability_pill("tools", caps.tool_calling))
+        .child(capability_pill("cancel", caps.cancellation))
+        .child(capability_pill("perms", caps.permission_requests))
+        .child(capability_pill("resume", caps.session_resume))
+        .child(capability_pill("parallel", caps.parallel_execution))
+        .child(capability_chip(
+            caps.bridge_badge(),
+            theme::BLUE,
+            theme::BLUE_SOFT,
+            theme::BORDER,
+        ))
+        .child(capability_chip(
+            caps.schema_badge(),
+            theme::PURPLE,
+            theme::BG_DEEP,
+            theme::BORDER_SOFT,
+        ));
+    if let Some(window) = caps.context_label() {
+        row = row.child(capability_chip(
+            format!("ctx:{window}"),
+            theme::CYAN,
+            theme::BG_DEEP,
+            theme::BORDER_SOFT,
+        ));
+    }
+    row
+}
+
+fn matrix_header_cell(label: &'static str, width: f32) -> Div {
+    div()
+        .w(px(width))
+        .text_center()
+        .text_color(rgb(theme::TEXT_DIM))
+        .child(label)
+}
+
+fn matrix_flag_cell(on: bool, width: f32) -> Div {
+    div()
+        .w(px(width))
+        .text_center()
+        .text_color(rgb(if on { theme::GREEN } else { theme::TEXT_DIM }))
+        .child(if on { "●" } else { "·" })
+}
+
+/// One matrix row: identifier plus every manifest field as its own column.
+fn matrix_row(id: &str, active: bool, active_color: u32, caps: &CapabilityBadges) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .font_family(mono_font())
+        .text_size(px(9.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(rgb(if active { active_color } else { theme::TEXT_MUTED }))
+                .child(truncate(id, 22)),
+        )
+        .child(matrix_flag_cell(caps.streaming, 18.))
+        .child(matrix_flag_cell(caps.tool_calling, 18.))
+        .child(matrix_flag_cell(caps.cancellation, 22.))
+        .child(matrix_flag_cell(caps.permission_requests, 18.))
+        .child(matrix_flag_cell(caps.session_resume, 18.))
+        .child(matrix_flag_cell(caps.parallel_execution, 18.))
+        .child(
+            div()
+                .w(px(30.))
+                .text_center()
+                .text_color(rgb(theme::CYAN))
+                .child(caps.bridge_short()),
+        )
+        .child(
+            div()
+                .w(px(26.))
+                .text_center()
+                .text_color(rgb(theme::PURPLE))
+                .child(caps.schema_short()),
+        )
+        .child(
+            div()
+                .w(px(28.))
+                .text_center()
+                .text_color(rgb(if caps.context_window.is_some() {
+                    theme::CYAN
+                } else {
+                    theme::TEXT_DIM
+                }))
+                .child(caps.context_label().unwrap_or_else(|| "-".to_string())),
+        )
+}
 
 impl Shell {
     pub(crate) fn render_models_panel(&self, _cx: &mut Context<Self>) -> Div {
@@ -105,53 +236,28 @@ impl Shell {
                         )),
                 )
                 .child({
-                    let cap_pill = |label: &'static str, on: bool| -> Div {
-                        div()
-                            .px_1()
-                            .py(px(1.))
-                            .rounded_sm()
-                            .bg(rgb(if on { theme::GREEN_SOFT } else { theme::BG_DEEP }))
-                            .border_1()
-                            .border_color(rgb(if on { theme::GREEN_BORDER } else { theme::BORDER_SOFT }))
-                            .text_size(px(9.))
-                            .font_family(mono_font())
-                            .text_color(rgb(if on { theme::GREEN } else { theme::TEXT_DIM }))
-                            .child(format!("{}{label}", if on { "+" } else { "-" }))
+                    let active_caps = if is_subscription {
+                        self.model
+                            .subscriptions
+                            .iter()
+                            .find(|option| option.active)
+                            .map(|option| &option.capabilities)
+                    } else {
+                        self.model
+                            .byok_providers
+                            .iter()
+                            .find(|option| option.active)
+                            .map(|option| &option.capabilities)
                     };
-                    let tools_on = !is_subscription
-                        || !self.model.provider.contains("headless");
-                    let push_bridge = is_subscription && !self.model.provider.contains("headless");
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_1()
-                        .pt_1()
-                        .child(cap_pill("stream", tools_on))
-                        .child(cap_pill("tools", tools_on))
-                        .child(cap_pill("cancel", true))
-                        .child(cap_pill("perms", tools_on))
-                        .child(cap_pill("resume", tools_on))
-                        .child(cap_pill("parallel", true))
-                        .child(
-                            div()
-                                .px_1()
-                                .py(px(1.))
-                                .rounded_sm()
-                                .bg(rgb(theme::BLUE_SOFT))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER))
-                                .text_size(px(9.))
-                                .font_family(mono_font())
-                                .text_color(rgb(theme::BLUE))
-                                .child(if push_bridge {
-                                    "bridge:push"
-                                } else if tools_on {
-                                    "bridge:pull"
-                                } else {
-                                    "bridge:context"
-                                }),
-                        )
+                    match active_caps {
+                        Some(caps) => capability_pills(caps).pt_1(),
+                        None => div()
+                            .pt_1()
+                            .text_xs()
+                            .font_family(mono_font())
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("capabilities unavailable for custom provider"),
+                    }
                 }),
         );
 
@@ -194,7 +300,7 @@ impl Shell {
             } else {
                 badges.push("no key");
             }
-            if !option.tool_calling {
+            if !option.capabilities.tool_calling {
                 badges.push("no-tools");
             }
             if option.active {
@@ -267,55 +373,7 @@ impl Shell {
                             .text_color(rgb(theme::TEXT_DIM))
                             .child(truncate(&format!("model: {}", option.default_model), 44)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(theme::GREEN_SOFT))
-                                    .text_size(px(9.))
-                                    .font_family(mono_font())
-                                    .text_color(rgb(theme::GREEN))
-                                    .child("+stream"),
-                            )
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(if option.tool_calling {
-                                        theme::GREEN_SOFT
-                                    } else {
-                                        theme::BG_DEEP
-                                    }))
-                                    .text_size(px(9.))
-                                    .font_family(mono_font())
-                                    .text_color(rgb(if option.tool_calling {
-                                        theme::GREEN
-                                    } else {
-                                        theme::TEXT_DIM
-                                    }))
-                                    .child(if option.tool_calling { "+tools" } else { "-tools" }),
-                            )
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(theme::BLUE_SOFT))
-                                    .text_size(px(9.))
-                                    .font_family(mono_font())
-                                    .text_color(rgb(theme::BLUE))
-                                    .child(if option.tool_calling {
-                                        "bridge:pull"
-                                    } else {
-                                        "bridge:context"
-                                    }),
-                            ),
-                    ),
+                    .child(capability_pills(&option.capabilities)),
             );
         }
 
@@ -502,18 +560,26 @@ impl Shell {
                             .text_xs()
                             .text_color(rgb(theme::TEXT_DIM))
                             .child(truncate(&format!("auth: {}", option.auth_hint), 90)),
-                    ),
+                    )
+                    .child(capability_pills(&option.capabilities).pt_1()),
             );
         }
-        // Capability Matrix comparison card across all BYOK + subscription CLIs.
+        // Capability Matrix comparison card across every BYOK provider and
+        // subscription CLI, with each column read from its manifest.
         let byok_total = self.model.byok_providers.len();
         let byok_tools = self
             .model
             .byok_providers
             .iter()
-            .filter(|o| o.tool_calling)
+            .filter(|o| o.capabilities.tool_calling)
             .count();
         let sub_total = self.model.subscriptions.len();
+        let sub_stream = self
+            .model
+            .subscriptions
+            .iter()
+            .filter(|o| o.capabilities.streaming)
+            .count();
         let mut matrix = div()
             .flex()
             .flex_col()
@@ -541,80 +607,60 @@ impl Shell {
                             .font_family(mono_font())
                             .text_size(px(9.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child(format!("{byok_tools}/{byok_total} tools · {sub_total} CLI")),
+                            .child(format!(
+                                "{byok_tools}/{byok_total} tools · {sub_stream}/{sub_total} stream"
+                            )),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .justify_between()
-                    .font_family(mono_font())
-                    .text_size(px(9.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child("integration")
-                    .child("str  tls  brg"),
-            );
-        for opt in self.model.byok_providers.iter().take(12) {
-            let tls_mark = if opt.tool_calling { "●" } else { "·" };
-            let tls_col = if opt.tool_calling {
-                theme::GREEN
-            } else {
-                theme::TEXT_DIM
-            };
-            let brg_mark = if opt.tool_calling { "pull" } else { "ctx" };
-            matrix = matrix.child(
-                div()
-                    .flex()
-                    .flex_row()
                     .items_center()
-                    .justify_between()
                     .font_family(mono_font())
                     .text_size(px(9.))
-                    .child(
-                        div()
-                            .text_color(rgb(if opt.active {
-                                theme::PURPLE
-                            } else {
-                                theme::TEXT_MUTED
-                            }))
-                            .child(truncate(&opt.id, 18)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(div().text_color(rgb(theme::GREEN)).child("●"))
-                            .child(div().text_color(rgb(tls_col)).child(tls_mark))
-                            .child(div().text_color(rgb(theme::CYAN)).child(brg_mark)),
-                    ),
+                    .child(div().flex_1().min_w_0().child("integration"))
+                    .child(matrix_header_cell("str", 18.))
+                    .child(matrix_header_cell("tls", 18.))
+                    .child(matrix_header_cell("cnl", 22.))
+                    .child(matrix_header_cell("prm", 18.))
+                    .child(matrix_header_cell("res", 18.))
+                    .child(matrix_header_cell("par", 18.))
+                    .child(matrix_header_cell("brg", 30.))
+                    .child(matrix_header_cell("fmt", 26.))
+                    .child(matrix_header_cell("ctx", 28.)),
+            )
+            .child(
+                div()
+                    .pt_1()
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT_SOFT))
+                    .child("BYOK / LOCAL"),
             );
+        for opt in &self.model.byok_providers {
+            matrix = matrix.child(matrix_row(
+                &opt.id,
+                opt.active,
+                theme::PURPLE,
+                &opt.capabilities,
+            ));
         }
+        matrix = matrix.child(
+            div()
+                .pt_1()
+                .text_size(px(9.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme::AMBER))
+                .child("SUBSCRIPTIONS"),
+        );
         for sub in &self.model.subscriptions {
-            matrix = matrix.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .font_family(mono_font())
-                    .text_size(px(9.))
-                    .child(
-                        div()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(truncate(&sub.id, 18)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(div().text_color(rgb(theme::GREEN)).child("●"))
-                            .child(div().text_color(rgb(theme::AMBER)).child("cli"))
-                            .child(div().text_color(rgb(theme::CYAN)).child("ctx")),
-                    ),
-            );
+            matrix = matrix.child(matrix_row(
+                &sub.id,
+                sub.active,
+                theme::AMBER,
+                &sub.capabilities,
+            ));
         }
         body = body.child(matrix);
 
