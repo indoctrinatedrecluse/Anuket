@@ -366,7 +366,7 @@ flowchart LR
 
 ### Windows installer
 
-Grab `anuket-v1.5.0-windows-x64-setup.exe` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). The per-user setup (no admin rights) lets you pick a custom install directory on first run, create Desktop and Start Menu shortcuts, optionally pin Anuket to the taskbar (unchecked by default), and launch it after installation. It shares the Anuket application icon and registers standard Control Panel (Apps & features) uninstall entries. When a newer release is published, the in-app updater downloads the signed setup, verifies its SHA-256 and runs it silently into the same directory.
+Grab `anuket-v1.5.1-windows-x64-setup.exe` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). The per-user setup (no admin rights) lets you pick a custom install directory on first run, create Desktop and Start Menu shortcuts, optionally pin Anuket to the taskbar (unchecked by default), and launch it after installation. It shares the Anuket application icon and registers standard Control Panel (Apps & features) uninstall entries. When a newer release is published, the in-app updater downloads the signed setup, verifies its SHA-256 and runs it silently into the same directory.
 
 ### Portable downloads
 
@@ -374,9 +374,9 @@ Releases ship a self-contained archive for every supported platform:
 
 | Platform | Asset |
 | :--- | :--- |
-| Windows x64 | `anuket-v1.5.0-windows-x64-portable.zip` — or install it with [Scoop or winget](packaging/README.md) |
-| Linux x64 / arm64 | `anuket-v1.5.0-linux-x64-portable.tar.gz` · `anuket-v1.5.0-linux-arm64-portable.tar.gz` |
-| macOS arm64 / x64 | `anuket-v1.5.0-macos-arm64-portable.tar.gz` · `anuket-v1.5.0-macos-x64-portable.tar.gz` |
+| Windows x64 | `anuket-v1.5.1-windows-x64-portable.zip` — or install it with [Scoop or winget](packaging/README.md) |
+| Linux x64 / arm64 | `anuket-v1.5.1-linux-x64-portable.tar.gz` · `anuket-v1.5.1-linux-arm64-portable.tar.gz` |
+| macOS arm64 / x64 | `anuket-v1.5.1-macos-arm64-portable.tar.gz` · `anuket-v1.5.1-macos-x64-portable.tar.gz` |
 
 On Windows, unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs.
 
@@ -416,7 +416,7 @@ On Linux and macOS, `scripts/build-portable.sh` builds the release binary and st
 ./scripts/build-portable.sh --skip-build  # package an existing release build
 ```
 
-Pushing a version tag (`v1.5.0`, …) triggers the [release workflow](.github/workflows/release.yml), which builds on `windows-latest` (x64, Inno Setup installer, self-signed `anuket.exe` + setup, Scoop/winget manifests), `ubuntu-latest` + `ubuntu-24.04-arm` (x64/arm64 tar.gz) and `macos-latest` + `macos-15-intel` (arm64/x64 tar.gz). A final job verifies every platform's `SHA256SUMS.txt`, writes a combined checksum manifest and publishes all archives, installers and manifests to the GitHub release. Signing is Windows-only; the macOS bundle only carries an ad-hoc signature.
+Pushing a version tag (`v1.5.1`, …) triggers the [release workflow](.github/workflows/release.yml), which builds on `windows-latest` (x64, Inno Setup installer, self-signed `anuket.exe` + setup, Scoop/winget manifests), `ubuntu-latest` + `ubuntu-24.04-arm` (x64/arm64 tar.gz) and `macos-latest` + `macos-15-intel` (arm64/x64 tar.gz). A final job verifies every platform's `SHA256SUMS.txt`, writes a combined checksum manifest and publishes all archives, installers and manifests to the GitHub release. Signing is Windows-only; the macOS bundle only carries an ad-hoc signature.
 
 ### Using real models
 
@@ -547,11 +547,10 @@ Design and planning material (the architecture note and the visual reference bri
 
 ## Status & scope
 
-Shipped: v1.5.0 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 38 provider presets plus 8 subscription-CLI wrappers with explicit `CapabilityManifest`s, 22 typed native tools including the normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`), LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, real-data visual telemetry across surfaces, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
+Shipped: v1.5.1 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 38 provider presets plus 8 subscription-CLI wrappers with explicit `CapabilityManifest`s, 22 typed native tools including the normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`), LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, real-data visual telemetry across surfaces, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
 
 Deliberately not there yet:
 
-- **Debugger support** — the DAP client is still unimplemented; `Ctrl+Shift+I` runs external compiler/linter checks instead.
 - **Packaging follow-ups** — the Windows installer is Inno Setup (per-user, self-signed) and the macOS `.app` bundle is ad-hoc signed; MSI/MSIX, a signed and notarized `.dmg`, Linux AppImage/`.deb`/`.rpm` packages and an SBOM with third-party notices are open work, so `cargo-dist`/WiX from the original plan were not adopted.
 - **CI gates** — `ci.yml` runs the workspace tests, the `gpui-shell` release build and the portable-packaging smoke test on all three platforms; `cargo fmt`/`clippy`/`cargo-deny` (policy file already present) are not enforced yet.
 - **Trust chain** — signatures are self-signed `indoctrinatedrecluse` certificates; see [`docs/SIGNING.md`](docs/SIGNING.md) for the opt-in root trust steps. A commercial or EV code-signing identity would remove that prompt.

@@ -5,6 +5,24 @@ All notable changes to Anuket are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-23
+
+Hotfix release for the v1.5.0 feature set: wires the debugger, LSP quick fixes, bridge context, extension engines and layout/capability controls end-to-end, and fixes IDE, Git Studio and Models UI regressions.
+
+### Fixed
+
+- **DAP debugger (`anuket-ide::dap`, `anuket-ui`)**: the client now waits for the adapter's `initialized` event before setting breakpoints, sends `configurationDone` after `launch`, passes the logical `adapterID` and adapter-specific launch arguments (`type`/`request`/`mode`), and resolves real targets per adapter (active Python file for `debugpy`, package directory for `dlv`, compiled binary under `target/debug`, `target/release`, `build`, `bin` or `dist` for native adapters). Variables are merged from every non-expensive scope via `scopes`/`variables_for_frame`, adapter-driven `stopped`/`continued`/`terminated` events are polled through a monotonic state version, launch failures disconnect and clear state, and live breakpoints/threads/frames/variables are persisted to `.anuket/intelligence.json` for the `ide_get_debug_state` bridge tool.
+- **LSP quick fixes (`anuket-ui`, `anuket-ide`)**: wired `textDocument/codeAction` results into an IDE code-action picker (arrow keys, `Enter`/`Tab` to apply, `Esc` to dismiss, clickable rows) and a command-palette **Code Actions / Quick Fixes** command. Applying an action converts UTF-16 ranges and writes multi-file workspace edits back to open tabs or disk, then refreshes diagnostics and handoff state.
+- **Agent context (`anuket-app::controller`)**: prompts now append the budgeted `<ide_intelligence>` block built from fresh workspace diagnostics (`budgeted_bridge_context`), so models without the IDE bridge tools still see current errors/failures.
+- **Extensions (`anuket-ide::extensions`, `anuket-ui`)**: explicit conflict overrides only win when the target exists, is enabled and actually claims the collided pattern; `resolve_tool` requires the extension to be enabled and the tool to be declared (empty `requires_tools` is no longer a wildcard); `reconcile` counts only newly created notifications (deduped repeats report zero); extension toggles, overrides, SDK refreshes and external checker results now refresh the cached health/conflict dashboard and emit notifications.
+- **IDE & Models UI (`anuket-ui`)**: live Git HEAD diff gutters update against the stored baseline on every edit and after Git operations (including all-added markers for untracked/staged-new files and line-ending-only normalization); Unicode-safe case-insensitive search/replace preserves byte/char boundaries; CSV/TSV tables use an RFC-4180 parser with quoted fields, embedded newlines, BOM handling and aligned columns; sticky scroll only shows declarations above the visible viewport and is hidden in preview mode; Markdown preview renders headings 1–6, rules, blockquotes, task/ordered lists, fenced code with unclosed-fence flush and a 2000-line truncation notice; explorer width and terminal height apply the persisted `LayoutPrefs` with live `−`/`+` controls; provider/subscription capability badges and the full capability matrix render real manifest flags, bridge modes, schema formats and context windows; API JSON tree collapse state resets on request/response/collection transitions.
+- **Git Studio (`anuket-git`, `anuket-ui`)**: new/untracked file diffs use `/dev/null` → `b/<path>` headers in both CLI and libgit2 backends; dependency change cards parse manifest and lockfile sections/states for `Cargo.toml`, `Cargo.lock`, `package.json`, `pyproject.toml`, `go.mod` and `requirements.txt` and truncate long lists with a remaining-count notice; side-by-side diffs treat metadata only outside hunks, handle new/deleted/binary/rename lines, and show a truncation notice at the 1200-row cap.
+- **Diagnostics & build (`anuket-ide::diagnostics`, `anuket-ui`)**: `clang-tidy` only runs when the project provides `compile_commands.json` (workspace or `build/`) or `.clang-tidy` and passes `-p`; `check_text_parts` separates built-in and external diagnostics for per-extension reporting; optional `anuket-git`/`anuket-terminal` dependencies live behind the `gpui-shell` feature, removing unused-dependency warnings from default workspace builds.
+
+### Changed
+
+- Workspace metadata, `Cargo.lock`, executable resource metadata, installer, packaging docs, README, documentation examples, and helper scripts bumped to `1.5.1`.
+
 ## [1.5.0] - 2026-12-22
 
 Comprehensive extension engine, exhaustive language and framework support, real DAP debugger integration, and major IDE/Git/Models UI upgrades.
@@ -218,6 +236,7 @@ First public release of Anuket — a local-first, unified agentic IDE written in
 
 - Workspace metadata and executable version set to `1.0.0`; license declared as `LGPL-3.0-only`.
 
+[1.5.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.5.1
 [1.5.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.5.0
 [1.4.0]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.4.0
 [1.3.1]: https://github.com/indoctrinatedrecluse/Anuket/releases/tag/v1.3.1

@@ -8,7 +8,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 license = "LGPL-3.0-only"
 rust-version = "1.100"
