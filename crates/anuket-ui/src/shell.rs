@@ -1,9 +1,11 @@
 //! GPUI native shell (enabled by the `gpui-shell` feature).
 //!
 //! Renders a top command bar, the active surface (Development, Agent Command
-//! Center, Project Intelligence, Task Review, IDE, Git Studio, API Client), a
-//! persistent activity panel and a bottom status bar, styled after the four
-//! design-brief mockups (Oboro IDE, Cursor 3, Codeflow, TRAE).
+//! Center, Project Intelligence, Task Review, IDE, Git Studio, API Client,
+//! Orchestrator, Tests, Workspace Health), a persistent activity panel and a
+//! bottom status bar,
+//! styled after the four design-brief mockups (Oboro IDE, Cursor 3, Codeflow,
+//! TRAE).
 
 mod activity;
 mod api_client;
@@ -13,15 +15,21 @@ mod controls;
 mod development;
 mod git_studio;
 mod git_view;
+mod health_surface;
 mod ide;
 mod ide_view;
 mod intelligence;
 mod live;
+mod mcp;
 mod models;
 mod notifications;
+mod orchestrator;
 mod palette;
 mod palette_view;
+mod preferences;
+mod symbol_graph;
 mod task_review;
+mod tests_surface;
 mod updater;
 mod widgets;
 
@@ -58,6 +66,9 @@ actions!(
         SurfaceIde,
         SurfaceGit,
         SurfaceApi,
+        SurfaceTaskBoard,
+        SurfaceTests,
+        SurfaceHealth,
         ToggleActivity,
         ToggleModels,
         NextSurface,
@@ -66,18 +77,42 @@ actions!(
         UndoEdit,
         RedoEdit,
         TriggerCompletions,
+        FindReferences,
+        RenameSymbol,
+        DocumentSymbols,
+        WorkspaceSymbols,
+        SignatureHelp,
+        FormatDocument,
         ToggleTerminal,
         RunExternalCheck,
         FocusExplorer,
         FocusSearch,
         FocusProblems,
         FocusExtensions,
+        FocusMcp,
         FocusSdk,
         FocusContext,
         PinContext,
         ToggleNotifications,
         ToggleCommandPalette,
         SubmitAgentPrompt,
+        FindInFile,
+        ReplaceInFile,
+        FindNextMatch,
+        FindPrevMatch,
+        SelectNextOccurrence,
+        AddCursorAbove,
+        AddCursorBelow,
+        ToggleSplitEditor,
+        MoveTabLeft,
+        MoveTabRight,
+        OpenQuickFile,
+        OpenInlineComposer,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
+        ToggleTheme,
+        ToggleFocusRings,
     ]
 );
 
@@ -151,6 +186,12 @@ pub(crate) struct Shell {
     pub(crate) show_models_panel: bool,
     pub(crate) show_combined_diff: bool,
     pub(crate) reasoning_expanded: bool,
+    /// Show the unified diff instead of raw arguments for a pending approval.
+    pub(crate) show_approval_diff: bool,
+    /// Expand the chronological run timeline card in Task Review.
+    pub(crate) timeline_expanded: bool,
+    /// Pending tool-call key used to reset the approval view on a new call.
+    pub(crate) last_pending_key: Option<String>,
     pub(crate) selected_tool_diff: Option<ToolDiffView>,
     pub(crate) explorer_tab: u8,
     pub(crate) selected_review: usize,
@@ -168,6 +209,11 @@ pub(crate) struct Shell {
     pub(crate) ide: ide::IdeState,
     pub(crate) git: git_studio::GitState,
     pub(crate) api: api_client::ApiState,
+    pub(crate) orchestrator: orchestrator::OrchestratorState,
+    pub(crate) tests: tests_surface::TestsState,
+    pub(crate) symbol_graph: symbol_graph::SymbolGraphState,
+    pub(crate) index_watch: crate::index_watch::IndexWatchState,
+    pub(crate) health: health_surface::HealthState,
     pub(crate) palette: palette::PaletteState,
     pub(crate) show_notifications: bool,
     pub(crate) notification_filter: Option<NotificationCategory>,
@@ -180,6 +226,9 @@ pub(crate) struct Shell {
     pub(crate) prompt_focused: bool,
     pub(crate) agent_status: Option<String>,
     pub(crate) layout: LayoutPrefs,
+    pub(crate) prefs: crate::prefs::UiPrefs,
+    /// Zoom percentage last pushed into `Window::set_rem_size`.
+    pub(crate) applied_zoom_percent: u32,
     focus_handle: FocusHandle,
 }
 
@@ -201,12 +250,20 @@ impl Shell {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let layout = LayoutPrefs::load(&model.project_root);
+        let mut prefs = crate::prefs::UiPrefs::load(&model.project_root);
+        prefs.clamp();
+        Self::apply_pref_globals(&prefs);
+        window.set_rem_size(px(prefs.rem_size_px()));
+        let applied_zoom_percent = prefs.zoom_percent;
         let mut shell = Self {
             model,
             show_activity: true,
             show_models_panel: false,
             show_combined_diff: false,
             reasoning_expanded: false,
+            show_approval_diff: true,
+            timeline_expanded: false,
+            last_pending_key: None,
             selected_tool_diff: None,
             explorer_tab: 0,
             selected_review: 0,
@@ -224,6 +281,11 @@ impl Shell {
             ide: ide::IdeState::new(),
             git: git_studio::GitState::new(),
             api: api_client::ApiState::new(),
+            orchestrator: orchestrator::OrchestratorState::new(),
+            tests: tests_surface::TestsState::new(),
+            symbol_graph: symbol_graph::SymbolGraphState::new(),
+            index_watch: crate::index_watch::IndexWatchState::with_enabled(prefs.index_watch),
+            health: health_surface::HealthState::new(),
             palette: palette::PaletteState::new(),
             show_notifications: false,
             notification_filter: None,
@@ -236,6 +298,8 @@ impl Shell {
             prompt_focused: false,
             agent_status: None,
             layout,
+            prefs,
+            applied_zoom_percent,
             focus_handle,
         };
         shell.spawn_terminal_poller(cx);
@@ -243,6 +307,10 @@ impl Shell {
             Surface::Ide => shell.prepare_ide_focus(cx),
             Surface::GitStudio => shell.prepare_git_surface(cx),
             Surface::ApiClient => shell.prepare_api_surface(cx),
+            Surface::TaskBoard => shell.prepare_orchestrator_surface(cx),
+            Surface::TestExplorer => shell.prepare_tests_surface(cx),
+            Surface::WorkspaceHealth => shell.prepare_health_surface(cx),
+            Surface::ProjectIntelligence => shell.symbol_graph_ensure_index(cx),
             _ => {}
         }
         shell
@@ -433,25 +501,31 @@ impl Shell {
 
     fn surface_bg(&self) -> u32 {
         match self.model.active {
-            Surface::Development => theme::BG_DEEP,
-            Surface::AgentCommandCenter => theme::CC_BG,
-            Surface::ProjectIntelligence => theme::PI_BG,
-            Surface::TaskReview => theme::TR_BG,
-            Surface::Ide => theme::BG_DEEP,
-            Surface::GitStudio => theme::BG_DEEP,
-            Surface::ApiClient => theme::BG_DEEP,
+            Surface::Development => theme::bg_deep(),
+            Surface::AgentCommandCenter => theme::cc_bg(),
+            Surface::ProjectIntelligence => theme::pi_bg(),
+            Surface::TaskReview => theme::tr_bg(),
+            Surface::Ide => theme::bg_deep(),
+            Surface::GitStudio => theme::bg_deep(),
+            Surface::ApiClient => theme::bg_deep(),
+            Surface::TaskBoard => theme::bg_deep(),
+            Surface::TestExplorer => theme::bg_deep(),
+            Surface::WorkspaceHealth => theme::bg_deep(),
         }
     }
 
     fn surface_text(&self) -> u32 {
         match self.model.active {
-            Surface::Development => theme::TEXT,
-            Surface::AgentCommandCenter => theme::CC_TEXT,
-            Surface::ProjectIntelligence => theme::PI_TEXT,
-            Surface::TaskReview => theme::TR_TEXT,
-            Surface::Ide => theme::TEXT,
-            Surface::GitStudio => theme::TEXT,
-            Surface::ApiClient => theme::TEXT,
+            Surface::Development => theme::text(),
+            Surface::AgentCommandCenter => theme::cc_text(),
+            Surface::ProjectIntelligence => theme::pi_text(),
+            Surface::TaskReview => theme::tr_text(),
+            Surface::Ide => theme::text(),
+            Surface::GitStudio => theme::text(),
+            Surface::ApiClient => theme::text(),
+            Surface::TaskBoard => theme::text(),
+            Surface::TestExplorer => theme::text(),
+            Surface::WorkspaceHealth => theme::text(),
         }
     }
 
@@ -468,7 +542,7 @@ impl Shell {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("ANUKET"),
             )
             .child(
@@ -481,15 +555,15 @@ impl Shell {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(rgb(theme::BG_CARD))
+                    .bg(rgb(theme::bg_card()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(dot(accent, 7.))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .whitespace_nowrap()
                             .child(truncate(&self.model.project_name, 22)),
                     ),
@@ -516,14 +590,14 @@ impl Shell {
                 .child(surface.label());
             if active {
                 tab = tab
-                    .bg(rgb(theme::BG_CARD))
+                    .bg(rgb(theme::bg_card()))
                     .text_color(rgb(tab_accent))
                     .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG));
+                    .border_color(rgb(theme::border_strong()));
             } else {
                 tab = tab
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)));
+                    .text_color(rgb(theme::text_muted()))
+                    .hover(|style| style.bg(rgb(theme::bg_card())).text_color(rgb(theme::text())));
             }
             tabs = tabs.child(tab.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.switch_surface(surface, cx);
@@ -535,12 +609,12 @@ impl Shell {
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .bg(rgb(theme::AMBER_SOFT))
+                .bg(rgb(theme::amber_soft()))
                 .border_1()
-                .border_color(rgb(theme::AMBER_BORDER))
+                .border_color(rgb(theme::amber_border()))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::AMBER))
+                .text_color(rgb(theme::amber()))
                 .child(format!("APPROVAL · {}", pending.tool))
         });
 
@@ -558,23 +632,23 @@ impl Shell {
             .rounded_md()
             .cursor_pointer()
             .bg(if show_activity {
-                rgb(theme::BG_CARD)
+                rgb(theme::bg_card())
             } else {
-                rgb(theme::BG_PANEL)
+                rgb(theme::bg_panel())
             })
             .border_1()
-            .border_color(rgb(theme::BORDER))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+            .border_color(rgb(theme::border()))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
             .child(surface_dot(if show_activity {
                 accent
             } else {
-                theme::TEXT_DIM
+                theme::text_dim()
             }))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(format!("Activity {activity_count}")),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -595,27 +669,27 @@ impl Shell {
             .rounded_md()
             .cursor_pointer()
             .bg(if show_models {
-                rgb(theme::BG_CARD)
+                rgb(theme::bg_card())
             } else {
-                rgb(theme::BG_PANEL)
+                rgb(theme::bg_panel())
             })
             .border_1()
             .border_color(rgb(if is_subscription {
-                theme::AMBER_BORDER
+                theme::amber_border()
             } else {
-                theme::BORDER
+                theme::border()
             }))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
             .child(surface_dot(if show_models {
                 accent
             } else {
-                theme::TEXT_DIM
+                theme::text_dim()
             }))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(if is_subscription {
                         "Models · Subscription".to_string()
                     } else {
@@ -637,27 +711,27 @@ impl Shell {
             .py(px(5.))
             .rounded_md()
             .cursor_pointer()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .hover(|style| {
                 style
-                    .bg(rgb(theme::PURPLE_SOFT))
-                    .border_color(rgb(theme::PURPLE_BORDER))
+                    .bg(rgb(theme::purple_soft()))
+                    .border_color(rgb(theme::purple_border()))
             })
             .child(
                 div()
                     .font_family(mono_font())
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::PURPLE))
+                    .text_color(rgb(theme::purple()))
                     .child("⌘"),
             )
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child("Palette"),
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -686,7 +760,7 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .whitespace_nowrap()
                             .child(truncate(&self.model.session_label, 22)),
                     ),
@@ -707,9 +781,9 @@ impl Shell {
             .overflow_hidden()
             .px_3()
             .gap_3()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(brand)
             .child(
                 div()
@@ -747,13 +821,13 @@ impl Shell {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child("Anuket"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("·  local-first unified agentic IDE"),
             );
         let control = |id: &'static str,
@@ -769,15 +843,15 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .window_control_area(area);
             let button = if close {
                 button.hover(|style| style.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)))
             } else {
                 button.hover(|style| {
                     style
-                        .bg(rgb(theme::BG_CARD_HOVER))
-                        .text_color(rgb(theme::TEXT))
+                        .bg(rgb(theme::bg_card_hover()))
+                        .text_color(rgb(theme::text()))
                 })
             };
             button.child(glyph)
@@ -788,9 +862,9 @@ impl Shell {
             .flex()
             .flex_row()
             .items_center()
-            .bg(rgb(0x080b0e))
+            .bg(rgb(theme::bg_deep()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(drag)
             .child(
                 div()
@@ -838,12 +912,12 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(format!("◈ {}", self.model.branch)),
             )
             .child(
                 div()
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(truncate(&self.model.project_root, 52)),
             );
         if self.model.active == Surface::Ide {
@@ -863,29 +937,29 @@ impl Shell {
                 })
                 .unwrap_or_else(|| "no open file".to_string());
             left = left
-                .child(div().text_color(rgb(theme::PURPLE)).child(active_info))
+                .child(div().text_color(rgb(theme::purple())).child(active_info))
                 .child(
                     div()
                         .text_color(rgb(if counts.errors > 0 {
-                            theme::RED
+                            theme::red()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(format!("✖ {}", counts.errors)),
                 )
                 .child(
                     div()
                         .text_color(rgb(if counts.warnings > 0 {
-                            theme::AMBER
+                            theme::amber()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(format!("▲ {}", counts.warnings)),
                 );
         } else {
             left = left.child(
                 div()
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!(
                         "provider: {} · model: {} · {} tok",
                         self.model.provider, self.model.model, self.model.usage.total_tokens
@@ -914,20 +988,22 @@ impl Shell {
                 scan.links,
                 self.model.review_files.len()
             )))
-            .child(div().text_color(rgb(theme::TEXT_DIM)).child(format!(
+            .child(div().text_color(rgb(theme::text_dim())).child(format!(
                 "{} events · {}",
                 self.model.activity_feed.len(),
                 self.model.session_status
             )))
             .child(
                 div()
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(if self.model.active == Surface::Ide {
-                        "Ctrl+1..7 surfaces · Ctrl+Shift+P palette · Ctrl+S save · Ctrl+` terminal · Ctrl+Space completions · Ctrl+Shift+N notifications"
+                        "Ctrl+1..9 surfaces · Ctrl+P files · Ctrl+Shift+P palette · Ctrl+F find · Ctrl+D next match · Ctrl+\\ split · Ctrl+S save · Ctrl+` terminal"
                     } else {
-                        "Ctrl+1..7 surfaces · Ctrl+Shift+P palette · Ctrl+B activity · Ctrl+M models · Ctrl+Shift+N notifications"
+                        "Ctrl+1..9 surfaces · Ctrl+Shift+P palette · Ctrl+B activity · Ctrl+M models · Ctrl+Shift+N notifications"
                     }),
             )
+            .child(self.render_watch_chip(cx))
+            .child(self.render_theme_zoom_chip(cx))
             .child(self.render_version_chip(cx));
 
         div()
@@ -938,9 +1014,9 @@ impl Shell {
             .items_center()
             .justify_between()
             .px_3()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .text_xs()
             .child(left)
             .child(right)
@@ -956,9 +1032,9 @@ impl Shell {
             .map(|notice| notice.level.eq_ignore_ascii_case("limit"))
             .unwrap_or(false);
         let (fg, bg, border) = if is_limit {
-            (theme::RED, theme::RED_SOFT, theme::RED)
+            (theme::red(), theme::red_soft(), theme::red())
         } else {
-            (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+            (theme::amber(), theme::amber_soft(), theme::amber_border())
         };
         Some(
             div()
@@ -986,7 +1062,7 @@ impl Shell {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(truncate(banner, 170)),
                 ),
         )
@@ -995,6 +1071,12 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Reconcile the window rem size with the persisted UI zoom before any
+        // element is built; rem-based typography and spacing scale with it.
+        if self.applied_zoom_percent != self.prefs.zoom_percent {
+            window.set_rem_size(px(self.prefs.rem_size_px()));
+            self.applied_zoom_percent = self.prefs.zoom_percent;
+        }
         let bg = self.surface_bg();
         let text = self.surface_text();
         let main = match self.model.active {
@@ -1005,6 +1087,9 @@ impl Render for Shell {
             Surface::Ide => self.render_ide(cx),
             Surface::GitStudio => self.render_git_studio(cx),
             Surface::ApiClient => self.render_api_client(cx),
+            Surface::TaskBoard => self.render_orchestrator(cx),
+            Surface::TestExplorer => self.render_tests_surface(cx),
+            Surface::WorkspaceHealth => self.render_health_surface(cx),
         };
 
         div()
@@ -1039,6 +1124,18 @@ impl Render for Shell {
                     Surface::Ide => this.handle_ide_key(event, cx),
                     Surface::GitStudio => this.handle_git_key(event, cx),
                     Surface::ApiClient => this.handle_api_key(event, cx),
+                    Surface::TaskBoard => {
+                        this.handle_orchestrator_key(event, cx);
+                    }
+                    Surface::TestExplorer => {
+                        this.handle_tests_key(event, cx);
+                    }
+                    Surface::WorkspaceHealth => {
+                        this.handle_health_key(event, cx);
+                    }
+                    Surface::ProjectIntelligence => {
+                        this.handle_symbol_graph_key(event, cx);
+                    }
                     _ => {}
                 }
             }))
@@ -1063,6 +1160,15 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &SurfaceApi, _window, cx| {
                 this.switch_surface(Surface::ApiClient, cx);
             }))
+            .on_action(cx.listener(|this, _: &SurfaceTaskBoard, _window, cx| {
+                this.switch_surface(Surface::TaskBoard, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SurfaceTests, _window, cx| {
+                this.switch_surface(Surface::TestExplorer, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SurfaceHealth, _window, cx| {
+                this.switch_surface(Surface::WorkspaceHealth, cx);
+            }))
             .on_action(cx.listener(|this, _: &SaveFile, _window, cx| {
                 this.ide_save_active(cx);
             }))
@@ -1074,6 +1180,60 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &TriggerCompletions, _window, cx| {
                 this.ide_trigger_completions(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindReferences, _window, cx| {
+                if this.palette.open {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_lsp_references(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameSymbol, _window, cx| {
+                if this.palette.open {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_lsp_rename(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DocumentSymbols, _window, cx| {
+                if this.palette.open {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_lsp_document_symbols(cx);
+            }))
+            .on_action(cx.listener(|this, _: &WorkspaceSymbols, _window, cx| {
+                if this.palette.open {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_lsp_workspace_symbols(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SignatureHelp, _window, cx| {
+                if this.palette.open {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_lsp_signature_help(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatDocument, _window, cx| {
+                if this.palette.open {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_lsp_format(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, _window, cx| {
                 if this.palette.open {
@@ -1118,6 +1278,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &FocusExtensions, _window, cx| {
                 this.ide_focus_panel(ide::IdePanel::Extensions, cx);
             }))
+            .on_action(cx.listener(|this, _: &FocusMcp, _window, cx| {
+                this.ide_focus_panel(ide::IdePanel::Mcp, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusSdk, _window, cx| {
                 this.ide_focus_panel(ide::IdePanel::Sdk, cx);
             }))
@@ -1148,6 +1311,83 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, _window, cx| {
                 this.palette_toggle(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenQuickFile, _window, cx| {
+                // Works while the palette is open too: switches into file-only
+                // mode, or closes the palette when already there.
+                this.palette_open_files(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindInFile, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_find_open(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReplaceInFile, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_find_open(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindNextMatch, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_find_next(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevMatch, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                if this.model.active != Surface::Ide {
+                    this.switch_surface_with_handoff(Surface::Ide, cx);
+                }
+                this.ide_find_next(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNextOccurrence, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_select_next_occurrence(cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddCursorAbove, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_add_cursor_vertical(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddCursorBelow, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_add_cursor_vertical(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplitEditor, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_toggle_split(cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveTabLeft, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_move_active_tab(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveTabRight, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_move_active_tab(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInlineComposer, _window, cx| {
+                if this.palette.open || this.prompt_focused {
+                    return;
+                }
+                this.ide_inline_toggle(cx);
+            }))
             .on_action(cx.listener(|this, _: &SubmitAgentPrompt, _window, cx| {
                 this.submit_agent_prompt(cx);
             }))
@@ -1156,6 +1396,21 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &PrevSurface, _window, cx| {
                 this.cycle_surface(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _window, cx| {
+                this.prefs_zoom_in(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _window, cx| {
+                this.prefs_zoom_out(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResetZoom, _window, cx| {
+                this.prefs_zoom_reset(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _window, cx| {
+                this.prefs_cycle_theme(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFocusRings, _window, cx| {
+                this.prefs_toggle_focus_rings(cx);
             }))
             .child(self.render_titlebar(window, cx))
             .child(self.render_top_bar(cx))
@@ -1234,6 +1489,9 @@ pub fn run(
             KeyBinding::new("ctrl-5", SurfaceIde, None),
             KeyBinding::new("ctrl-6", SurfaceGit, None),
             KeyBinding::new("ctrl-7", SurfaceApi, None),
+            KeyBinding::new("ctrl-8", SurfaceTaskBoard, None),
+            KeyBinding::new("ctrl-9", SurfaceTests, None),
+            KeyBinding::new("ctrl-0", SurfaceHealth, None),
             KeyBinding::new("ctrl-b", ToggleActivity, None),
             KeyBinding::new("ctrl-m", ToggleModels, None),
             KeyBinding::new("ctrl-tab", NextSurface, None),
@@ -1243,18 +1501,42 @@ pub fn run(
             KeyBinding::new("ctrl-y", RedoEdit, None),
             KeyBinding::new("ctrl-shift-z", RedoEdit, None),
             KeyBinding::new("ctrl-space", TriggerCompletions, None),
+            KeyBinding::new("f2", RenameSymbol, None),
+            KeyBinding::new("shift-f12", FindReferences, None),
+            KeyBinding::new("ctrl-shift-o", DocumentSymbols, None),
+            KeyBinding::new("ctrl-t", WorkspaceSymbols, None),
+            KeyBinding::new("ctrl-shift-space", SignatureHelp, None),
+            KeyBinding::new("ctrl-alt-shift-f", FormatDocument, None),
             KeyBinding::new("ctrl-`", ToggleTerminal, None),
             KeyBinding::new("ctrl-shift-i", RunExternalCheck, None),
             KeyBinding::new("ctrl-shift-e", FocusExplorer, None),
             KeyBinding::new("ctrl-shift-f", FocusSearch, None),
             KeyBinding::new("ctrl-shift-m", FocusProblems, None),
             KeyBinding::new("ctrl-shift-x", FocusExtensions, None),
+            KeyBinding::new("ctrl-shift-l", FocusMcp, None),
             KeyBinding::new("ctrl-shift-k", FocusSdk, None),
             KeyBinding::new("ctrl-shift-h", FocusContext, None),
             KeyBinding::new("ctrl-shift-n", ToggleNotifications, None),
             KeyBinding::new("ctrl-shift-p", ToggleCommandPalette, None),
+            KeyBinding::new("ctrl-p", OpenQuickFile, None),
+            KeyBinding::new("ctrl-f", FindInFile, None),
+            KeyBinding::new("ctrl-h", ReplaceInFile, None),
+            KeyBinding::new("f3", FindNextMatch, None),
+            KeyBinding::new("shift-f3", FindPrevMatch, None),
+            KeyBinding::new("ctrl-d", SelectNextOccurrence, None),
+            KeyBinding::new("ctrl-alt-up", AddCursorAbove, None),
+            KeyBinding::new("ctrl-alt-down", AddCursorBelow, None),
+            KeyBinding::new("ctrl-\\", ToggleSplitEditor, None),
+            KeyBinding::new("ctrl-alt-left", MoveTabLeft, None),
+            KeyBinding::new("ctrl-alt-right", MoveTabRight, None),
+            KeyBinding::new("ctrl-k", OpenInlineComposer, None),
             KeyBinding::new("ctrl-enter", SubmitAgentPrompt, None),
             KeyBinding::new("f1", ToggleCommandPalette, None),
+            KeyBinding::new("ctrl-=", ZoomIn, None),
+            KeyBinding::new("ctrl--", ZoomOut, None),
+            KeyBinding::new("ctrl-shift-0", ResetZoom, None),
+            KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
+            KeyBinding::new("ctrl-alt-f", ToggleFocusRings, None),
         ]);
         let bounds = initial_bounds(cx);
         cx.open_window(
@@ -1364,7 +1646,7 @@ pub(crate) fn preview_code_block(
                         .font_family(mono_font())
                         .text_xs()
                         .line_height(px(18.))
-                        .text_color(rgb(0x46535f))
+                        .text_color(rgb(theme::text_dim()))
                         .child(number.to_string()),
                 )
                 .child(

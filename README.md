@@ -30,12 +30,12 @@
 Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — the bringer of fertile abundance — Anuket's agent works *with* you on your machine: read-only tools run immediately, anything that mutates your workspace asks first, and every action is journaled in SQLite you own.
 
 - **Local-first** — sessions, tasks, approvals, tool runs, notifications, project index and API collections live in a local SQLite database and the `.anuket/` folder. Nothing leaves your machine except model calls to the provider *you* configure.
-- **One shared runtime** — all seven surfaces are views over the same `anuket-core` services, and agents edit through the shared `Document`/`Workspace` API, never through UI widgets.
+- **One shared runtime** — all ten surfaces are views over the same `anuket-core` services, and agents edit through the shared `Document`/`Workspace` API, never through UI widgets.
 - **Durable execution** — every event, message, diff and *pending approval* is persisted, so a restart reconstructs the run and an unanswered gate can still be approved after relaunch.
 - **BYOK and local runtimes** — 38 provider presets (OpenAI, Anthropic, Gemini, Azure OpenAI, DeepSeek, Groq, Mistral, OpenRouter, Ollama, llama.cpp, LM Studio, vLLM, …) plus optional wrapping of account-tied CLI agents (Codex, Copilot, Qoder, Antigravity), all behind one `ModelProvider` boundary. The active provider never switches silently.
 - **Interoperable, not captive** — Anuket is an **ACP server** (Zed or any ACP client can drive it), an **MCP client** (external tools from `.anuket/mcp.json`), and it can drive a local headless browser for visual verification.
-- **Real IDE, not a mockup** — syntax-highlighted editor, explorer, search, problems, IntelliSense-style completions, an LSP client (`rust-analyzer`, `clangd`, `gopls`, `pyright`, `typescript-language-server`, …), integrated PTY terminal, extension registry with parser-conflict resolution, SDK toolchain detection, Git Studio (changes, history, branches, stashes, tags, tree, workflows) and an HTTP API Client.
-- **Agent-native surfaces** — agent command center with parallel agents in isolated worktrees, project intelligence with dependency graph & blast-radius analysis, task checklist review with diff and test evidence, structured notifications and a fuzzy command palette over everything.
+- **Real IDE, not a mockup** — syntax-highlighted editor with in-file find/replace (regex, whole-word), multi-cursor editing, split panes, breadcrumbs and tab reordering; explorer, search, problems, IntelliSense-style completions, an LSP client (`rust-analyzer`, `clangd`, `gopls`, `pyright`, `typescript-language-server`, …) with hover, definition, references, rename, document/workspace symbols, signature help, formatting and code actions, a stdio DAP debugger with breakpoints, variables, watch expressions and evaluate console, integrated PTY terminal, extension registry with on-disk manifest validation and parser-conflict resolution, SDK toolchain detection, Git Studio (hunk/line staging, history canvas graph, branches, merge/rebase/cherry-pick/revert, conflict resolution, stashes, tags, tree, pull requests, workflow runs), an MCP server management panel and an HTTP API Client.
+- **Agent-native surfaces** — agent command center with parallel agents in isolated worktrees, project intelligence with dependency graph, symbol graph & blast-radius analysis, task checklist review with diff and test evidence, diff-first agent edits with inline composer and workspace checkpoints, an Orchestrator task board for worktree-isolated parallel runs, a Test Explorer with per-case discovery/results, a Workspace Health surface aggregating live workspace signals, structured notifications and a fuzzy command palette over everything.
 - **Capability-based execution** — a policy profile gates every typed tool call, and confined commands actually run inside OS primitives (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt) rather than only being logged.
 
 ---
@@ -44,25 +44,25 @@ Named after the ancient Nubian/Egyptian goddess of the Nile's annual flood — t
 
 | Layer | Choice |
 | :--- | :--- |
-| **Language** | Rust 2024 edition · MSRV 1.100 · 17-crate workspace (≈68k lines) |
+| **Language** | Rust 2024 edition · MSRV 1.100 · 17-crate workspace (≈104k lines) |
 | **Desktop shell** | [GPUI](https://gpui.rs) `0.3` + `gpui_platform` (GPU-rendered native window on Windows, Linux X11/Wayland and macOS, custom app-drawn titlebar) with an own widget/token layer — no third-party GPUI kit |
 | **Agent runtime** | First-party plan/act loop in `anuket-agent` — state machine, tool dispatch, approval gate, cancellation, event emission (`codex-rs` studied as reference, not vendored) |
 | **Orchestration** | `anuket-core::scheduler` — dependency / priority / concurrency graph, one Git worktree and branch per parallel task |
 | **Verification** | `anuket-core::verification` — test-runner detection for 16+ ecosystems, result parsing, verify → fix → re-verify loop |
 | **Model gateway** | `anuket-models` behind a `ModelProvider` trait · 38 presets via `rig-core` adapters (OpenAI-compatible/Anthropic/Gemini) · deterministic `demo` & `echo` providers · ACP/headless adapters for subscription CLIs |
 | **Persistence** | SQLite (WAL) + `refinery` migrations (V1–V4) · append-only event log · content-addressed artifacts (`sha2`) · OS keyring (`keyring`) for API keys |
-| **Policy & tools** | `anuket-policy` profile engine (Supervised default) · 21 typed `ToolCall` tools (including 8 IDE intelligence bridge tools) · `Workspace::resolve` path sandboxing |
+| **Policy & tools** | `anuket-policy` profile engine (Supervised default) · 22 typed `ToolCall` tools (including 9 IDE intelligence bridge tools) · workspace checkpoints (`.anuket/checkpoints`) · `Workspace::resolve` path sandboxing |
 | **OS sandbox** | First-party adapters in `anuket-platform::sandbox`: Windows job objects + `CreateRestrictedToken` (raw Win32, via a helper process), Linux Landlock syscalls, macOS Seatbelt profiles |
-| **Editor & language** | Shared `Document` model · lexer-based highlighting, diagnostics, snippets, completions · `tree-sitter` (Rust grammar) outlines · own stdio **LSP client** · `cosmic-text` buffer bridge (`native-editor`) |
-| **Project intelligence** | First-party index in `anuket-project` — symbols, dependency graph, ranked inverted lexical search, SCIP JSON ingestion, bounded context assembler with retrieval provenance · **no vector database** |
+| **Editor & language** | Shared `Document` model · lexer-based highlighting, diagnostics, snippets, completions · `tree-sitter` (Rust grammar) outlines · own stdio **LSP client** (references, rename, symbols, signature help, formatting, code actions) · stdio **DAP debugger** (breakpoints, variables, watch/evaluate) · `cosmic-text` buffer bridge (`native-editor`) |
+| **Project intelligence** | First-party index in `anuket-project` — symbols, dependency graph, ranked inverted lexical search, SCIP JSON ingestion, bounded context assembler with retrieval provenance, incremental snapshot watcher refresh · **no vector database** |
 | **Graph views** | Own deterministic layout, clustering and hit-testing drawn on the GPUI scene graph (no `petgraph`/`lyon` dependency) |
 | **Terminal** | `portable-pty` sessions + own bounded process supervisor and ANSI screen model; tree-reaping on timeout/cancel |
-| **Git** | Native `git` CLI service (optional in-process `git2` backend) · worktree manager · `similar` unified diffs |
+| **Git** | Native `git` CLI service (optional in-process `git2` backend) · worktree manager · hunk/line staging, merge/rebase/cherry-pick/revert, conflict resolution, pull requests (`gh`) · `similar` unified diffs |
 | **Interop** | Own newline-delimited JSON-RPC 2.0 in `anuket-interop` / `anuket-core::acp`: **MCP** stdio client, **ACP** server, Playwright/headless-browser hooks (no protocol SDK crates) |
 | **HTTP client** | `reqwest` (rustls) for API requests, remote providers and the self-updater |
 | **Updates & diagnostics** | Built-in GitHub release checker + checksum-verified downloader (`sha2`, `reqwest`) · rolling log files · panic crash reports · redacted diagnostic bundles |
 | **Packaging** | Windows: Inno Setup 6 installer + portable zip, both self-signed, plus generated Scoop/winget manifests · Linux and macOS: portable `tar.gz` (x64 + arm64, macOS ad-hoc signed `Anuket.app`) · all published on GitHub Releases with `SHA256SUMS.txt` |
-| **UI** | `anuket-ui`: GPUI-independent view model + `gpui-shell` feature for the rendered shell · dark *Oboro* theme (violet `#7c5cff`, cyan, orange) |
+| **UI** | `anuket-ui`: GPUI-independent view model + `gpui-shell` feature for the rendered shell · runtime Dark (*Oboro*), Light and High Contrast themes with persisted zoom and focus-ring preferences (`.anuket/preferences.json`) |
 
 Feature flags: `gpui-shell` (GPUI renderer), `rig` (remote model adapters), `pty` (interactive terminal), `libgit2` (in-process Git reads), `keyring-store` (OS keychain), `native-editor` (cosmic-text + tree-sitter). `rig`, `native-editor`, `keyring-store` and `pty` are already enabled through the binary crate, the release build adds `--features gpui-shell`, and `libgit2` stays opt-in — the shipped executable carries no libgit2 dependency.
 
@@ -156,7 +156,10 @@ flowchart TB
         S5["IDE + Palette"]
         S6["Git Studio"]
         S7["API Client"]
-        S8["Updater"]
+        S8["Orchestrator"]
+        S9["Tests"]
+        S10["Health"]
+        S11["Updater"]
     end
 
     Shell --> MODEL["UiModel — view state derived from events"]
@@ -176,7 +179,7 @@ flowchart TB
     end
 
     CORE --> AGENT["anuket-agent\nplan/act loop · tool dispatch · run review"]
-    AGENT --> TOOLS["anuket-tools\n21 typed tools + policy-gated executor"]
+    AGENT --> TOOLS["anuket-tools\n22 typed tools + policy-gated executor"]
     TOOLS --> POLICY
     TOOLS --> WS
     TOOLS --> DOC["anuket-editor\nshared Document API · tree-sitter"]
@@ -308,7 +311,7 @@ flowchart LR
 **Agent runtime**
 - First-party plan/act loop with approval gating, cancellation, step & task tracking, and end-of-run reviews persisted to SQLite.
 - Read-only calls run immediately; mutating calls require approval (or `--auto-approve` / `--leave-pending`), with policy verdicts surfaced as `APPROVAL · tool` badges and notifications.
-- Twenty-one typed native tools: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `get_editor_context`, `run_command`, `git_status`, `git_diff`, `find_symbol`, `symbol_graph`, `text_search`, `project_context`, plus eight normalized IDE-bridge pull tools (`ide_get_diagnostics`, `ide_get_build_status`, `ide_get_test_results`, `ide_get_snapshot`, `ide_get_problems_summary`, `ide_get_vcs_status`, `ide_get_open_buffers`, `ide_get_bridge_info`).
+- Twenty-two typed native tools: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`, `get_editor_context`, `run_command`, `git_status`, `git_diff`, `find_symbol`, `symbol_graph`, `text_search`, `project_context`, plus nine normalized IDE-bridge pull tools (`ide_get_diagnostics`, `ide_get_build_status`, `ide_get_test_results`, `ide_get_snapshot`, `ide_get_problems_summary`, `ide_get_vcs_status`, `ide_get_open_buffers`, `ide_get_bridge_info`, `ide_get_debug_state`).
 - Normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`): structured diagnostics/builds/tests/editor/VCS snapshots with provenance, freshness (`stale` flags), `ExecutionContext` scoping for parallel worktrees, targeted `EventSubscription` filtering, cross-build diagnostic correlation (`fingerprint` / `correlate_diagnostics`), context-budgeted selection (`select_budgeted`), structured build parsers (`Cargo JSON`, `CMake`, `Gradle`, `ESLint JSON`), and provider-independent push events (`DiagnosticsUpdated`, `BuildCompleted`) routed into the notifications diagnostic suite with actionable fix hints.
 - 12 additional built-in extensions (`cmake-bridge`, `gradle-bridge`, `terraform`, `graphql`, `prisma`, `protobuf`, `prettier`, `clang-tools`, `ide-intelligence-bridge`, `capability-matrix`, `event-subscriptions`, `notification-diagnostics`).
 - Explicit `CapabilityManifest` (`anuket_models::capabilities`) for every BYOK, local, and subscription CLI integration with per-provider schema serialization (`JsonSchema`, `JsonRpcMcp`, `PromptXml`).
@@ -318,36 +321,57 @@ flowchart LR
 **Live in the shell**
 - A `LiveController` worker thread runs prompts from the composer (`Enter` / `Ctrl+Enter`), streams view-model updates off the event bus, answers approval gates with Approve / Deny, and cancels in-flight runs without leaving the window.
 - Agent handoff: the IDE can pin the active file, selection and problems into the next prompt as bounded context.
+- **Diff-first edits** — agent write/edit calls surface as reviewable diffs before landing; an inline composer (`Ctrl+K`) proposes edits in place, and a run timeline shows the current run's steps and tool activity.
+- **Workspace checkpoints** — snapshots of touched files live under `.anuket/checkpoints/<id>/`; every agent edit captures a pre-edit checkpoint, manual checkpoints can be created from the palette, and restoring rewrites captured bytes and deletes files created afterwards, emitting `CheckpointCreated` / `CheckpointRestored` events.
 
 **Editor & language intelligence**
 - Lexer highlighting for the shipped languages plus a `tree-sitter` Rust grammar for outlines and structural syntax errors.
-- Own stdio LSP client (`Content-Length` framing, `didOpen`/`didChange`, publishDiagnostics, hover, definition, completion, UTF-16 columns) with per-language servers started in the background and a graceful *unavailable* state.
-- Extensions registry with active-file resolution and parser-conflict resolution; SDK toolchain detection; external compiler/linter checks (`Ctrl+Shift+I`).
+- Own stdio LSP client (`Content-Length` framing, `didOpen`/`didChange`, publishDiagnostics, hover, definition, completion, UTF-16 columns) extended with references, multi-file rename (`LspWorkspaceEdit`), document and workspace symbols, signature help, formatting and code actions; per-language servers start in the background with a graceful *unavailable* state and edits write back to open tabs or disk.
+- Editor ergonomics: in-file find/replace overlay with regex, whole-word, case and match navigation (`Ctrl+F` / `Ctrl+H` / `F3` / `Shift+F3`), multi-cursor editing (`Ctrl+D`, `Ctrl+Alt+Up`/`Down`), split editor panes (`Ctrl+\`), tab reordering (`Ctrl+Alt+Left`/`Right`), breadcrumbs, quick open (`Ctrl+P`), auto-indent on newline and on-disk resync.
+- Stdio DAP debugger with breakpoints, call stack, scopes/variables, a persisted watch-expression list, an evaluate console and selection evaluation/watching.
+- Extensions registry with active-file resolution, parser-conflict resolution and on-disk manifest scanning (`validate_extension_manifest`, `scan_extension_manifests`); SDK toolchain detection; external compiler/linter checks (`Ctrl+Shift+I`).
 
 **Project intelligence**
 - Repository index with tree-sitter/lexical symbol extraction (Rust, Python, TypeScript/JavaScript, SQL, CSS, TOML/JSON, Markdown), a bounded symbol/dependency graph (calls, references, imports, implements, contains), ranked inverted-index search, and **SCIP JSON ingestion** from external indexers.
+- Interactive **symbol graph** view as a fifth Project Intelligence tab: focus/search a symbol, explore callers/callees/import edges and inspect node details.
+- **Live incremental refresh**: a pure-std file-snapshot watcher polls supported files every 2 s, computes added/modified/removed deltas and applies them in place (`ProjectIndex::apply_delta`), falling back to a full background rebuild for large batches or read errors; toggled from the symbol-graph toolbar, status-bar chip or command palette.
 - Context assembler returns a bounded, provenance-carrying package (definitions, callers, callees, tests, recent commits, architecture notes) and logs every retrieval.
 - Deliberately **no vector database**: lexical + symbolic retrieval is measured first, per the project's own complexity rule.
 
 **Orchestration & verification**
-- Dependency/priority/concurrency scheduler (`--tasks <TOML> --parallel <N>`) that runs agents concurrently, each in its own Git worktree and `anuket/task-<id>` branch, with transitive skip on failed dependencies and changed-file reporting.
+- Dependency/priority/concurrency scheduler (`--tasks <TOML> --parallel <N>`) that runs agents concurrently, each in its own Git worktree and `anuket/task-<id>` branch, with transitive skip on failed dependencies and changed-file reporting; task files round-trip through `parse_tasks_toml`/`render_tasks_toml` and runs emit `ParallelRunSnapshot` progress updates.
+- **Orchestrator surface** (`Ctrl+8`) edits `.anuket/tasks.toml`, starts worktree-isolated parallel runs in-app and renders per-task status, logs and cancel/reload controls.
+- **Test Explorer** (`Ctrl+9`): static discovery for Rust, Python, Go and JavaScript/TypeScript (`discover_tests`, up to 4,000 cases), per-case runner selection, result parsing (`parse_case_results`, `apply_results`) and a live pass/fail tree beside raw output.
 - Test-runner detection and parsing across 16+ ecosystems (Cargo, npm/jest/vitest, pytest/Django, Go, RSpec, Maven/Gradle, .NET, PHPUnit, Swift, Mix, Zig, Flutter, Deno, CTest, Make) and a verify → fix → re-verify loop (`--verify`, `--fix`, `--fix-attempts`, `--test-timeout`).
+- **Workspace Health** (`Ctrl+0`): a deterministic health engine aggregates index, diagnostics, Git, tests, SDK toolchains, extensions and orchestrator state into a score, category checks and a prioritised attention queue with actions that jump to the owning surface.
+
+**Git Studio depth**
+- Hunk- and line-level staging/unstaging from parsed unified diffs (`FileDiff`, `DiffHunk`), amend and squash-last, merge/rebase/cherry-pick/revert with conflict resolution and continue/abort controls, stash diffs, `fetch`/`pull`/`push` and GitHub pull requests (list/create/checkout via `gh`).
+- History renders a multi-lane canvas commit graph with clickable parents, commit search and a merges-only filter, alongside full commit diffs and per-file stats.
+
+**Theming, extensions & MCP**
+- Runtime theme switching between **Dark (Oboro)**, **Light** and **High Contrast**, persisted zoom (70–160%) and focus-ring visibility in `.anuket/preferences.json`; status-bar chips and palette commands cover theme cycling, zoom and accessibility.
+- Extension SDK on-disk manifest validation (`.anuket` extension manifests, issues and metadata) surfaced in the Extensions panel.
+- IDE **MCP panel** (`Ctrl+Shift+L`) lists, adds, toggles, reloads and probe-tests servers from `.anuket/mcp.json` using `McpConfig` editing helpers and blocking probes.
 
 **Protocols & execution safety**
 - **ACP server** (`--acp-serve`): Zed or any ACP client drives Anuket's agent — `initialize`, `session/new`, `session/prompt`, `session/cancel`, streamed `session/update`, and `session/request_permission` for gated calls.
 - **MCP client** (`--mcp-list`, `--mcp-call <server/tool> --mcp-input <JSON>`) reading `.anuket/mcp.json`, plus headless browser hooks (`--browser-check`, `--browser-screenshot`) for visual verification.
 - **OS sandbox enforcement** (`--sandbox`, `--sandbox-check`): Windows job objects with process/memory/CPU limits, `KILL_ON_JOB_CLOSE` and a `CreateRestrictedToken` launch with credential environment variables stripped; Linux Landlock rulesets applied in the child; macOS Seatbelt profiles. Worktrees isolate *work*, not *trust* — the OS boundary is the security boundary.
 
-**Unified surfaces** (one window — `Ctrl+1…7`)
+**Unified surfaces** (one window — `Ctrl+1…9`, `Ctrl+0`)
 | # | Surface | What it does |
 | :-: | :--- | :--- |
 | 1 | **Development** | Workspace explorer, file preview, CLI session/runtime cards, activity timeline |
-| 2 | **Agent Command Center** | Agent overview cards, diff proposals, execution graph, tool logs, queued agents |
-| 3 | **Project Intelligence** | Health score, dependency graph, clusters, blast radius, connections, function inventory |
+| 2 | **Agent Command Center** | Agent overview cards, diff proposals, execution graph, tool logs, queued agents, run timeline |
+| 3 | **Project Intelligence** | Health score, dependency graph, clusters, blast radius, connections, function inventory, interactive symbol graph |
 | 4 | **Task Review** | Session/task lists, step checklists, review verdict, unified/split/combined diffs |
-| 5 | **IDE** | Explorer, tabs, editor, search, problems, completions, PTY terminal, extensions, SDK toolchains, agent handoff, notifications, command palette |
-| 6 | **Git Studio** | Changes/staging, history + commit detail, branches, stashes, tags, file tree, workflow runs |
+| 5 | **IDE** | Explorer, tabs, editor (find/replace, multi-cursor, split panes, breadcrumbs), search, problems, completions, LSP actions, DAP debugger with watch console, PTY terminal, extensions, MCP servers, SDK toolchains, agent handoff, inline composer, notifications, command palette |
+| 6 | **Git Studio** | Changes with hunk/line staging, history with canvas commit graph, branches, merge/rebase/cherry-pick/revert and conflicts, stashes, tags, pull requests, file tree, workflow runs |
 | 7 | **API Client** | Collections, environments & variables, request builder, response viewer, history |
+| 8 | **Orchestrator** | Task board editing `.anuket/tasks.toml`, worktree-isolated parallel runs, per-task status/logs, cancel/reload |
+| 9 | **Tests** | Discovered test tree per framework, per-case pass/fail results, raw output console, run-all/cancel/refresh |
+| 10 | **Health** | Aggregated workspace health score, category checks and prioritised attention queue with jump actions |
 
 **Cross-cutting**
 - **Command palette** (`Ctrl+Shift+P`) — context-ranked fuzzy search over everything the current surface can do.
@@ -366,7 +390,7 @@ flowchart LR
 
 ### Windows installer
 
-Grab `anuket-v1.5.1-windows-x64-setup.exe` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). The per-user setup (no admin rights) lets you pick a custom install directory on first run, create Desktop and Start Menu shortcuts, optionally pin Anuket to the taskbar (unchecked by default), and launch it after installation. It shares the Anuket application icon and registers standard Control Panel (Apps & features) uninstall entries. When a newer release is published, the in-app updater downloads the signed setup, verifies its SHA-256 and runs it silently into the same directory.
+Grab `anuket-v1.6.0-windows-x64-setup.exe` from [**Releases**](https://github.com/indoctrinatedrecluse/Anuket/releases). The per-user setup (no admin rights) lets you pick a custom install directory on first run, create Desktop and Start Menu shortcuts, optionally pin Anuket to the taskbar (unchecked by default), and launch it after installation. It shares the Anuket application icon and registers standard Control Panel (Apps & features) uninstall entries. When a newer release is published, the in-app updater downloads the signed setup, verifies its SHA-256 and runs it silently into the same directory.
 
 ### Portable downloads
 
@@ -374,9 +398,9 @@ Releases ship a self-contained archive for every supported platform:
 
 | Platform | Asset |
 | :--- | :--- |
-| Windows x64 | `anuket-v1.5.1-windows-x64-portable.zip` — or install it with [Scoop or winget](packaging/README.md) |
-| Linux x64 / arm64 | `anuket-v1.5.1-linux-x64-portable.tar.gz` · `anuket-v1.5.1-linux-arm64-portable.tar.gz` |
-| macOS arm64 / x64 | `anuket-v1.5.1-macos-arm64-portable.tar.gz` · `anuket-v1.5.1-macos-x64-portable.tar.gz` |
+| Windows x64 | `anuket-v1.6.0-windows-x64-portable.zip` — or install it with [Scoop or winget](packaging/README.md) |
+| Linux x64 / arm64 | `anuket-v1.6.0-linux-x64-portable.tar.gz` · `anuket-v1.6.0-linux-arm64-portable.tar.gz` |
+| macOS arm64 / x64 | `anuket-v1.6.0-macos-arm64-portable.tar.gz` · `anuket-v1.6.0-macos-x64-portable.tar.gz` |
 
 On Windows, unzip anywhere and double-click `anuket.exe` — no installer, no admin rights, no runtime dependencies. Launched with no arguments (as when double-clicked) it opens the desktop shell on its folder and resumes the newest persisted session for that workspace; run it from a terminal with arguments for headless or scripted runs.
 
@@ -416,7 +440,7 @@ On Linux and macOS, `scripts/build-portable.sh` builds the release binary and st
 ./scripts/build-portable.sh --skip-build  # package an existing release build
 ```
 
-Pushing a version tag (`v1.5.1`, …) triggers the [release workflow](.github/workflows/release.yml), which builds on `windows-latest` (x64, Inno Setup installer, self-signed `anuket.exe` + setup, Scoop/winget manifests), `ubuntu-latest` + `ubuntu-24.04-arm` (x64/arm64 tar.gz) and `macos-latest` + `macos-15-intel` (arm64/x64 tar.gz). A final job verifies every platform's `SHA256SUMS.txt`, writes a combined checksum manifest and publishes all archives, installers and manifests to the GitHub release. Signing is Windows-only; the macOS bundle only carries an ad-hoc signature.
+Pushing a version tag (`v1.6.0`, …) triggers the [release workflow](.github/workflows/release.yml), which builds on `windows-latest` (x64, Inno Setup installer, self-signed `anuket.exe` + setup, Scoop/winget manifests), `ubuntu-latest` + `ubuntu-24.04-arm` (x64/arm64 tar.gz) and `macos-latest` + `macos-15-intel` (arm64/x64 tar.gz). A final job verifies every platform's `SHA256SUMS.txt`, writes a combined checksum manifest and publishes all archives, installers and manifests to the GitHub release. Signing is Windows-only; the macOS bundle only carries an ad-hoc signature.
 
 ### Using real models
 
@@ -492,17 +516,28 @@ Inside the desktop shell the updater runs automatically on launch: the titlebar 
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+1` … `Ctrl+7` | Switch surface (Development → API Client) |
+| `Ctrl+1` … `Ctrl+9`, `Ctrl+0` | Switch surface (Development → API Client, Orchestrator, Tests, Health) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous surface |
-| `Ctrl+Shift+P` | Command palette |
+| `Ctrl+Shift+P` / `F1` | Command palette |
+| `Ctrl+P` | Quick open files |
 | `Ctrl+B` / `Ctrl+M` / `Ctrl+Shift+N` | Toggle activity · models · notifications |
 | `Enter` / `Ctrl+Enter` | Send agent prompt · send API request |
+| `Ctrl+K` | Inline edit composer |
 | `Esc` | Close palette · updater · overlay panels |
-| `Ctrl+S` `Ctrl+Z` `Ctrl+Y` | Save · undo · redo (editor) |
+| `Ctrl+S` `Ctrl+Z` `Ctrl+Y` (`Ctrl+Shift+Z`) | Save · undo · redo (editor) |
+| `Ctrl+F` / `Ctrl+H` | Find / replace in file (`F3` / `Shift+F3` next/previous match) |
+| `Ctrl+D` / `Ctrl+Alt+Up` `Down` | Select next occurrence · add cursor above/below |
+| `Ctrl+\` | Toggle split editor |
+| `Ctrl+Alt+Left` / `Ctrl+Alt+Right` | Move active tab left / right |
 | `Ctrl+Space` | Completions |
+| `F2` / `Shift+F12` | Rename symbol · find references |
+| `Ctrl+Shift+O` / `Ctrl+T` | Document symbols · workspace symbols |
+| `Ctrl+Shift+Space` / `Ctrl+Alt+Shift+F` | Signature help · format document |
 | `` Ctrl+` `` | Toggle terminal |
-| `Ctrl+Shift+E` `F` `M` `X` `K` `H` | Focus explorer · search · problems · extensions · SDK · agent context |
+| `Ctrl+Shift+E` `F` `M` `X` `L` `K` `H` | Focus explorer · search · problems · extensions · MCP · SDK · agent context |
 | `Ctrl+Shift+I` | External compiler/linter check on the active file |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+Shift+0` | Zoom in · zoom out · reset zoom |
+| `Ctrl+Alt+T` / `Ctrl+Alt+F` | Cycle theme · toggle focus rings |
 
 ---
 
@@ -512,22 +547,22 @@ Inside the desktop shell the updater runs automatically on launch: the titlebar 
 Anuket/
 ├─ crates/
 │  ├─ anuket-app/        # binary `anuket`: CLI, `--ui` launcher, live controller, updater worker, logs & diagnostics
-│  ├─ anuket-core/       # shared services + scheduler, verification loop, ACP server, index facade
+│  ├─ anuket-core/       # shared services + scheduler, test explorer, verification loop, ACP server, index facade
 │  ├─ anuket-agent/      # plan/act loop, approval gate, tool dispatch, history compaction, run review
 │  ├─ anuket-models/     # 38 provider presets + adapters (demo, echo, local, BYOK, subscription CLIs)
-│  ├─ anuket-tools/      # 21 typed tools (including 8 IDE bridge tools) + policy-gated executor
+│  ├─ anuket-tools/      # 22 typed tools (including 9 IDE bridge tools), checkpoints + policy-gated executor
 │  ├─ anuket-events/     # immutable event vocabulary
 │  ├─ anuket-storage/    # SQLite (WAL) + refinery migrations, keyring secrets
 │  ├─ anuket-workspace/  # path sandboxing, traversal rejection
-│  ├─ anuket-project/    # intelligence index: symbols, graph, lexical search, SCIP, context assembly
+│  ├─ anuket-project/    # intelligence index: symbols, graph, lexical search, SCIP, context assembly, watcher
 │  ├─ anuket-policy/     # execution policy profiles & approvals
 │  ├─ anuket-editor/     # shared Document model, cosmic-text bridge, tree-sitter syntax
 │  ├─ anuket-terminal/   # bounded process supervisor (sandbox-aware) + PTY
 │  ├─ anuket-git/        # git service (CLI / libgit2), Git Studio queries, worktree manager
 │  ├─ anuket-platform/   # OS sandbox adapters, update logic (release parsing, version compare, SHA-256)
-│  ├─ anuket-ide/        # language registry, LSP client, diagnostics, completions, extensions, SDK, notifications, API model
-│  ├─ anuket-interop/    # JSON-RPC 2.0 helpers, MCP client, browser automation hooks
-│  └─ anuket-ui/         # view model + GPUI shell (7 surfaces, palette, updater)
+│  ├─ anuket-ide/        # language registry, LSP client, DAP client, diagnostics, completions, extensions, SDK, notifications, API model
+│  ├─ anuket-interop/    # JSON-RPC 2.0 helpers, MCP client + config management, browser automation hooks
+│  └─ anuket-ui/         # view model + GPUI shell (10 surfaces, palette, themes, health engine, updater)
 ├─ assets/icons/         # Anuket mark: source, 1024px PNG master, multi-size .ico (macOS .icns is generated from the PNG)
 ├─ examples/             # demo workspace, mcp.json, parallel-tasks.toml, walkthrough
 ├─ installer/            # anuket.iss — Inno Setup 6 Windows installer script
@@ -547,7 +582,7 @@ Design and planning material (the architecture note and the visual reference bri
 
 ## Status & scope
 
-Shipped: v1.5.1 — GPUI desktop shell with seven surfaces, first-party agent runtime with durable approvals, 38 provider presets plus 8 subscription-CLI wrappers with explicit `CapabilityManifest`s, 22 typed native tools including the normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`), LSP + tree-sitter editor intelligence, project index with SCIP ingestion and provenance, real-data visual telemetry across surfaces, parallel agents in git worktrees, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
+Shipped: v1.6.0 — GPUI desktop shell with ten surfaces (Development, Command Center, Intelligence, Task Review, IDE, Git Studio, API Client, Orchestrator, Tests, Health), first-party agent runtime with durable approvals, diff-first edits, inline composer and workspace checkpoints, 38 provider presets plus 8 subscription-CLI wrappers with explicit `CapabilityManifest`s, 22 typed native tools including the normalized IDE-to-agent intelligence bridge (`anuket_ide::bridge`), LSP + tree-sitter editor intelligence with references/rename/symbols/signature help/formatting plus find/replace, multi-cursor and split panes, a stdio DAP debugger with watch expressions and evaluate console, project index with SCIP ingestion, symbol graph, live incremental refresh and provenance, Git Studio depth (hunk/line staging, merge/rebase/cherry-pick/revert, conflict resolution, pull requests, canvas commit graph), real-data visual telemetry across surfaces, parallel agents in git worktrees with an Orchestrator task board, a Test Explorer, a Workspace Health surface, runtime Dark/Light/High Contrast themes with zoom and focus rings, extension SDK manifest validation, MCP server management UI, a verification/fix loop, MCP client and ACP server, OS sandbox adapters (Windows job objects + restricted tokens, Linux Landlock, macOS Seatbelt), Windows installer + in-app auto-updater, and crash/log/diagnostic tooling. Releases ship for Windows (x64 installer + portable zip), Linux (x64/arm64 portable `tar.gz`) and macOS (arm64/x64 portable `tar.gz` with an ad-hoc signed `Anuket.app`). `cargo test --workspace` runs the unit and integration suites (including the cross-platform sandbox suite), and CI runs the suite, the `gpui-shell` release build and a portable-packaging smoke test on Windows, Linux and macOS.
 
 Deliberately not there yet:
 

@@ -26,9 +26,9 @@ impl Shell {
             .min_h_0()
             .gap_2()
             .p_2()
-            .bg(rgb(theme::CC_BG))
+            .bg(rgb(theme::cc_bg()))
             .font_family(ui_font())
-            .text_color(rgb(theme::CC_TEXT))
+            .text_color(rgb(theme::cc_text()))
             .child(self.cc_agent_rail(cx))
             .child(
                 div()
@@ -64,13 +64,13 @@ impl Shell {
             .gap_2()
             .px_3()
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
-            .child(dot(theme::GREEN, 7.))
+            .border_color(rgb(theme::cc_border()))
+            .child(dot(theme::green(), 7.))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::CC_TEXT))
+                    .text_color(rgb(theme::cc_text()))
                     .child("AGENT OVERVIEW"),
             );
 
@@ -100,14 +100,14 @@ impl Shell {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::CC_TEXT))
+                        .text_color(rgb(theme::cc_text()))
                         .child("▾ PROJECT FILES"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .font_family(mono_font())
-                        .text_color(rgb(theme::CC_MUTED))
+                        .text_color(rgb(theme::cc_muted()))
                         .child(format!("{} entries", self.model.explorer.len())),
                 ),
         );
@@ -134,7 +134,7 @@ impl Shell {
                         .pr_1()
                         .rounded_sm()
                         .text_xs()
-                        .text_color(rgb(theme::CC_MUTED))
+                        .text_color(rgb(theme::cc_muted()))
                         .child("▸")
                         .child(truncate(&entry.name, 24)),
                 );
@@ -156,21 +156,21 @@ impl Shell {
                     .child(
                         div()
                             .text_color(rgb(if active {
-                                theme::GREEN
+                                theme::green()
                             } else {
-                                theme::TEXT_DIM
+                                theme::text_dim()
                             }))
                             .child("▪"),
                     )
                     .child(truncate(&entry.name, 26));
                 if active {
                     row = row
-                        .bg(rgb(theme::GREEN_SOFT))
-                        .text_color(rgb(theme::GREEN))
+                        .bg(rgb(theme::green_soft()))
+                        .text_color(rgb(theme::green()))
                         .font_weight(FontWeight::MEDIUM);
                 } else {
-                    row = row.text_color(rgb(theme::CC_TEXT)).hover(|style| {
-                        style.bg(rgb(theme::CC_CARD)).text_color(rgb(theme::GREEN))
+                    row = row.text_color(rgb(theme::cc_text())).hover(|style| {
+                        style.bg(rgb(theme::cc_card())).text_color(rgb(theme::green()))
                     });
                 }
                 list = list.child(row.on_click(cx.listener(
@@ -184,7 +184,7 @@ impl Shell {
         if shown == 0 {
             list = list.child(code_line(
                 "No files found in this workspace.",
-                theme::CC_MUTED,
+                theme::cc_muted(),
             ));
         }
 
@@ -194,9 +194,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::CC_PANEL))
+            .bg(rgb(theme::cc_panel()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .rounded_md()
             .overflow_hidden()
             .child(header)
@@ -241,13 +241,13 @@ impl Shell {
                             .rounded_full()
                             .bg(rgb(accent))
                             .border_2()
-                            .border_color(rgb(0x0e1113))
+                            .border_color(rgb(theme::cc_bg()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x0e1113))
+                            .text_color(rgb(theme::cc_bg()))
                             .child(initial),
                     )
                     .child(
@@ -259,13 +259,13 @@ impl Shell {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::CC_TEXT))
+                                    .text_color(rgb(theme::cc_text()))
                                     .child(agent.name.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(theme::CC_MUTED))
+                                    .text_color(rgb(theme::cc_muted()))
                                     .child(agent.role.clone()),
                             ),
                     ),
@@ -280,7 +280,7 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child(format!("Status: {}", title_case(&agent.status))),
                     )
                     .child(pill(
@@ -302,7 +302,7 @@ impl Shell {
                             .h(px(3.))
                             .flex_none()
                             .rounded_full()
-                            .bg(rgb(theme::CC_BG))
+                            .bg(rgb(theme::cc_bg()))
                             .child(
                                 div()
                                     .w(px(bar_width * progress / 100.0))
@@ -315,7 +315,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child(format!("{}%", agent.progress)),
                     ),
             )
@@ -324,7 +324,7 @@ impl Shell {
     fn cc_alpha_card(&self, cx: &mut Context<Self>) -> Div {
         let agent = self.model.agents.first().cloned().unwrap_or_default();
         let (status_fg, status_bg, status_border) = status_colors(&agent.status);
-        let accent = theme::GREEN;
+        let accent = theme::green();
 
         let header = div()
             .flex()
@@ -347,14 +347,14 @@ impl Shell {
                             .h(px(22.))
                             .flex_none()
                             .rounded_md()
-                            .bg(rgb(theme::GREEN_SOFT))
+                            .bg(rgb(theme::green_soft()))
                             .border_1()
-                            .border_color(rgb(theme::GREEN_BORDER))
+                            .border_color(rgb(theme::green_border()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgb(theme::GREEN))
+                            .text_color(rgb(theme::green()))
                             .child("◈"),
                     )
                     .child(
@@ -363,7 +363,7 @@ impl Shell {
                             .overflow_hidden()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .whitespace_nowrap()
                             .child(format!("Agent Alpha: {}", truncate(&agent.task, 42))),
                     ),
@@ -385,12 +385,12 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .child(format!("{}%", agent.progress)),
                     ),
             );
 
-        let progress = progress_bar(agent.progress, 560.0, accent, 0x232a30);
+        let progress = progress_bar(agent.progress, 560.0, accent, theme::cc_border());
 
         // Code preview panes: source on the left, diff/changed region on the right.
         let doc = self.model.open_document.clone();
@@ -407,7 +407,7 @@ impl Shell {
         let source_lines = doc.as_ref().map(|doc| doc.text.clone()).unwrap_or_default();
 
         let left_body = if source_lines.is_empty() {
-            div().p_2().text_xs().text_color(rgb(theme::CC_MUTED)).child(
+            div().p_2().text_xs().text_color(rgb(theme::cc_muted())).child(
                 "No source file open — select a file in Development to preview it here.",
             )
         } else {
@@ -426,9 +426,9 @@ impl Shell {
             .min_w_0()
             .overflow_hidden()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .child(
                 div()
                     .flex()
@@ -438,10 +438,10 @@ impl Shell {
                     .px_2()
                     .py_1()
                     .border_1()
-                    .border_color(rgb(theme::CC_BORDER))
+                    .border_color(rgb(theme::cc_border()))
                     .text_xs()
-                    .text_color(rgb(theme::CC_MUTED))
-                    .child(dot(if doc.is_some() { theme::GREEN } else { theme::TEXT_DIM }, 6.))
+                    .text_color(rgb(theme::cc_muted()))
+                    .child(dot(if doc.is_some() { theme::green() } else { theme::text_dim() }, 6.))
                     .child(
                         div()
                             .flex_1()
@@ -467,9 +467,9 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .child(
                 div()
                     .flex()
@@ -479,13 +479,13 @@ impl Shell {
                     .px_2()
                     .py_1()
                     .border_1()
-                    .border_color(rgb(theme::CC_BORDER))
+                    .border_color(rgb(theme::cc_border()))
                     .text_xs()
-                    .text_color(rgb(theme::CC_TEXT))
+                    .text_color(rgb(theme::cc_text()))
                     .child("Terminal")
                     .child(
                         div()
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child(format!("{terminal_count} tool run(s)")),
                     ),
             )
@@ -520,9 +520,9 @@ impl Shell {
             .gap_2()
             .p_3()
             .rounded_md()
-            .bg(rgb(theme::CC_CARD))
+            .bg(rgb(theme::cc_card()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .overflow_hidden()
             .child(header)
             .child(progress)
@@ -548,7 +548,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .flex_none()
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child("Status"),
                     )
                     .child(
@@ -561,8 +561,8 @@ impl Shell {
                                 24,
                                 240.0,
                                 6.0,
-                                theme::GREEN,
-                                0x1e262c,
+                                theme::green(),
+                                theme::cc_border(),
                             )),
                     )
                     .child(
@@ -570,7 +570,7 @@ impl Shell {
                             .text_xs()
                             .flex_none()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::GREEN))
+                            .text_color(rgb(theme::green()))
                             .child(format!("{}%", agent.progress)),
                     )
                     .child(crate::shell::hud_stat_chip(
@@ -584,7 +584,7 @@ impl Shell {
                                 .count(),
                             self.model.tool_runs.len()
                         ),
-                        theme::BLUE,
+                        theme::blue(),
                     )),
             )
             .child(split)
@@ -615,11 +615,11 @@ impl Shell {
                 continue;
             }
             let color = if line.starts_with('+') {
-                theme::GREEN
+                theme::green()
             } else if line.starts_with('-') {
-                theme::RED
+                theme::red()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             };
             rows = rows.child(
                 div()
@@ -633,7 +633,7 @@ impl Shell {
                             .pr_1()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(format!("{}", shown + 1)),
                     )
                     .child(
@@ -661,14 +661,14 @@ impl Shell {
                     .px_1()
                     .py_2()
                     .text_xs()
-                    .text_color(rgb(theme::CC_MUTED))
+                    .text_color(rgb(theme::cc_muted()))
                     .child(message),
             );
         }
         let dot_color = if first_file.is_some() {
-            theme::AMBER
+            theme::amber()
         } else {
-            theme::TEXT_DIM
+            theme::text_dim()
         };
         div()
             .flex()
@@ -678,9 +678,9 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .child(
                 div()
                     .flex()
@@ -690,9 +690,9 @@ impl Shell {
                     .px_2()
                     .py_1()
                     .border_1()
-                    .border_color(rgb(theme::CC_BORDER))
+                    .border_color(rgb(theme::cc_border()))
                     .text_xs()
-                    .text_color(rgb(theme::CC_MUTED))
+                    .text_color(rgb(theme::cc_muted()))
                     .child(dot(dot_color, 6.))
                     .child(
                         div()
@@ -734,7 +734,7 @@ impl Shell {
                     builder.move_to(point(origin.x + px(a.x * W), origin.y + px(a.y * H)));
                     builder.line_to(point(origin.x + px(b.x * W), origin.y + px(b.y * H)));
                     if let Ok(path) = builder.build() {
-                        window.paint_path(path, rgba(0x3ddc9799));
+                        window.paint_path(path, rgba((theme::green() << 8) | 0x99));
                     }
                 }
             },
@@ -756,7 +756,7 @@ impl Shell {
             let size = (node.radius * 0.52).clamp(8.0, 16.0);
             let x = (node.x * W - size / 2.0).clamp(2.0, W - size - 2.0);
             let y = (node.y * H - size / 2.0).clamp(2.0, H - size - 2.0);
-            let color = if node.core { 0xff7a6e } else { theme::GREEN };
+            let color = if node.core { theme::red() } else { theme::green() };
             canvas_box = canvas_box.child(
                 div()
                     .absolute()
@@ -775,7 +775,7 @@ impl Shell {
                     .top(px(60.))
                     .left(px(70.))
                     .text_xs()
-                    .text_color(rgb(theme::CC_MUTED))
+                    .text_color(rgb(theme::cc_muted()))
                     .child("no graph data"),
             );
         }
@@ -788,9 +788,9 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .child(
                 div()
                     .flex()
@@ -800,13 +800,13 @@ impl Shell {
                     .px_2()
                     .py_1()
                     .border_1()
-                    .border_color(rgb(theme::CC_BORDER))
+                    .border_color(rgb(theme::cc_border()))
                     .text_xs()
-                    .text_color(rgb(theme::CC_TEXT))
+                    .text_color(rgb(theme::cc_text()))
                     .child("Graph")
                     .child(
                         div()
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child(format!("{} nodes", nodes.len())),
                     ),
             )
@@ -852,11 +852,11 @@ impl Shell {
             .unwrap_or_default();
         let (status_fg, status_bg, status_border) = status_colors(&agent.status);
         let (glyph, glyph_fg, glyph_bg, glyph_border) = match agent.status.to_uppercase().as_str() {
-            "COMPLETE" => ("✓", theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-            "FAILED" => ("✕", theme::RED, theme::RED_SOFT, theme::RED_BORDER),
-            "WAITING" => ("◉", theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER),
-            "RUNNING" => ("◌", theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-            _ => ("○", 0x9fb0c0, theme::CC_PANEL, theme::CC_BORDER),
+            "COMPLETE" => ("✓", theme::green(), theme::green_soft(), theme::green_border()),
+            "FAILED" => ("✕", theme::red(), theme::red_soft(), theme::red_border()),
+            "WAITING" => ("◉", theme::amber(), theme::amber_soft(), theme::amber_border()),
+            "RUNNING" => ("◌", theme::green(), theme::green_soft(), theme::green_border()),
+            _ => ("○", theme::cc_muted(), theme::cc_panel(), theme::cc_border()),
         };
         let total_runs = self.model.tool_runs.len();
         let ok_runs = self
@@ -910,7 +910,7 @@ impl Shell {
                             .whitespace_nowrap()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .child(format!("Agent Beta: {}", agent.task)),
                     ),
             )
@@ -934,9 +934,9 @@ impl Shell {
             .px_2()
             .py_1()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .overflow_hidden()
             .h(px(120.))
             .child(self.cc_log_lines(&log_lines, 6, 500.0));
@@ -945,14 +945,14 @@ impl Shell {
         if self.model.tool_runs.is_empty() {
             tool_rows = tool_rows.child(code_line(
                 "No tool executions recorded for this session.",
-                theme::CC_MUTED,
+                theme::cc_muted(),
             ));
         } else {
             for run in &self.model.tool_runs {
                 let (state, color) = match run.ok {
-                    Some(true) => ("ok", 0x8ce8bd),
-                    Some(false) => ("failed", 0xff8f8f),
-                    None => ("awaiting approval", theme::AMBER),
+                    Some(true) => ("ok", theme::green()),
+                    Some(false) => ("failed", theme::red()),
+                    None => ("awaiting approval", theme::amber()),
                 };
                 tool_rows = tool_rows.child(code_line(
                     format!("$ {} · {}", run.tool, state),
@@ -961,7 +961,7 @@ impl Shell {
                 if !run.summary.trim().is_empty() {
                     tool_rows = tool_rows.child(code_line(
                         format!("  {}", truncate(run.summary.trim(), 68)),
-                        theme::CC_MUTED,
+                        theme::cc_muted(),
                     ));
                 }
                 for line in run
@@ -972,7 +972,7 @@ impl Shell {
                 {
                     tool_rows = tool_rows.child(code_line(
                         format!("  {}", truncate(line.trim_end(), 68)),
-                        theme::TEXT_MUTED,
+                        theme::text_muted(),
                     ));
                 }
             }
@@ -984,18 +984,18 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .child(
                 div()
                     .px_2()
                     .py_1()
                     .border_1()
-                    .border_color(rgb(theme::CC_BORDER))
+                    .border_color(rgb(theme::cc_border()))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::CC_TEXT))
+                    .text_color(rgb(theme::cc_text()))
                     .child(format!("tool-results.log · {total_runs} call(s)")),
             )
             .child(
@@ -1018,12 +1018,12 @@ impl Shell {
             .gap_2()
             .p_3()
             .rounded_md()
-            .bg(rgb(theme::CC_CARD))
+            .bg(rgb(theme::cc_card()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .overflow_hidden()
             .child(header)
-            .child(progress_bar(agent.progress, 560.0, theme::GREEN, 0x232a30))
+            .child(progress_bar(agent.progress, 560.0, theme::green(), theme::cc_border()))
             .child(
                 div()
                     .flex()
@@ -1041,7 +1041,7 @@ impl Shell {
                             .justify_center()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x0b1813))
+                            .text_color(rgb(theme::bg_deep()))
                             .child(glyph),
                     ),
             )
@@ -1061,15 +1061,15 @@ impl Shell {
                             .text_xs()
                             .child(
                                 div()
-                                    .text_color(rgb(theme::CC_MUTED))
+                                    .text_color(rgb(theme::cc_muted()))
                                     .child("Tool results:"),
                             )
                             .child(
                                 div()
                                     .text_color(rgb(if failed_runs > 0 {
-                                        theme::RED
+                                        theme::red()
                                     } else {
-                                        theme::GREEN
+                                        theme::green()
                                     }))
                                     .child(format!(
                                         "{} ok · {} failed · {} pending",
@@ -1083,9 +1083,9 @@ impl Shell {
                                         .flex_none()
                                         .child(crate::shell::stacked_ratio_bar(
                                             &[
-                                                (ok_runs as f32, theme::GREEN),
-                                                (failed_runs as f32, theme::RED),
-                                                (pending_runs as f32, theme::AMBER),
+                                                (ok_runs as f32, theme::green()),
+                                                (failed_runs as f32, theme::red()),
+                                                (pending_runs as f32, theme::amber()),
                                             ],
                                             5.0,
                                         )),
@@ -1097,11 +1097,11 @@ impl Shell {
                             .px_2()
                             .py(px(2.))
                             .rounded_sm()
-                            .bg(rgb(theme::CC_PANEL))
+                            .bg(rgb(theme::cc_panel()))
                             .border_1()
-                            .border_color(rgb(theme::CC_BORDER))
+                            .border_color(rgb(theme::cc_border()))
                             .text_xs()
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child(format!("{total_runs} tool call(s)")),
                     ),
             )
@@ -1132,14 +1132,14 @@ impl Shell {
                             .h(px(22.))
                             .flex_none()
                             .rounded_full()
-                            .bg(rgb(theme::AMBER_SOFT))
+                            .bg(rgb(theme::amber_soft()))
                             .border_1()
-                            .border_color(rgb(theme::AMBER_BORDER))
+                            .border_color(rgb(theme::amber_border()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgb(theme::AMBER))
+                            .text_color(rgb(theme::amber()))
                             .child("◉"),
                     )
                     .child(
@@ -1148,7 +1148,7 @@ impl Shell {
                             .overflow_hidden()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .whitespace_nowrap()
                             .child(format!("Agent Gamma: {}", truncate(&agent.task, 26))),
                     ),
@@ -1170,7 +1170,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .child(format!("{}%", agent.progress)),
                     ),
             );
@@ -1182,17 +1182,17 @@ impl Shell {
             .gap(px(2.))
             .p_2()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER));
+            .border_color(rgb(theme::cc_border()));
         if prompt_text.is_empty() {
             query_box = query_box.child(code_line(
                 "No prompt recorded for this session.",
-                theme::CC_MUTED,
+                theme::cc_muted(),
             ));
         } else {
             for line in wrap_text(&format!("> {}", prompt_text), 52, 3) {
-                query_box = query_box.child(code_line(line, theme::TEXT_SOFT));
+                query_box = query_box.child(code_line(line, theme::text_soft()));
             }
         }
 
@@ -1205,24 +1205,24 @@ impl Shell {
             .p_2()
             .rounded_sm()
             .bg(rgb(if has_suggestion {
-                theme::GREEN_SOFT
+                theme::green_soft()
             } else {
-                theme::BG_CODE
+                theme::bg_code()
             }))
             .border_1()
             .border_color(rgb(if has_suggestion {
-                theme::GREEN_BORDER
+                theme::green_border()
             } else {
-                theme::CC_BORDER
+                theme::cc_border()
             }));
         if has_suggestion {
             for line in wrap_text(suggestion_text, 50, 4) {
-                suggestion_box = suggestion_box.child(code_line(line, 0x9ff0cc));
+                suggestion_box = suggestion_box.child(code_line(line, theme::green()));
             }
         } else {
             suggestion_box = suggestion_box.child(code_line(
                 "No diff lines captured for this task.",
-                theme::CC_MUTED,
+                theme::cc_muted(),
             ));
         }
 
@@ -1235,9 +1235,9 @@ impl Shell {
             .gap(px(2.))
             .p_2()
             .rounded_sm()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .child(self.cc_activity_log_lines(7));
 
         div()
@@ -1249,23 +1249,23 @@ impl Shell {
             .gap_2()
             .p_3()
             .rounded_md()
-            .bg(rgb(theme::CC_CARD))
+            .bg(rgb(theme::cc_card()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .overflow_hidden()
             .child(header)
-            .child(progress_bar(agent.progress, 380.0, theme::AMBER, 0x232a30))
+            .child(progress_bar(agent.progress, 380.0, theme::amber(), theme::cc_border()))
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::CC_MUTED))
+                    .text_color(rgb(theme::cc_muted()))
                     .child("Current Query"),
             )
             .child(query_box)
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::CC_MUTED))
+                    .text_color(rgb(theme::cc_muted()))
                     .child("Suggested Changes"),
             )
             .child(suggestion_box)
@@ -1282,7 +1282,7 @@ impl Shell {
                             .items_center()
                             .gap_3()
                             .text_xs()
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .child(format!("Duration: {}", self.model.duration))
                             .child(format!(
                                 "Metrics: {} tool call(s) · {} file(s)",
@@ -1301,7 +1301,7 @@ impl Shell {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::CC_TEXT))
+                    .text_color(rgb(theme::cc_text()))
                     .child("Task Log"),
             )
             .child(task_log)
@@ -1350,14 +1350,14 @@ impl Shell {
                             .h(px(22.))
                             .flex_none()
                             .rounded_full()
-                            .bg(rgb(theme::CC_PANEL))
+                            .bg(rgb(theme::cc_panel()))
                             .border_1()
-                            .border_color(rgb(theme::CC_BORDER))
+                            .border_color(rgb(theme::cc_border()))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgb(0x9fb0c0))
+                            .text_color(rgb(theme::cc_muted()))
                             .child("◇"),
                     )
                     .child(
@@ -1366,7 +1366,7 @@ impl Shell {
                             .overflow_hidden()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .whitespace_nowrap()
                             .child(format!("Agent Zeta: {}", truncate(&first_task, 28))),
                     ),
@@ -1399,7 +1399,7 @@ impl Shell {
         if queued.is_empty() {
             queue_rows = queue_rows.child(code_line(
                 "Queued tasks created via the CLI appear here.",
-                theme::CC_MUTED,
+                theme::cc_muted(),
             ));
         } else {
             for (index, task) in queued.iter().enumerate() {
@@ -1413,7 +1413,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::CC_TEXT))
+                                .text_color(rgb(theme::cc_text()))
                                 .child(format!(
                                     "{}. {}",
                                     index + 1,
@@ -1423,12 +1423,12 @@ impl Shell {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::CC_MUTED))
+                                .text_color(rgb(theme::cc_muted()))
                                 .child(task.state.clone()),
                         ),
                 );
                 if index + 1 < queued.len() {
-                    queue_rows = queue_rows.child(div().h(px(1.)).bg(rgb(theme::CC_BORDER)));
+                    queue_rows = queue_rows.child(div().h(px(1.)).bg(rgb(theme::cc_border())));
                 }
             }
         }
@@ -1441,20 +1441,20 @@ impl Shell {
             .gap_2()
             .p_3()
             .rounded_md()
-            .bg(rgb(theme::CC_CARD))
+            .bg(rgb(theme::cc_card()))
             .border_1()
-            .border_color(rgb(theme::CC_BORDER))
+            .border_color(rgb(theme::cc_border()))
             .overflow_hidden()
             .child(header)
             .child(progress_bar(
                 0,
                 380.0,
                 if queued_count > 0 {
-                    theme::BLUE
+                    theme::blue()
                 } else {
-                    0x232a30
+                    theme::cc_border()
                 },
-                0x232a30,
+                theme::cc_border(),
             ))
             .child(
                 div()
@@ -1463,26 +1463,26 @@ impl Shell {
                     .gap_2()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(theme::CC_PANEL))
+                    .bg(rgb(theme::cc_panel()))
                     .border_1()
-                    .border_color(rgb(theme::CC_BORDER))
+                    .border_color(rgb(theme::cc_border()))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .child("Pending Task Description"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .child(truncate(&first_task, 120)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child(detail),
                     ),
             )
@@ -1496,11 +1496,11 @@ impl Shell {
                     .py_1()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(theme::CC_BORDER))
+                    .border_color(rgb(theme::cc_border()))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::CC_TEXT))
+                            .text_color(rgb(theme::cc_text()))
                             .child("Queued Tasks"),
                     )
                     .child(
@@ -1508,11 +1508,11 @@ impl Shell {
                             .px_2()
                             .py(px(2.))
                             .rounded_sm()
-                            .bg(rgb(theme::CC_PANEL))
+                            .bg(rgb(theme::cc_panel()))
                             .border_1()
-                            .border_color(rgb(theme::CC_BORDER))
+                            .border_color(rgb(theme::cc_border()))
                             .text_xs()
-                            .text_color(rgb(theme::CC_MUTED))
+                            .text_color(rgb(theme::cc_muted()))
                             .child(format!("{queued_count} task(s)")),
                     ),
             )
@@ -1539,21 +1539,21 @@ impl Shell {
                 || lower.contains("danger")
                 || lower.contains("denied")
             {
-                0xff8f8f
+                theme::red()
             } else if lower.contains("approval")
                 || lower.contains("waiting")
                 || lower.contains("pending")
                 || lower.contains("awaiting")
             {
-                theme::AMBER
+                theme::amber()
             } else if lower.contains("success")
                 || lower.contains("complete")
                 || lower.contains("· ok")
                 || lower.contains("toolcallcompleted")
             {
-                0x8ce8bd
+                theme::green()
             } else {
-                theme::CC_MUTED
+                theme::cc_muted()
             };
             container = container.child(
                 div()
@@ -1569,7 +1569,7 @@ impl Shell {
         if lines.is_empty() {
             container = container.child(code_line(
                 "[IDLE] no tool output recorded",
-                theme::CC_MUTED,
+                theme::cc_muted(),
             ));
         }
         container
@@ -1583,12 +1583,12 @@ impl Shell {
                 break;
             }
             let color = match item.tone {
-                crate::Tone::Success => 0x8ce8bd,
-                crate::Tone::Warning => theme::AMBER,
-                crate::Tone::Danger => 0xff8f8f,
-                crate::Tone::Accent => 0x9fd0ff,
-                crate::Tone::Info => 0x8fb8ff,
-                crate::Tone::Neutral => theme::CC_MUTED,
+                crate::Tone::Success => theme::green(),
+                crate::Tone::Warning => theme::amber(),
+                crate::Tone::Danger => theme::red(),
+                crate::Tone::Accent => theme::blue(),
+                crate::Tone::Info => theme::blue(),
+                crate::Tone::Neutral => theme::cc_muted(),
             };
             container = container.child(
                 div()
@@ -1610,7 +1610,7 @@ impl Shell {
         if count == 0 {
             container = container.child(code_line(
                 "[IDLE] no session events recorded",
-                theme::CC_MUTED,
+                theme::cc_muted(),
             ));
         }
         container

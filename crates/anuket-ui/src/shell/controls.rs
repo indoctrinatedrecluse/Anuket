@@ -2,7 +2,7 @@
 
 use gpui::{Div, FontWeight, InteractiveElement, ParentElement, Stateful, Styled, div, px, rgb};
 
-use crate::shell::widgets::mono_font;
+use crate::shell::widgets::{focus_border, mono_font, with_focus_ring};
 use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,12 +20,42 @@ pub(crate) enum BtnTone {
 pub(crate) fn button(id: impl Into<String>, label: impl Into<String>, tone: BtnTone) -> Stateful<Div> {
     let id: String = id.into();
     let (fg, bg, border, hover) = match tone {
-        BtnTone::Primary => (0xffffff, theme::PURPLE, theme::PURPLE, 0x8f72ff),
-        BtnTone::Soft => (0xc9bdff, theme::PURPLE_SOFT, theme::PURPLE_BORDER, 0x30285e),
-        BtnTone::Ghost => (theme::TEXT_SOFT, theme::BG_CARD, theme::BORDER, theme::BG_CARD_HOVER),
-        BtnTone::Success => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER, 0x163d2f),
-        BtnTone::Danger => (theme::RED, theme::RED_SOFT, theme::RED_BORDER, 0x4a2229),
-        BtnTone::Warn => (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER, 0x4a3817),
+        BtnTone::Primary => (
+            0xffffff,
+            theme::purple(),
+            theme::purple(),
+            theme::blend(theme::purple(), theme::text(), 0.18),
+        ),
+        BtnTone::Soft => (
+            theme::purple_text(),
+            theme::purple_soft(),
+            theme::purple_border(),
+            theme::purple_hover(),
+        ),
+        BtnTone::Ghost => (
+            theme::text_soft(),
+            theme::bg_card(),
+            theme::border(),
+            theme::bg_card_hover(),
+        ),
+        BtnTone::Success => (
+            theme::green(),
+            theme::green_soft(),
+            theme::green_border(),
+            theme::tint_hover(theme::green_soft(), theme::green()),
+        ),
+        BtnTone::Danger => (
+            theme::red(),
+            theme::red_soft(),
+            theme::red_border(),
+            theme::tint_hover(theme::red_soft(), theme::red()),
+        ),
+        BtnTone::Warn => (
+            theme::amber(),
+            theme::amber_soft(),
+            theme::amber_border(),
+            theme::tint_hover(theme::amber_soft(), theme::amber()),
+        ),
     };
     div()
         .id(id)
@@ -59,17 +89,17 @@ pub(crate) fn chip(id: impl Into<String>, label: impl Into<String>, active: bool
         .child(label.into());
     if active {
         el = el
-            .bg(rgb(theme::PURPLE_SOFT))
+            .bg(rgb(theme::purple_soft()))
             .border_1()
             .border_color(rgb(accent))
-            .text_color(rgb(0xd9d0ff));
+            .text_color(rgb(theme::purple_text()));
     } else {
         el = el
-            .bg(rgb(theme::BG_CARD))
+            .bg(rgb(theme::bg_card()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
-            .text_color(rgb(theme::TEXT_MUTED))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)).text_color(rgb(theme::TEXT)));
+            .border_color(rgb(theme::border()))
+            .text_color(rgb(theme::text_muted()))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())).text_color(rgb(theme::text())));
     }
     el
 }
@@ -93,22 +123,19 @@ pub(crate) fn text_field(value: &str, placeholder: &str, focused: bool, mono: bo
         .px_2()
         .py(px(5.))
         .rounded_md()
-        .bg(rgb(theme::BG_INPUT))
+        .bg(rgb(theme::bg_input()))
         .border_1()
-        .border_color(rgb(if focused {
-            theme::PURPLE
-        } else {
-            theme::BORDER
-        }))
+        .border_color(rgb(focus_border(focused)))
         .text_size(px(11.))
         .whitespace_nowrap()
         .overflow_hidden()
         .text_color(rgb(if value.is_empty() && !focused {
-            theme::TEXT_DIM
+            theme::text_dim()
         } else {
-            theme::TEXT
+            theme::text()
         }))
         .child(text);
+    let el = with_focus_ring(el, focused);
     if mono {
         el.font_family(mono_font())
     } else {
@@ -136,29 +163,26 @@ pub(crate) fn text_area(value: &str, placeholder: &str, focused: bool, height: f
             inner.push('▏');
         }
     }
-    div()
+    let el = div()
         .flex_1()
         .min_h(px(height))
         .max_h(px(height * 2.4))
         .overflow_hidden()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::BG_INPUT))
+        .bg(rgb(theme::bg_input()))
         .border_1()
-        .border_color(rgb(if focused {
-            theme::PURPLE
-        } else {
-            theme::BORDER
-        }))
+        .border_color(rgb(focus_border(focused)))
         .font_family(mono_font())
         .text_size(px(11.))
         .line_height(px(16.))
         .text_color(rgb(if value.is_empty() && !focused {
-            theme::TEXT_DIM
+            theme::text_dim()
         } else {
-            theme::TEXT
+            theme::text()
         }))
-        .child(inner)
+        .child(inner);
+    with_focus_ring(el, focused)
 }
 
 /// Section label row used inside cards and sidebars.
@@ -166,7 +190,7 @@ pub(crate) fn section_label(text: impl Into<String>) -> Div {
     div()
         .text_size(px(9.))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme::TEXT_DIM))
+        .text_color(rgb(theme::text_dim()))
         .child(text.into())
 }
 

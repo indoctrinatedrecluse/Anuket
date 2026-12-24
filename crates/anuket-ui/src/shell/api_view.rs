@@ -50,20 +50,20 @@ fn body_mode_slug(mode: BodyMode) -> &'static str {
 fn json_line_color(line: &str) -> u32 {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return theme::TEXT_DIM;
+        return theme::text_dim();
     }
     if let Some(colon) = trimmed.find(':') {
         let key_part = trimmed[..colon].trim();
         if key_part.starts_with('"') {
             let value_part = trimmed[colon + 1..].trim();
             if value_part.starts_with('"') {
-                return theme::GREEN;
+                return theme::green();
             }
             if value_part.starts_with("true")
                 || value_part.starts_with("false")
                 || value_part.starts_with("null")
             {
-                return theme::PURPLE;
+                return theme::purple();
             }
             if value_part
                 .chars()
@@ -71,19 +71,19 @@ fn json_line_color(line: &str) -> u32 {
                 .map(|ch| ch.is_ascii_digit() || ch == '-')
                 .unwrap_or(false)
             {
-                return theme::AMBER;
+                return theme::amber();
             }
-            return theme::TEXT_MUTED;
+            return theme::text_muted();
         }
     }
     if trimmed.starts_with('"') {
-        return theme::GREEN;
+        return theme::green();
     }
     if matches!(trimmed, "{" | "}" | "[" | "]" | "}," | "],") {
-        return theme::TEXT_MUTED;
+        return theme::text_muted();
     }
     if trimmed.starts_with("true") || trimmed.starts_with("false") || trimmed.starts_with("null") {
-        return theme::PURPLE;
+        return theme::purple();
     }
     if trimmed
         .chars()
@@ -91,16 +91,16 @@ fn json_line_color(line: &str) -> u32 {
         .map(|ch| ch.is_ascii_digit() || ch == '-')
         .unwrap_or(false)
     {
-        return theme::AMBER;
+        return theme::amber();
     }
-    theme::TEXT_SOFT
+    theme::text_soft()
 }
 
 fn api_body_line(number: usize, line: &str, is_json: bool) -> Div {
     let color = if is_json {
         json_line_color(line)
     } else {
-        theme::TEXT_SOFT
+        theme::text_soft()
     };
     div()
         .flex()
@@ -115,7 +115,7 @@ fn api_body_line(number: usize, line: &str, is_json: bool) -> Div {
                 .font_family(mono_font())
                 .text_size(px(10.))
                 .line_height(px(16.))
-                .text_color(rgb(0x46535f))
+                .text_color(rgb(theme::text_dim()))
                 .child(number.to_string()),
         )
         .child(
@@ -140,7 +140,7 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(theme::BG_DEEP))
+            .bg(rgb(theme::bg_deep()))
             .child(self.api_header(cx))
             .child(
                 div()
@@ -191,7 +191,7 @@ impl Shell {
             right = right
                 .child(crate::shell::telemetry_sparkline(
                     &latencies,
-                    theme::CYAN,
+                    theme::cyan(),
                     14.0,
                 ))
                 .child(
@@ -200,9 +200,9 @@ impl Shell {
                         .flex_none()
                         .child(crate::shell::stacked_ratio_bar(
                             &[
-                                (ok_n, theme::GREEN),
-                                (warn_n, theme::AMBER),
-                                (err_n, theme::RED),
+                                (ok_n, theme::green()),
+                                (warn_n, theme::amber()),
+                                (err_n, theme::red()),
                             ],
                             5.0,
                         )),
@@ -218,7 +218,7 @@ impl Shell {
             right = right.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(if is_error { theme::RED } else { theme::TEXT_MUTED }))
+                    .text_color(rgb(if is_error { theme::red() } else { theme::text_muted() }))
                     .child(truncate(flash, 60)),
             );
         }
@@ -248,9 +248,9 @@ impl Shell {
             .justify_between()
             .gap_3()
             .px_3()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -266,8 +266,8 @@ impl Shell {
                             .gap_1()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child(div().text_color(rgb(theme::CYAN)).child("⇄"))
+                            .text_color(rgb(theme::text()))
+                            .child(div().text_color(rgb(theme::cyan())).child("⇄"))
                             .child("API Client"),
                     )
                     .when_some(active_name, |el, name| {
@@ -276,19 +276,19 @@ impl Shell {
                                 .px_2()
                                 .py(px(2.))
                                 .rounded_sm()
-                                .bg(rgb(theme::BG_CARD))
+                                .bg(rgb(theme::bg_card()))
                                 .border_1()
-                                .border_color(rgb(theme::BORDER_STRONG))
+                                .border_color(rgb(theme::border_strong()))
                                 .text_size(px(9.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::CYAN))
+                                .text_color(rgb(theme::cyan()))
                                 .child(format!("env · {}", truncate(&name, 24))),
                         )
                     })
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(format!(
                                 "{} collections · {} requests · {} history",
                                 self.api.workspace.collections.len(),
@@ -331,7 +331,7 @@ impl Shell {
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .text_color(rgb(theme::text_soft()))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(truncate(&collection.name, 24)),
@@ -339,7 +339,7 @@ impl Shell {
                             .child(
                                 div()
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(collection.requests.len().to_string()),
                             ),
                     )
@@ -356,7 +356,7 @@ impl Shell {
                         .pl(px(16.))
                         .pb_1()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child("No requests yet"),
                 );
             }
@@ -375,8 +375,8 @@ impl Shell {
                         .pr_2()
                         .py(px(4.))
                         .cursor_pointer()
-                        .when(selected, |el| el.bg(rgb(theme::BG_CARD)))
-                        .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                        .when(selected, |el| el.bg(rgb(theme::bg_card())))
+                        .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                         .child(method_badge(request.method))
                         .child(
                             div()
@@ -384,9 +384,9 @@ impl Shell {
                                 .min_w_0()
                                 .text_size(px(11.))
                                 .text_color(rgb(if selected {
-                                    theme::TEXT
+                                    theme::text()
                                 } else {
-                                    theme::TEXT_SOFT
+                                    theme::text_soft()
                                 }))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
@@ -412,7 +412,7 @@ impl Shell {
                     .py_2()
                     .text_size(px(10.))
                     .line_height(px(15.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No collections yet. Add one above or create a request to start."),
             );
         }
@@ -428,7 +428,7 @@ impl Shell {
                 .py_2()
                 .mt_2()
                 .border_t_1()
-                .border_color(rgb(theme::BORDER_SOFT))
+                .border_color(rgb(theme::border_soft()))
                 .child(section_label(format!(
                     "HISTORY · {}",
                     self.api.workspace.history.len()
@@ -449,7 +449,7 @@ impl Shell {
                     .px_3()
                     .pb_2()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No requests sent yet."),
             );
         }
@@ -470,7 +470,7 @@ impl Shell {
                     .px_3()
                     .py(px(3.))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child(method_badge(entry.request.method))
                     .child(
                         div()
@@ -481,7 +481,7 @@ impl Shell {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .text_color(rgb(theme::text_soft()))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(truncate(
@@ -496,7 +496,7 @@ impl Shell {
                             .child(
                                 div()
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(format!("{} ms", entry.duration_ms)),
                             ),
                     )
@@ -526,9 +526,9 @@ impl Shell {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -540,7 +540,7 @@ impl Shell {
                     .py(px(7.))
                     .flex_none()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .child(section_label("COLLECTIONS"))
                     .child(
                         button("api-new-request", "+ Request", BtnTone::Soft).on_click(
@@ -611,20 +611,20 @@ impl Shell {
                 .child(
                     div()
                         .text_2xl()
-                        .text_color(rgb(theme::CYAN))
+                        .text_color(rgb(theme::cyan()))
                         .child("⇄"),
                 )
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .child("No request selected"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("Create a request to send HTTP calls, inspect responses and organize them in collections."),
                 )
                 .child(
@@ -673,7 +673,7 @@ impl Shell {
             .text_size(px(11.))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(mfg))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
             .child(format!("{} ▾", request.method.as_str()))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.api_toggle_method_menu(cx);
@@ -686,9 +686,9 @@ impl Shell {
             .px_3()
             .py_2()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(
                 div().w(px(180.)).flex_none().flex().child(
                     text_field(&request.name, "Request name", name_focused, false)
@@ -759,9 +759,9 @@ impl Shell {
             .px_3()
             .py_2()
             .flex_none()
-            .bg(rgb(theme::BG_CARD))
+            .bg(rgb(theme::bg_card()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(section_label("METHOD"));
         for method in HttpMethod::ALL {
             let method = *method;
@@ -792,9 +792,9 @@ impl Shell {
             .px_3()
             .py_1()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER));
+            .border_color(rgb(theme::border()));
         for tab in ApiTab::ALL {
             let active = self.api.request_tab == tab;
             let label = match tab {
@@ -821,7 +821,7 @@ impl Shell {
                 }
             };
             bar = bar.child(
-                chip(format!("api-tab-{}", tab.slug()), label, active, theme::CYAN).on_click(
+                chip(format!("api-tab-{}", tab.slug()), label, active, theme::cyan()).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.api.request_tab = tab;
                         this.api.focus = ApiFocus::None;
@@ -842,7 +842,7 @@ impl Shell {
                     .px_2()
                     .py_3()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(if kind == 0 {
                         "No query params yet."
                     } else {
@@ -878,9 +878,9 @@ impl Shell {
                             .cursor_pointer()
                             .text_size(px(13.))
                             .text_color(rgb(if entry.enabled {
-                                theme::CYAN
+                                theme::cyan()
                             } else {
-                                theme::TEXT_DIM
+                                theme::text_dim()
                             }))
                             .child(if entry.enabled { "☑" } else { "☐" })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -960,7 +960,7 @@ impl Shell {
                 box_el = box_el.child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child("Enabled params are appended to the URL after variable substitution."),
                 );
                 box_el
@@ -974,7 +974,7 @@ impl Shell {
                 box_el = box_el.child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child("Header values support {{environment}} variables."),
                 );
                 box_el
@@ -989,7 +989,7 @@ impl Shell {
                             format!("api-body-mode-{}", body_mode_slug(mode)),
                             mode.label(),
                             request.body_mode == mode,
-                            theme::CYAN,
+                            theme::cyan(),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.api_set_body_mode(mode, cx);
@@ -1002,11 +1002,11 @@ impl Shell {
                         div()
                             .p_3()
                             .rounded_md()
-                            .bg(rgb(theme::BG_PANEL))
+                            .bg(rgb(theme::bg_panel()))
                             .border_1()
-                            .border_color(rgb(theme::BORDER_SOFT))
+                            .border_color(rgb(theme::border_soft()))
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("This request has no body. Choose JSON, Text or Form above to add one."),
                     );
                 } else {
@@ -1027,7 +1027,7 @@ impl Shell {
                     content = content.child(
                         div()
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("Supports {{environment}} variables. Ctrl+Enter sends the request."),
                     );
                 }
@@ -1051,7 +1051,7 @@ impl Shell {
                     .track_scroll(&self.api.editor_scroll)
                     .p_3()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(inner),
             )
     }
@@ -1101,7 +1101,7 @@ impl Shell {
                 .child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(format!(
                             "{} ms · {} · {content_type}",
                             resp.duration_ms,
@@ -1112,7 +1112,7 @@ impl Shell {
             header_left = header_left.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::CYAN))
+                    .text_color(rgb(theme::cyan()))
                     .child("Waiting for response…"),
             );
         }
@@ -1125,9 +1125,9 @@ impl Shell {
             .justify_between()
             .gap_3()
             .px_3()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(header_left);
         if response.is_some() {
             let mut tabs = div().flex().flex_row().items_center().gap_1();
@@ -1138,7 +1138,7 @@ impl Shell {
                         "api-resp-json-tree",
                         if tree_on { "▾ Tree" } else { "▸ Tree" },
                         tree_on,
-                        theme::GREEN,
+                        theme::green(),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.api.json_tree_mode = !this.api.json_tree_mode;
@@ -1152,7 +1152,7 @@ impl Shell {
                         format!("api-resp-tab-{}", tab.slug()),
                         tab.label(),
                         self.api.resp_tab == tab,
-                        theme::CYAN,
+                        theme::cyan(),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.api.resp_tab = tab;
@@ -1172,7 +1172,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Sending request…"),
             );
         } else if let Some(resp) = response {
@@ -1190,20 +1190,20 @@ impl Shell {
                                     div()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::RED))
+                                        .text_color(rgb(theme::red()))
                                         .child("Request failed"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.))
                                         .line_height(px(17.))
-                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .text_color(rgb(theme::text_soft()))
                                         .child(error.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .text_color(rgb(theme::text_muted()))
                                         .child("Check the URL, environment variables and network connectivity, then try again."),
                                 ),
                         );
@@ -1219,7 +1219,7 @@ impl Shell {
                                     .px_3()
                                     .py_3()
                                     .text_xs()
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::text_muted()))
                                     .child("Empty response body."),
                             );
                         } else if resp.body_is_json && self.api.json_tree_mode {
@@ -1258,7 +1258,7 @@ impl Shell {
                                         .px_3()
                                         .py_1()
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child(format!(
                                             "… {} more lines truncated",
                                             total - 1600
@@ -1275,7 +1275,7 @@ impl Shell {
                                 .px_3()
                                 .py_3()
                                 .text_xs()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .child("No response headers."),
                         );
                     }
@@ -1289,14 +1289,14 @@ impl Shell {
                                 .px_3()
                                 .py(px(3.))
                                 .border_b_1()
-                                .border_color(rgb(theme::BORDER_SOFT))
+                                .border_color(rgb(theme::border_soft()))
                                 .child(
                                     div()
                                         .w(px(190.))
                                         .flex_none()
                                         .font_family(mono_font())
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::CYAN))
+                                        .text_color(rgb(theme::cyan()))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .child(key.clone()),
@@ -1307,7 +1307,7 @@ impl Shell {
                                         .min_w_0()
                                         .font_family(mono_font())
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .text_color(rgb(theme::text_soft()))
                                         .child(value.clone()),
                                 ),
                         );
@@ -1328,7 +1328,7 @@ impl Shell {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::text_muted()))
                                     .child("Shell command generated from the current request and active environment."),
                             )
                             .child(
@@ -1360,7 +1360,7 @@ impl Shell {
                                         .font_family(mono_font())
                                         .text_size(px(10.))
                                         .line_height(px(16.))
-                                        .text_color(rgb(0x46535f))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child((idx + 1).to_string()),
                                 )
                                 .child(
@@ -1372,7 +1372,7 @@ impl Shell {
                                         .line_height(px(16.))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
-                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .text_color(rgb(theme::text_soft()))
                                         .child(line.to_string()),
                                 ),
                         );
@@ -1399,7 +1399,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Enter a URL and press Send (Ctrl+Enter) to execute the request."),
             );
         }
@@ -1457,7 +1457,7 @@ impl Shell {
                 "api-env-none",
                 "No environment",
                 active_env_name.is_none(),
-                theme::CYAN,
+                theme::cyan(),
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.api_select_env(None, cx);
@@ -1480,7 +1480,7 @@ impl Shell {
                             format!("api-env-{idx}"),
                             format!("{} · {var_count}", truncate(&name, 20)),
                             active,
-                            theme::CYAN,
+                            theme::cyan(),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.api_select_env(Some(select_name.clone()), cx);
@@ -1506,7 +1506,7 @@ impl Shell {
                 vars = vars.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("No variables yet. Add one below."),
                 );
             }
@@ -1530,9 +1530,9 @@ impl Shell {
                                 .cursor_pointer()
                                 .text_size(px(12.))
                                 .text_color(rgb(if entry.enabled {
-                                    theme::CYAN
+                                    theme::cyan()
                                 } else {
-                                    theme::TEXT_DIM
+                                    theme::text_dim()
                                 }))
                                 .child(if entry.enabled { "☑" } else { "☐" })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1612,12 +1612,12 @@ impl Shell {
                 div()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(theme::bg_panel()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .text_size(px(10.))
                     .line_height(px(15.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Select or create an environment to manage {{variables}} used across requests."),
             );
         }
@@ -1628,9 +1628,9 @@ impl Shell {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_l_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -1641,7 +1641,7 @@ impl Shell {
                     .py(px(7.))
                     .flex_none()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .child(section_label(format!(
                         "ENVIRONMENTS · {}",
                         self.api.workspace.environments.len()
@@ -1684,14 +1684,14 @@ fn render_json_node(
                     div()
                         .font_family(mono_font())
                         .text_size(px(11.))
-                        .text_color(rgb(theme::CYAN))
+                        .text_color(rgb(theme::cyan()))
                         .child(format!("\"{k}\"")),
                 )
                 .child(
                     div()
                         .font_family(mono_font())
                         .text_size(px(11.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(": "),
                 ),
             None => row,
@@ -1704,14 +1704,14 @@ fn render_json_node(
                     div()
                         .font_family(mono_font())
                         .text_size(px(11.))
-                        .text_color(rgb(theme::CYAN))
+                        .text_color(rgb(theme::cyan()))
                         .child(format!("\"{k}\"")),
                 )
                 .child(
                     div()
                         .font_family(mono_font())
                         .text_size(px(11.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(": "),
                 ),
             None => row,
@@ -1738,7 +1738,7 @@ fn render_json_node(
                     .pr_2()
                     .py(px(1.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                    .hover(|s| s.bg(rgb(theme::bg_card())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.api.json_collapsed.remove(&path_owned) {
                             this.api.json_collapsed.insert(path_owned.clone());
@@ -1750,7 +1750,7 @@ fn render_json_node(
                             .w(px(12.))
                             .font_family(mono_font())
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(toggle),
                     ),
             )
@@ -1758,7 +1758,7 @@ fn render_json_node(
                 div()
                     .font_family(mono_font())
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(summary),
             );
             *out = std::mem::replace(out, div()).child(row);
@@ -1788,7 +1788,7 @@ fn render_json_node(
                     .pr_2()
                     .py(px(1.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                    .hover(|s| s.bg(rgb(theme::bg_card())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.api.json_collapsed.remove(&path_owned) {
                             this.api.json_collapsed.insert(path_owned.clone());
@@ -1800,7 +1800,7 @@ fn render_json_node(
                             .w(px(12.))
                             .font_family(mono_font())
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(toggle),
                     ),
             )
@@ -1808,7 +1808,7 @@ fn render_json_node(
                 div()
                     .font_family(mono_font())
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(summary),
             );
             *out = std::mem::replace(out, div()).child(row);
@@ -1843,7 +1843,7 @@ fn render_json_node(
                 div()
                     .font_family(mono_font())
                     .text_size(px(11.))
-                    .text_color(rgb(theme::GREEN))
+                    .text_color(rgb(theme::green()))
                     .child(format!("\"{}\"", truncate(s, 120))),
             );
             *out = std::mem::replace(out, div()).child(row);
@@ -1862,7 +1862,7 @@ fn render_json_node(
                 div()
                     .font_family(mono_font())
                     .text_size(px(11.))
-                    .text_color(rgb(theme::AMBER))
+                    .text_color(rgb(theme::amber()))
                     .child(n.to_string()),
             );
             *out = std::mem::replace(out, div()).child(row);
@@ -1881,7 +1881,7 @@ fn render_json_node(
                 div()
                     .font_family(mono_font())
                     .text_size(px(11.))
-                    .text_color(rgb(theme::PURPLE))
+                    .text_color(rgb(theme::purple()))
                     .child(b.to_string()),
             );
             *out = std::mem::replace(out, div()).child(row);
@@ -1900,7 +1900,7 @@ fn render_json_node(
                 div()
                     .font_family(mono_font())
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("null"),
             );
             *out = std::mem::replace(out, div()).child(row);

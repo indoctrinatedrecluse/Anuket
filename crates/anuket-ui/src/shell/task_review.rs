@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::shell::Shell;
 use crate::shell::widgets::{dot, mono_font, pill, status_colors, truncate, ui_font};
-use crate::theme::{self, ACCENT_GREEN};
+use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffKind {
@@ -36,8 +36,8 @@ impl Shell {
             .min_h_0()
             .gap_2()
             .p_2()
-            .bg(rgb(theme::TR_BG))
-            .text_color(rgb(theme::TR_TEXT))
+            .bg(rgb(theme::tr_bg()))
+            .text_color(rgb(theme::tr_text()))
             .font_family(ui_font())
             .child(self.tr_sidebar(cx))
             .child(self.tr_thread(cx))
@@ -70,20 +70,20 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TR_TEXT))
+                            .text_color(rgb(theme::tr_text()))
                             .child(truncate(&project_title, 18)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TR_MUTED))
+                            .text_color(rgb(theme::tr_muted()))
                             .child(format!("⌄ {}", truncate(&self.model.branch, 12))),
                     ),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child(format!("{} task(s)", tasks.len())),
             );
 
@@ -94,9 +94,9 @@ impl Shell {
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(rgb(theme::TR_CARD))
+            .bg(rgb(theme::tr_card()))
             .border_1()
-            .border_color(rgb(theme::TR_BORDER))
+            .border_color(rgb(theme::tr_border()))
             .flex()
             .flex_col()
             .gap_1()
@@ -111,7 +111,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TR_TEXT))
+                            .text_color(rgb(theme::tr_text()))
                             .child(format!(
                                 "Session {}",
                                 truncate(&self.model.session_label, 12)
@@ -122,7 +122,7 @@ impl Shell {
                 div()
                     .pl(px(14.))
                     .text_xs()
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child(format!(
                         "{} · {}",
                         self.model.session_status.replace('_', " "),
@@ -149,7 +149,7 @@ impl Shell {
                     .flex_col()
                     .gap_1()
                     .text_xs()
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child("No tasks recorded yet.")
                     .child("Run the CLI with a prompt to create a task and session."),
             );
@@ -159,11 +159,11 @@ impl Shell {
             let title = &task.title;
             let state = &task.state;
             let (color, glyph) = match state.as_str() {
-                "Failed" | "Cancelled" => (theme::RED, "✕"),
-                "Completed" => (ACCENT_GREEN, "✓"),
-                "Waiting for approval" | "Waiting for action" => (theme::AMBER, "◉"),
-                "In progress..." => (0x7fb2ff, "◌"),
-                _ => (theme::TR_MUTED, "○"),
+                "Failed" | "Cancelled" => (theme::red(), "✕"),
+                "Completed" => (theme::accent_green(), "✓"),
+                "Waiting for approval" | "Waiting for action" => (theme::amber(), "◉"),
+                "In progress..." => (theme::blue(), "◌"),
+                _ => (theme::tr_muted(), "○"),
             };
             let mut card = div()
                 .id(format!("tr-task-{index}"))
@@ -199,9 +199,9 @@ impl Shell {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(if selected {
-                                            theme::TR_TEXT
+                                            theme::tr_text()
                                         } else {
-                                            0xc4ced8
+                                            theme::tr_text()
                                         }))
                                         .whitespace_nowrap()
                                         .child(truncate(title, 26)),
@@ -211,9 +211,9 @@ impl Shell {
                             div()
                                 .text_xs()
                                 .text_color(rgb(if task.current {
-                                    theme::BLUE
+                                    theme::blue()
                                 } else {
-                                    theme::TR_MUTED
+                                    theme::tr_muted()
                                 }))
                                 .child(if task.current { "●" } else { "" }),
                         ),
@@ -222,18 +222,18 @@ impl Shell {
                     div()
                         .pl(px(18.))
                         .text_xs()
-                        .text_color(rgb(theme::TR_MUTED))
+                        .text_color(rgb(theme::tr_muted()))
                         .child(state.clone()),
                 );
             if selected {
                 card = card
-                    .bg(rgb(theme::TR_CARD_ACTIVE))
-                    .border_color(rgb(0x36414c));
+                    .bg(rgb(theme::tr_card_active()))
+                    .border_color(rgb(theme::border_strong()));
             } else {
                 card = card
-                    .bg(rgb(theme::TR_PANEL))
-                    .border_color(rgb(theme::TR_PANEL))
-                    .hover(|style| style.bg(rgb(theme::TR_CARD)));
+                    .bg(rgb(theme::tr_panel()))
+                    .border_color(rgb(theme::tr_panel()))
+                    .hover(|style| style.bg(rgb(theme::tr_card())));
             }
             list = list.child(card.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected_task = index;
@@ -248,9 +248,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::TR_PANEL))
+            .bg(rgb(theme::tr_panel()))
             .border_1()
-            .border_color(rgb(theme::TR_BORDER))
+            .border_color(rgb(theme::tr_border()))
             .rounded_lg()
             .overflow_hidden()
             .child(header)
@@ -261,7 +261,7 @@ impl Shell {
                     .py_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child(format!("Task  {}", tasks.len())),
             )
             .child(list)
@@ -322,18 +322,18 @@ impl Shell {
                     .py_2()
                     .rounded_lg()
                     .bg(rgb(if prompt.is_empty() {
-                        theme::TR_BG
+                        theme::tr_bg()
                     } else {
-                        theme::TR_CARD_ACTIVE
+                        theme::tr_card_active()
                     }))
                     .border_1()
-                    .border_color(rgb(0x333e49))
+                    .border_color(rgb(theme::border_strong()))
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(rgb(if prompt.is_empty() {
-                        theme::TR_MUTED
+                        theme::tr_muted()
                     } else {
-                        theme::TR_TEXT
+                        theme::tr_text()
                     }))
                     .child(if prompt.is_empty() {
                         "No prompt recorded for this task.".to_string()
@@ -362,21 +362,214 @@ impl Shell {
                         .px_2()
                         .py(px(2.))
                         .rounded_sm()
-                        .bg(rgb(theme::TR_CARD))
+                        .bg(rgb(theme::tr_card()))
                         .border_1()
-                        .border_color(rgb(theme::TR_BORDER))
+                        .border_color(rgb(theme::tr_border()))
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(ACCENT_GREEN))
+                        .text_color(rgb(theme::accent_green()))
                         .child("◉ Anuket Agent"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TR_MUTED))
+                        .text_color(rgb(theme::tr_muted()))
                         .child(elapsed),
                 ),
         );
+
+        // Diff-first approval card: operator approves the concrete change.
+        if let Some(pending) = self.model.pending_approval.as_ref() {
+            let has_diff = !pending.proposed_diff.trim().is_empty();
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(theme::tr_card()))
+                .border_1()
+                .border_color(rgb(theme::amber_border()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::amber()))
+                                        .child("⚑"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::tr_text()))
+                                        .child(format!("Approval needed · {}", pending.tool)),
+                                ),
+                        )
+                        .child(pill(
+                            format!("+{} -{}", pending.additions, pending.deletions),
+                            theme::accent_green(),
+                            theme::green_soft(),
+                            theme::green_border(),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::tr_muted()))
+                        .child(pending.reason.clone()),
+                );
+            if !pending.target_files.is_empty() {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::tr_muted()))
+                                .child(format!("TARGET FILES · {}", pending.target_files.len())),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font())
+                                .text_xs()
+                                .text_color(rgb(theme::text_soft()))
+                                .child(pending.target_files.join("  ·  ")),
+                        ),
+                );
+            }
+            if let Some(note) = &pending.preview_note {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::amber()))
+                        .child(note.clone()),
+                );
+            }
+            if has_diff {
+                let lines: Vec<&str> = pending.proposed_diff.lines().collect();
+                let limit = 90usize;
+                let mut diff_box = div()
+                    .id("tr-approval-diff")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(theme::tr_bg()))
+                    .border_1()
+                    .border_color(rgb(theme::tr_border()));
+                for line in lines.iter().take(limit) {
+                    let color = if line.starts_with("+++") || line.starts_with("---") {
+                        theme::tr_muted()
+                    } else if line.starts_with('+') {
+                        theme::accent_green()
+                    } else if line.starts_with('-') {
+                        theme::red()
+                    } else if line.starts_with("@@") {
+                        theme::purple()
+                    } else if line.starts_with("diff ") || line.starts_with("index ") {
+                        theme::tr_muted()
+                    } else {
+                        theme::tr_muted()
+                    };
+                    diff_box = diff_box.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .line_height(px(15.))
+                            .whitespace_nowrap()
+                            .text_color(rgb(color))
+                            .child((*line).to_string()),
+                    );
+                }
+                if lines.len() > limit {
+                    diff_box = diff_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::tr_muted()))
+                            .child(format!("… {} more line(s)", lines.len() - limit)),
+                    );
+                }
+                card = card.child(diff_box);
+            } else if !pending.arguments.trim().is_empty() {
+                card = card.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(theme::tr_bg()))
+                        .border_1()
+                        .border_color(rgb(theme::tr_border()))
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::tr_muted()))
+                        .child(truncate(&pending.arguments.replace('\n', " "), 260)),
+                );
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("tr-approve")
+                            .px_3()
+                            .py(px(4.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(theme::green_soft()))
+                            .border_1()
+                            .border_color(rgb(theme::green_border()))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::accent_green()))
+                            .hover(|style| style.opacity(0.9))
+                            .child("Approve")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.approve_pending(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("tr-deny")
+                            .px_3()
+                            .py(px(4.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(theme::red_soft()))
+                            .border_1()
+                            .border_color(rgb(theme::red_border()))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::red()))
+                            .hover(|style| style.opacity(0.9))
+                            .child("Deny")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.deny_pending(cx);
+                            })),
+                    ),
+            );
+            thread = thread.child(card);
+        }
 
         // Collapsible model reasoning turns (minimized by default).
         let reasoning_turns = self.active_reasoning();
@@ -388,12 +581,12 @@ impl Shell {
                 .gap_1()
                 .p_2()
                 .rounded_lg()
-                .bg(rgb(theme::TR_CARD))
+                .bg(rgb(theme::tr_card()))
                 .border_1()
                 .border_color(rgb(if expanded {
-                    theme::PURPLE_BORDER
+                    theme::purple_border()
                 } else {
-                    theme::TR_BORDER
+                    theme::tr_border()
                 }))
                 .child(
                     div()
@@ -414,12 +607,12 @@ impl Shell {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(crate::shell::beacon(theme::PURPLE, 5.))
+                                .child(crate::shell::beacon(theme::purple(), 5.))
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TR_TEXT))
+                                        .text_color(rgb(theme::tr_text()))
                                         .child(if expanded {
                                             "▾ Reasoning · click to collapse"
                                         } else {
@@ -431,7 +624,7 @@ impl Shell {
                             div()
                                 .font_family(mono_font())
                                 .text_xs()
-                                .text_color(rgb(theme::TR_MUTED))
+                                .text_color(rgb(theme::tr_muted()))
                                 .child(format!("{} turn(s)", reasoning_turns.len())),
                         ),
                 );
@@ -454,17 +647,17 @@ impl Shell {
                                             .px_2()
                                             .py(px(1.))
                                             .rounded_sm()
-                                            .bg(rgb(theme::TR_BG))
+                                            .bg(rgb(theme::tr_bg()))
                                             .font_family(mono_font())
                                             .text_xs()
-                                            .text_color(rgb(0x9fb0c0))
+                                            .text_color(rgb(theme::tr_muted()))
                                             .child(truncate(&turn.model, 24)),
                                     )
                                     .child(
                                         div()
                                             .font_family(mono_font())
                                             .text_xs()
-                                            .text_color(rgb(theme::TR_MUTED))
+                                            .text_color(rgb(theme::tr_muted()))
                                             .child(format!(
                                                 "{} chars{}",
                                                 turn.chars,
@@ -476,7 +669,7 @@ impl Shell {
                                 div()
                                     .text_xs()
                                     .line_height(px(16.))
-                                    .text_color(rgb(0x9aa7b4))
+                                    .text_color(rgb(theme::tr_muted()))
                                     .child(turn.preview.clone()),
                             ),
                     );
@@ -485,7 +678,7 @@ impl Shell {
                     reasoning_card = reasoning_card.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TR_MUTED))
+                            .text_color(rgb(theme::tr_muted()))
                             .child(format!(
                                 "… {} more reasoning turn(s) hidden",
                                 reasoning_turns.len() - 6
@@ -496,19 +689,372 @@ impl Shell {
             thread = thread.child(reasoning_card);
         }
 
+        // Chronological run timeline (events + tool durations + diff badges).
+        let timeline = selected
+            .as_ref()
+            .map(|task| task.timeline.clone())
+            .filter(|entries| !entries.is_empty())
+            .unwrap_or_else(|| self.model.timeline.clone());
+        if !timeline.is_empty() {
+            let expanded = self.timeline_expanded;
+            let tool_runs = selected
+                .as_ref()
+                .map(|task| task.tool_runs.clone())
+                .filter(|runs| !runs.is_empty())
+                .unwrap_or_else(|| self.model.tool_runs.clone());
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_lg()
+                .bg(rgb(theme::tr_card()))
+                .border_1()
+                .border_color(rgb(if expanded {
+                    theme::blue()
+                } else {
+                    theme::tr_border()
+                }))
+                .child(
+                    div()
+                        .id("tr-timeline-toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.timeline_expanded = !this.timeline_expanded;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::tr_text()))
+                                .child(if expanded {
+                                    format!("▾ Run timeline · {} event(s)", timeline.len())
+                                } else {
+                                    format!("▸ Run timeline · {} event(s)", timeline.len())
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::tr_muted()))
+                                .child("click to toggle"),
+                        ),
+                );
+            if expanded {
+                let limit = 200usize;
+                for (entry_index, entry) in timeline.iter().take(limit).enumerate() {
+                    let tone_color = match entry.tone {
+                        crate::Tone::Accent => theme::purple(),
+                        crate::Tone::Success => theme::accent_green(),
+                        crate::Tone::Warning => theme::amber(),
+                        crate::Tone::Danger => theme::red(),
+                        crate::Tone::Info => theme::blue(),
+                        crate::Tone::Neutral => theme::tr_muted(),
+                    };
+                    let row = div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_2()
+                        .py(px(3.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(48.))
+                                .font_family(mono_font())
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::tr_muted()))
+                                .child(entry.time.clone()),
+                        )
+                        .child(div().flex_none().pt(px(4.)).child(dot(tone_color, 5.)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::tr_text()))
+                                                .child(truncate(&entry.title, 48)),
+                                        )
+                                        .when_some(entry.duration_ms, |el, ms| {
+                                            el.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(theme::tr_bg()))
+                                                    .font_family(mono_font())
+                                                    .text_size(px(9.))
+                                                    .text_color(rgb(theme::tr_muted()))
+                                                    .child(format!("{ms} ms")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .line_height(px(15.))
+                                        .text_color(rgb(theme::tr_muted()))
+                                        .child(truncate(&entry.detail, 150)),
+                                ),
+                        )
+                        .id(format!("tr-timeline-{entry_index}"));
+                    let row = if let Some(call_id) = entry.call_id.clone() {
+                        let runs = tool_runs.clone();
+                        let review_files = review_files.clone();
+                        row.cursor_pointer()
+                            .rounded_sm()
+                            .hover(|style| style.bg(rgb(theme::tr_card_active())))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(run) =
+                                    runs.iter().find(|run| run.call_id == call_id)
+                                {
+                                    if let Some(diff) = run.diff.clone() {
+                                        let files = if run.files.is_empty() {
+                                            review_files
+                                                .iter()
+                                                .map(|file| file.path.clone())
+                                                .collect::<Vec<_>>()
+                                        } else {
+                                            run.files.clone()
+                                        };
+                                        if let Some(first) = files.first() {
+                                            if let Some(idx) = review_files
+                                                .iter()
+                                                .position(|file| &file.path == first)
+                                            {
+                                                this.select_review_file(idx);
+                                            }
+                                        }
+                                        this.select_tool_diff(
+                                            run.tool.clone(),
+                                            files,
+                                            diff,
+                                        );
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                    } else {
+                        row
+                    };
+                    card = card.child(row);
+                }
+                if timeline.len() > limit {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::tr_muted()))
+                            .child(format!("… {} more event(s) hidden", timeline.len() - limit)),
+                    );
+                }
+            }
+            thread = thread.child(card);
+        }
+
+        // Workspace checkpoints: manual + automatic snapshots with one-click rollback.
+        let has_controller = self.controller.is_some();
+        if !self.model.checkpoints.is_empty() || has_controller {
+            let checkpoints = self.model.checkpoints.clone();
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_lg()
+                .bg(rgb(theme::tr_card()))
+                .border_1()
+                .border_color(rgb(theme::tr_border()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::accent_green()))
+                                        .child("⟲"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::tr_text()))
+                                        .child(format!("Checkpoints · {}", checkpoints.len())),
+                                ),
+                        )
+                        .when(has_controller, |el| {
+                            el.child(
+                                div()
+                                    .id("tr-checkpoint-create")
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::tr_bg()))
+                                    .border_1()
+                                    .border_color(rgb(theme::tr_border()))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::tr_text()))
+                                    .hover(|style| style.bg(rgb(theme::tr_card_active())))
+                                    .child("＋ Save checkpoint")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.create_checkpoint(cx);
+                                    })),
+                            )
+                        }),
+                );
+            if checkpoints.is_empty() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::tr_muted()))
+                        .child(
+                            "No checkpoints yet. A workspace snapshot is captured automatically before every agent run and edit.",
+                        ),
+                );
+            }
+            for (checkpoint_index, checkpoint) in checkpoints.iter().take(12).enumerate() {
+                let kind_color = match checkpoint.kind.as_str() {
+                    "run" => theme::purple(),
+                    "edit" => theme::blue(),
+                    _ => theme::accent_green(),
+                };
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py(px(4.))
+                    .rounded_md()
+                    .bg(rgb(theme::tr_bg()))
+                    .border_1()
+                    .border_color(rgb(theme::tr_border()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(theme::tr_card()))
+                                    .text_size(px(8.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(kind_color))
+                                    .child(checkpoint.kind.to_uppercase()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::tr_text()))
+                                            .child(truncate(&checkpoint.label, 30)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font())
+                                            .text_size(px(9.))
+                                            .text_color(rgb(theme::tr_muted()))
+                                            .child(format!(
+                                                "{} · {} file(s){}",
+                                                checkpoint.created_at,
+                                                checkpoint.files,
+                                                if checkpoint.truncated {
+                                                    " · truncated"
+                                                } else {
+                                                    ""
+                                                }
+                                            )),
+                                    ),
+                            ),
+                    );
+                if has_controller {
+                    let id = checkpoint.id.clone();
+                    row = row.child(
+                        div()
+                            .id(format!("tr-checkpoint-restore-{checkpoint_index}"))
+                            .flex_none()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(theme::tr_card()))
+                            .border_1()
+                            .border_color(rgb(theme::tr_border()))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::amber()))
+                            .hover(|style| style.bg(rgb(theme::tr_card_active())))
+                            .child("Restore")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.restore_checkpoint(id.clone(), cx);
+                            })),
+                    );
+                }
+                card = card.child(row);
+            }
+            if checkpoints.len() > 12 {
+                card = card.child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::tr_muted()))
+                        .child(format!("… {} older checkpoint(s)", checkpoints.len() - 12)),
+                );
+            }
+            thread = thread.child(card);
+        }
+
         if items.is_empty() {
             thread = thread.child(
                 div()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(theme::TR_CARD))
+                    .bg(rgb(theme::tr_card()))
                     .border_1()
-                    .border_color(rgb(theme::TR_BORDER))
+                    .border_color(rgb(theme::tr_border()))
                     .flex()
                     .flex_col()
                     .gap_1()
                     .text_xs()
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child("No plan steps recorded for this task.")
                     .child("Run a task to capture checklist progress and changed files."),
             );
@@ -517,11 +1063,11 @@ impl Shell {
         for (item_index, item) in items.iter().enumerate() {
             let mut card = div().flex().flex_col().gap_1();
             let (item_color, item_mark) = if item.failed {
-                (theme::RED, "✕")
+                (theme::red(), "✕")
             } else if item.done {
-                (ACCENT_GREEN, "✓")
+                (theme::accent_green(), "✓")
             } else {
-                (theme::TR_MUTED, "◌")
+                (theme::tr_muted(), "◌")
             };
             let header = div()
                 .flex()
@@ -553,11 +1099,11 @@ impl Shell {
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(if item.failed {
-                                    0xffb3b3
+                                    theme::red()
                                 } else if item.done {
-                                    theme::TR_TEXT
+                                    theme::tr_text()
                                 } else {
-                                    0xaab6c2
+                                    theme::tr_muted()
                                 }))
                                 .child(item.title.clone()),
                         )
@@ -579,9 +1125,9 @@ impl Shell {
                     .px_2()
                     .py(px(6.))
                     .rounded_md()
-                    .bg(rgb(theme::TR_CARD))
+                    .bg(rgb(theme::tr_card()))
                     .border_1()
-                    .border_color(rgb(theme::TR_BORDER))
+                    .border_color(rgb(theme::tr_border()))
                     .cursor_pointer()
                     .child(
                         div()
@@ -592,14 +1138,14 @@ impl Shell {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(ACCENT_GREEN))
+                                    .text_color(rgb(theme::accent_green()))
                                     .child("◈"),
                             )
                             .child(
                                 div()
                                     .font_family(mono_font())
                                     .text_xs()
-                                    .text_color(rgb(0xd5dde6))
+                                    .text_color(rgb(theme::text_soft()))
                                     .child(truncate(&file.path, 34)),
                             ),
                     )
@@ -613,17 +1159,17 @@ impl Shell {
                             .text_xs()
                             .child(
                                 div()
-                                    .text_color(rgb(ACCENT_GREEN))
+                                    .text_color(rgb(theme::accent_green()))
                                     .child(format!("+{}", file.additions)),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(theme::RED))
+                                    .text_color(rgb(theme::red()))
                                     .child(format!("-{}", file.deletions)),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(theme::TR_MUTED))
+                                    .text_color(rgb(theme::tr_muted()))
                                     .child("›"),
                             ),
                     );
@@ -653,11 +1199,11 @@ impl Shell {
             let mut progress_rows = div().flex().flex_col().gap_1();
             for item in &items {
                 let (mark, color) = if item.failed {
-                    ("✕", theme::RED)
+                    ("✕", theme::red())
                 } else if item.done {
-                    ("✓", ACCENT_GREEN)
+                    ("✓", theme::accent_green())
                 } else {
-                    ("○", theme::TR_MUTED)
+                    ("○", theme::tr_muted())
                 };
                 progress_rows = progress_rows.child(
                     div()
@@ -670,11 +1216,11 @@ impl Shell {
                         .child(
                             div()
                                 .text_color(rgb(if item.failed {
-                                    0xffb3b3
+                                    theme::red()
                                 } else if item.done {
-                                    0x9aa7b4
+                                    theme::tr_muted()
                                 } else {
-                                    theme::TR_TEXT
+                                    theme::tr_text()
                                 }))
                                 .child(truncate(&item.title, 44)),
                         ),
@@ -688,9 +1234,9 @@ impl Shell {
                     .gap_2()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(theme::TR_CARD))
+                    .bg(rgb(theme::tr_card()))
                     .border_1()
-                    .border_color(rgb(theme::TR_BORDER))
+                    .border_color(rgb(theme::tr_border()))
                     .child(
                         div()
                             .flex()
@@ -706,14 +1252,14 @@ impl Shell {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(ACCENT_GREEN))
+                                            .text_color(rgb(theme::accent_green()))
                                             .child("▤"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TR_TEXT))
+                                            .text_color(rgb(theme::tr_text()))
                                             .child(format!("{done}/{total} Steps done")),
                                     ),
                             )
@@ -721,7 +1267,7 @@ impl Shell {
                                 div()
                                     .text_xs()
                                     .font_family(mono_font())
-                                    .text_color(rgb(theme::TR_MUTED))
+                                    .text_color(rgb(theme::tr_muted()))
                                     .child(format!("{percent}%")),
                             ),
                     )
@@ -746,9 +1292,9 @@ impl Shell {
                 .gap_2()
                 .p_3()
                 .rounded_lg()
-                .bg(rgb(theme::TR_CARD))
+                .bg(rgb(theme::tr_card()))
                 .border_1()
-                .border_color(rgb(theme::TR_BORDER))
+                .border_color(rgb(theme::tr_border()))
                 .child(
                     div()
                         .flex()
@@ -764,14 +1310,14 @@ impl Shell {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(theme::BLUE))
+                                        .text_color(rgb(theme::blue()))
                                         .child("◈"),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TR_TEXT))
+                                        .text_color(rgb(theme::tr_text()))
                                         .child("End-of-run review"),
                                 ),
                         )
@@ -783,19 +1329,19 @@ impl Shell {
                                     "NEEDS ATTENTION".to_string()
                                 },
                                 if review.passed {
-                                    ACCENT_GREEN
+                                    theme::accent_green()
                                 } else {
-                                    theme::AMBER
+                                    theme::amber()
                                 },
                                 if review.passed {
-                                    theme::GREEN_SOFT
+                                    theme::green_soft()
                                 } else {
-                                    theme::AMBER_SOFT
+                                    theme::amber_soft()
                                 },
                                 if review.passed {
-                                    ACCENT_GREEN
+                                    theme::accent_green()
                                 } else {
-                                    theme::AMBER_BORDER
+                                    theme::amber_border()
                                 },
                             ))
                         }),
@@ -805,7 +1351,7 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_xs()
-                        .text_color(rgb(0x9aa7b4))
+                        .text_color(rgb(theme::tr_muted()))
                         .child(format!(
                             "{} file(s) · tools {} ok / {} failed · {} model call(s) · {} tokens · {} ms",
                             review.files_changed,
@@ -821,7 +1367,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .line_height(px(17.))
-                            .text_color(rgb(0x9aa7b4))
+                            .text_color(rgb(theme::tr_muted()))
                             .child(truncate(&review.summary, 220)),
                     );
                 }
@@ -829,7 +1375,7 @@ impl Shell {
                     review_card = review_card.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::AMBER))
+                            .text_color(rgb(theme::amber()))
                             .child(truncate(&format!("⚠ {note}"), 140)),
                     );
                 }
@@ -838,7 +1384,7 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_xs()
-                        .text_color(rgb(0x9aa7b4))
+                        .text_color(rgb(theme::tr_muted()))
                         .child(format!(
                             "{} model call(s) · {} tokens ({} estimated) · in {} / out {}",
                             usage.requests,
@@ -853,7 +1399,7 @@ impl Shell {
                 review_card = review_card.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TR_MUTED))
+                        .text_color(rgb(theme::tr_muted()))
                         .child(format!("History compacted: {last}")),
                 );
             }
@@ -863,7 +1409,7 @@ impl Shell {
         let lower_status = session_status.to_lowercase();
         let (status_dot, status_text) = if let Some(pending) = &self.model.pending_approval {
             (
-                theme::AMBER,
+                theme::amber(),
                 format!(
                     "Awaiting approval for {} · {}",
                     pending.tool,
@@ -871,21 +1417,21 @@ impl Shell {
                 ),
             )
         } else if lower_status.contains("approval") || lower_status.contains("await") {
-            (theme::AMBER, "Awaiting approval decision".to_string())
+            (theme::amber(), "Awaiting approval decision".to_string())
         } else if lower_status.contains("fail") {
-            (theme::RED, "Session failed".to_string())
+            (theme::red(), "Session failed".to_string())
         } else if lower_status.contains("cancel") {
-            (theme::RED, "Session cancelled".to_string())
+            (theme::red(), "Session cancelled".to_string())
         } else if lower_status.contains("complete") {
-            (ACCENT_GREEN, "Session completed".to_string())
+            (theme::accent_green(), "Session completed".to_string())
         } else if lower_status.contains("run") {
             (
-                theme::BLUE,
+                theme::blue(),
                 "Agent running — waiting for the next event".to_string(),
             )
         } else {
             (
-                0x9fb0c0,
+                theme::tr_muted(),
                 format!("Session status: {}", session_status.replace('_', " ")),
             )
         };
@@ -896,7 +1442,7 @@ impl Shell {
                 .items_center()
                 .gap_2()
                 .text_xs()
-                .text_color(rgb(theme::TR_MUTED))
+                .text_color(rgb(theme::tr_muted()))
                 .child(dot(status_dot, 5.))
                 .child(status_text),
         );
@@ -907,9 +1453,9 @@ impl Shell {
             .m_2()
             .p_2()
             .rounded_lg()
-            .bg(rgb(theme::TR_CARD))
+            .bg(rgb(theme::tr_card()))
             .border_1()
-            .border_color(rgb(theme::TR_BORDER))
+            .border_color(rgb(theme::tr_border()))
             .flex()
             .flex_col()
             .gap_2()
@@ -927,12 +1473,12 @@ impl Shell {
                             .gap_2()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TR_TEXT))
+                            .text_color(rgb(theme::tr_text()))
                             .child("◉ Anuket Agent")
                             .child(
                                 div()
                                     .font_weight(FontWeight::NORMAL)
-                                    .text_color(rgb(theme::TR_MUTED))
+                                    .text_color(rgb(theme::tr_muted()))
                                     .child(format!(
                                         "{} · {}",
                                         self.model.provider, self.model.model
@@ -951,11 +1497,11 @@ impl Shell {
                     .px_2()
                     .py_2()
                     .rounded_md()
-                    .bg(rgb(theme::TR_BG))
+                    .bg(rgb(theme::tr_bg()))
                     .border_1()
-                    .border_color(rgb(theme::TR_BORDER))
+                    .border_color(rgb(theme::tr_border()))
                     .text_xs()
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child(
                         "Read-only session replay from SQLite. New tasks: run the CLI with --ui.",
                     ),
@@ -967,9 +1513,9 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(rgb(theme::TR_PANEL))
+            .bg(rgb(theme::tr_panel()))
             .border_1()
-            .border_color(rgb(theme::TR_BORDER))
+            .border_color(rgb(theme::tr_border()))
             .rounded_lg()
             .overflow_hidden()
             .child(thread)
@@ -992,9 +1538,9 @@ impl Shell {
             .gap_1()
             .px_2()
             .overflow_hidden()
-            .bg(rgb(theme::TR_PANEL))
+            .bg(rgb(theme::tr_panel()))
             .border_1()
-            .border_color(rgb(theme::TR_BORDER));
+            .border_color(rgb(theme::tr_border()));
         for (label, mode) in [("▣ DiffView", 0u8), ("≡ Unified", 1), ("▤ Source", 2)] {
             let active = self.diff_mode == mode;
             tabs = tabs.child(
@@ -1006,15 +1552,15 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(rgb(if active {
-                        theme::TR_CARD_ACTIVE
+                        theme::tr_card_active()
                     } else {
-                        theme::TR_PANEL
+                        theme::tr_panel()
                     }))
                     .border_1()
                     .border_color(rgb(if active {
-                        0x3a4652
+                        theme::border_strong()
                     } else {
-                        theme::TR_PANEL
+                        theme::tr_panel()
                     }))
                     .text_xs()
                     .font_weight(if active {
@@ -1023,11 +1569,11 @@ impl Shell {
                         FontWeight::NORMAL
                     })
                     .text_color(rgb(if active {
-                        theme::TR_TEXT
+                        theme::tr_text()
                     } else {
-                        theme::TR_MUTED
+                        theme::tr_muted()
                     }))
-                    .hover(|style| style.bg(rgb(theme::TR_CARD)))
+                    .hover(|style| style.bg(rgb(theme::tr_card())))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.select_diff_mode(mode);
@@ -1046,15 +1592,15 @@ impl Shell {
                 .rounded_sm()
                 .cursor_pointer()
                 .bg(rgb(if combined_active {
-                    theme::AMBER_SOFT
+                    theme::amber_soft()
                 } else {
-                    theme::TR_PANEL
+                    theme::tr_panel()
                 }))
                 .border_1()
                 .border_color(rgb(if combined_active {
-                    theme::AMBER_BORDER
+                    theme::amber_border()
                 } else {
-                    0x3a4652
+                    theme::border_strong()
                 }))
                 .text_xs()
                 .font_weight(if combined_active {
@@ -1063,11 +1609,11 @@ impl Shell {
                     FontWeight::NORMAL
                 })
                 .text_color(rgb(if combined_active {
-                    theme::AMBER
+                    theme::amber()
                 } else {
-                    theme::TR_MUTED
+                    theme::tr_muted()
                 }))
-                .hover(|style| style.bg(rgb(theme::TR_CARD)))
+                .hover(|style| style.bg(rgb(theme::tr_card())))
                 .child("⟐ Combined")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.toggle_combined_diff();
@@ -1092,7 +1638,7 @@ impl Shell {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_xs()
-                .text_color(rgb(theme::TR_MUTED))
+                .text_color(rgb(theme::tr_muted()))
                 .child(format!("{scope_label} · read-only")),
         );
 
@@ -1116,12 +1662,12 @@ impl Shell {
             .px_3()
             .py_2()
             .border_1()
-            .border_color(rgb(theme::TR_BORDER))
+            .border_color(rgb(theme::tr_border()))
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TR_TEXT))
+                    .text_color(rgb(theme::tr_text()))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(truncate(&title, 96)),
@@ -1135,7 +1681,7 @@ impl Shell {
                     .text_xs()
                     .child(
                         div()
-                            .text_color(rgb(theme::TR_MUTED))
+                            .text_color(rgb(theme::tr_muted()))
                             .child(if file_count == 1 {
                                 "1 File Changed".to_string()
                             } else {
@@ -1145,13 +1691,13 @@ impl Shell {
                     .child(
                         div()
                             .font_family(mono_font())
-                            .text_color(rgb(ACCENT_GREEN))
+                            .text_color(rgb(theme::accent_green()))
                             .child(format!("+{total_add}")),
                     )
                     .child(
                         div()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::RED))
+                            .text_color(rgb(theme::red()))
                             .child(format!("-{total_del}")),
                     )
                     .when(total_add + total_del > 0, |el| {
@@ -1161,8 +1707,8 @@ impl Shell {
                                 .flex_none()
                                 .child(crate::shell::stacked_ratio_bar(
                                     &[
-                                        (total_add as f32, ACCENT_GREEN),
-                                        (total_del as f32, theme::RED),
+                                        (total_add as f32, theme::accent_green()),
+                                        (total_del as f32, theme::red()),
                                     ],
                                     5.0,
                                 )),
@@ -1222,9 +1768,9 @@ impl Shell {
             .items_center()
             .justify_between()
             .px_3()
-            .bg(rgb(theme::BG_DEEP))
+            .bg(rgb(theme::bg_deep()))
             .border_1()
-            .border_color(rgb(theme::TR_BORDER))
+            .border_color(rgb(theme::tr_border()))
             .child(
                 div()
                     .flex()
@@ -1234,14 +1780,14 @@ impl Shell {
                     .text_xs()
                     .child(
                         div()
-                            .text_color(rgb(ACCENT_GREEN))
+                            .text_color(rgb(theme::accent_green()))
                             .child("▣"),
                     )
                     .child(
                         div()
                             .font_family(mono_font())
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xe8eef4))
+                            .text_color(rgb(theme::tr_text()))
                             .child(truncate(&file_path, 42)),
                     ),
             )
@@ -1255,17 +1801,17 @@ impl Shell {
                     .font_family(mono_font())
                     .child(
                         div()
-                            .text_color(rgb(ACCENT_GREEN))
+                            .text_color(rgb(theme::accent_green()))
                             .child(format!("+{additions}")),
                     )
                     .child(
                         div()
-                            .text_color(rgb(theme::RED))
+                            .text_color(rgb(theme::red()))
                             .child(format!("-{deletions}")),
                     )
                     .child(
                         div()
-                            .text_color(rgb(theme::TR_MUTED))
+                            .text_color(rgb(theme::tr_muted()))
                             .child("⧉"),
                     ),
             );
@@ -1282,7 +1828,7 @@ impl Shell {
                 div()
                     .p_4()
                     .text_xs()
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child(if showing_combined || tool_view.is_some() {
                         "No diff content recorded for this selection."
                     } else if current.is_some() {
@@ -1296,24 +1842,24 @@ impl Shell {
             diff_list = diff_list.child(match row.kind {
                 DiffKind::Changed => {
                     let old_bg = if row.old_no.is_some() {
-                        theme::RED_SOFT
+                        theme::red_soft()
                     } else {
-                        0x12161a
+                        theme::tr_panel()
                     };
                     let new_bg = if row.new_no.is_some() {
-                        theme::GREEN_SOFT
+                        theme::green_soft()
                     } else {
-                        0x12161a
+                        theme::tr_panel()
                     };
                     let old_fg = if row.old_no.is_some() {
-                        0xffd0d0
+                        theme::red()
                     } else {
-                        theme::TEXT_DIM
+                        theme::text_dim()
                     };
                     let new_fg = if row.new_no.is_some() {
-                        0xc9f7e1
+                        theme::green()
                     } else {
-                        theme::TEXT_DIM
+                        theme::text_dim()
                     };
                     div()
                         .flex()
@@ -1336,18 +1882,18 @@ impl Shell {
                     .flex()
                     .flex_row()
                     .w_full()
-                    .bg(rgb(0x111518))
+                    .bg(rgb(theme::tr_bg()))
                     .child(diff_cell(
                         row.old_no,
                         &row.old_text,
-                        0x111518,
-                        theme::TR_TEXT,
+                        theme::tr_bg(),
+                        theme::tr_text(),
                     ))
                     .child(diff_cell(
                         row.new_no,
                         &row.new_text,
-                        0x111518,
-                        theme::TR_TEXT,
+                        theme::tr_bg(),
+                        theme::tr_text(),
                     )),
             });
         }
@@ -1359,7 +1905,7 @@ impl Shell {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .bg(rgb(0x0c1014))
+            .bg(rgb(theme::bg_code()))
             .font_family(mono_font());
 
         if effective_mode == 2 {
@@ -1376,7 +1922,7 @@ impl Shell {
                         div()
                             .p_4()
                             .text_xs()
-                            .text_color(rgb(theme::TR_MUTED))
+                            .text_color(rgb(theme::tr_muted()))
                             .child("Source preview is unavailable for this file."),
                     );
                 }
@@ -1396,13 +1942,13 @@ impl Shell {
                     continue;
                 }
                 let (bg, fg) = if line.starts_with('+') {
-                    (theme::GREEN_SOFT, 0xc9f7e1)
+                    (theme::green_soft(), theme::green())
                 } else if line.starts_with('-') {
-                    (theme::RED_SOFT, 0xffd0d0)
+                    (theme::red_soft(), theme::red())
                 } else if line.starts_with("@@") {
-                    (0x14283b, 0x8fc4ff)
+                    (theme::blue_soft(), theme::blue())
                 } else {
-                    (0x0c1014, theme::TR_TEXT)
+                    (theme::bg_code(), theme::tr_text())
                 };
                 unified = unified.child(
                     div()
@@ -1429,7 +1975,7 @@ impl Shell {
                     div()
                         .p_4()
                         .text_xs()
-                        .text_color(rgb(theme::TR_MUTED))
+                        .text_color(rgb(theme::tr_muted()))
                         .child(if showing_combined || tool_view.is_some() {
                             "No diff content recorded for this selection."
                         } else if current.is_some() {
@@ -1453,7 +1999,7 @@ impl Shell {
             .flex_none()
             .overflow_y_scroll()
             .border_1()
-            .border_color(rgb(theme::TR_BORDER));
+            .border_color(rgb(theme::tr_border()));
 
         if review_files.is_empty() {
             let (status_fg, _, _) = status_colors(&self.model.session_status);
@@ -1465,9 +2011,9 @@ impl Shell {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .bg(rgb(theme::TR_CARD))
+                    .bg(rgb(theme::tr_card()))
                     .border_1()
-                    .border_color(rgb(theme::TR_BORDER))
+                    .border_color(rgb(theme::tr_border()))
                     .child(
                         div()
                             .flex()
@@ -1475,11 +2021,11 @@ impl Shell {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .child(div().text_color(rgb(theme::TR_MUTED)).child("◈"))
+                            .child(div().text_color(rgb(theme::tr_muted())).child("◈"))
                             .child(
                                 div()
                                     .font_family(mono_font())
-                                    .text_color(rgb(0xb9c4cf))
+                                    .text_color(rgb(theme::tr_muted()))
                                     .child("No changed files"),
                             ),
                     )
@@ -1504,7 +2050,7 @@ impl Shell {
                     .justify_between()
                     .px_3()
                     .border_1()
-                    .border_color(rgb(theme::TR_BORDER))
+                    .border_color(rgb(theme::tr_border()))
                     .cursor_pointer()
                     .child(
                         div()
@@ -1515,7 +2061,7 @@ impl Shell {
                             .text_xs()
                             .child(
                                 div()
-                                    .text_color(rgb(theme::TR_MUTED))
+                                    .text_color(rgb(theme::tr_muted()))
                                     .child(if active { "▣" } else { "◈" }),
                             )
                             .child(
@@ -1527,9 +2073,9 @@ impl Shell {
                                         FontWeight::NORMAL
                                     })
                                     .text_color(rgb(if active {
-                                        0xf2f6fa
+                                        theme::tr_text()
                                     } else {
-                                        0xb9c4cf
+                                        theme::tr_muted()
                                     }))
                                     .child(truncate(&file.path, 40)),
                             ),
@@ -1544,28 +2090,28 @@ impl Shell {
                             .text_xs()
                             .child(
                                 div()
-                                    .text_color(rgb(ACCENT_GREEN))
+                                    .text_color(rgb(theme::accent_green()))
                                     .child(format!("+{}", file.additions)),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(theme::RED))
+                                    .text_color(rgb(theme::red()))
                                     .child(format!("-{}", file.deletions)),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(theme::TR_MUTED))
+                                    .text_color(rgb(theme::tr_muted()))
                                     .child("⧉"),
                             ),
                     );
                 if active {
                     row = row
-                        .bg(rgb(theme::TR_CARD_ACTIVE))
-                        .border_color(rgb(0x36414c));
+                        .bg(rgb(theme::tr_card_active()))
+                        .border_color(rgb(theme::border_strong()));
                 } else {
                     row = row
-                        .bg(rgb(theme::TR_CARD))
-                        .hover(|style| style.bg(rgb(0x232a32)));
+                        .bg(rgb(theme::tr_card()))
+                        .hover(|style| style.bg(rgb(theme::tr_card_active())));
                 }
                 file_rows = file_rows.child(row.on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
@@ -1582,9 +2128,9 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(rgb(theme::TR_PANEL))
+            .bg(rgb(theme::tr_panel()))
             .border_1()
-            .border_color(rgb(theme::TR_BORDER))
+            .border_color(rgb(theme::tr_border()))
             .rounded_lg()
             .overflow_hidden()
             .child(tabs)
@@ -1615,7 +2161,7 @@ fn diff_cell(
             .flex_none()
             .pr_1()
             .text_right()
-            .text_color(rgb(0x56636f))
+            .text_color(rgb(theme::text_dim()))
             .child(number.map(|n| n.to_string()).unwrap_or_default()),
     );
     cell = cell.child(
@@ -1772,7 +2318,7 @@ fn render_markdown_detail(text: &str) -> Div {
             container = container.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child("…"),
             );
             break;
@@ -1809,7 +2355,7 @@ fn render_markdown_detail(text: &str) -> Div {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TR_TEXT))
+                    .text_color(rgb(theme::tr_text()))
                     .child(heading.to_string()),
             );
         } else if let Some(bullet) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
@@ -1820,8 +2366,8 @@ fn render_markdown_detail(text: &str) -> Div {
                     .gap_1()
                     .text_xs()
                     .line_height(px(16.))
-                    .text_color(rgb(theme::TR_MUTED))
-                    .child(div().flex_none().text_color(rgb(theme::PURPLE)).child("•"))
+                    .text_color(rgb(theme::tr_muted()))
+                    .child(div().flex_none().text_color(rgb(theme::purple())).child("•"))
                     .child(div().flex_1().min_w_0().child(bullet.to_string())),
             );
         } else {
@@ -1829,7 +2375,7 @@ fn render_markdown_detail(text: &str) -> Div {
                 div()
                     .text_xs()
                     .line_height(px(17.))
-                    .text_color(rgb(theme::TR_MUTED))
+                    .text_color(rgb(theme::tr_muted()))
                     .child(truncate(line, 240)),
             );
         }
@@ -1848,16 +2394,16 @@ fn render_code_card(lang: &str, lines: &[String]) -> Div {
         .gap(px(1.))
         .p_2()
         .rounded_sm()
-        .bg(rgb(theme::BG_CODE))
+        .bg(rgb(theme::bg_code()))
         .border_1()
-        .border_color(rgb(theme::TR_BORDER))
+        .border_color(rgb(theme::tr_border()))
         .overflow_hidden();
     if !lang.is_empty() {
         card = card.child(
             div()
                 .text_size(px(9.))
                 .font_family(mono_font())
-                .text_color(rgb(theme::BLUE))
+                .text_color(rgb(theme::blue()))
                 .child(lang.to_string()),
         );
     }

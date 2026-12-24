@@ -51,9 +51,11 @@ What to look at in the UI:
 - **Command Center** – Agent Alpha (source/diff preview + graph + terminal),
   Agent Beta (tool results log), Agent Gamma (query + suggested diff + task
   log), Agent Zeta (queued tasks), and a clickable project file rail.
-- **Intelligence** – Analyze / Reset, Graph/Treemap/Matrix/Tree views,
-  Folder/Language/Churn color modes, per-file blast radius, signals,
-  connections and function complexity.
+- **Intelligence** – Analyze / Reset, Graph/Treemap/Matrix/Tree views plus an
+  interactive **Symbol Graph** tab, Folder/Language/Churn color modes,
+  per-file blast radius, signals, connections and function complexity; live
+  incremental index refresh (status-bar chip / `Live: on|off`
+  toolbar toggle).
 - **Task Review** – persisted tasks, per-task checklist and changed-file
   pills, DiffView / Unified / Source modes and clickable file list. Clicking a
   write-tool row in the checklist opens that write's own diff; the
@@ -62,27 +64,39 @@ What to look at in the UI:
   (pass/fail, files, tools, model calls, tokens, duration, guardrails) and
   history compaction notes.
 - **IDE** (`Ctrl+5`) – activity bar with Explorer, workspace Search & Replace,
-  Problems (diagnostics + quick fixes), Extensions manager, SDK & Toolchains
-  and Agent Context panels; tabbed editor with syntax highlighting, live
-  diagnostics, completions and an agent context bar; a real PTY terminal
-  (spawn, tabs, clear, copy, kill) and status bar. Switching between the IDE
-  and the generative surfaces preserves and pre-populates context through the
-  shared handoff snapshot (`.anuket/context.json`); pass `--ide-context` to
-  inject that snapshot into an agent prompt and use `--prompt` without
-  `--ide-context` for a fresh task.
-- **Git Studio** (`Ctrl+6`) – Changes/staging with diffs, commit composer,
-  History with commit graph and detail diffs, Branches (checkout, create,
-  delete, merge), Stashes, Tags, a commit tree browser and GitHub Actions
+  Problems (diagnostics + quick fixes), Extensions manager (including on-disk
+  manifest validation), MCP servers panel, SDK & Toolchains and Agent Context
+  panels; tabbed editor with syntax highlighting, live diagnostics,
+  completions, in-file find/replace, multi-cursor, split panes, breadcrumbs
+  and LSP actions (references, rename, document/workspace symbols, signature
+  help, format); DAP debugger with watch expressions and evaluate console; a
+  real PTY terminal (spawn, tabs, clear, copy, kill) and status bar. Switching
+  between the IDE and the generative surfaces preserves and pre-populates
+  context through the shared handoff snapshot (`.anuket/context.json`); pass
+  `--ide-context` to inject that snapshot into an agent prompt and use
+  `--prompt` without `--ide-context` for a fresh task.
+- **Git Studio** (`Ctrl+6`) – Changes with hunk/line staging and diffs, commit
+  composer (amend/squash), History with a canvas commit graph, clickable
+  parents, search and merges-only filter, Branches (checkout, create, delete,
+  merge/rebase/cherry-pick/revert, conflict resolution), Stashes with diffs,
+  Tags, pull requests (`gh`), a commit tree browser and GitHub Actions
   workflow runs/logs/trigger via the local `gh` CLI when available.
 - **API Client** (`Ctrl+7`) – collections and requests, method/URL bar,
   query params, headers, body modes, environments with variables, request
   history, live response viewer and cURL export. The workspace persists to
   `.anuket/api/workspace.json`.
+- **Orchestrator** (`Ctrl+8`) – task board editing `.anuket/tasks.toml`,
+  worktree-isolated parallel runs, per-task status/logs and cancel/reload.
+- **Tests** (`Ctrl+9`) – discovered test tree per framework, per-case
+  pass/fail results, raw output console and run-all/cancel/refresh.
+- **Health** (`Ctrl+0`) – aggregated workspace health score, category checks
+  and a prioritised attention queue with jump actions (`R`/`F5` refresh).
 - **Command palette** – `Ctrl+Shift+P`, `F1` or the top-bar `Palette` button
   opens a unified, dynamically filterable palette over editor commands, open
   tabs, workspace files, surfaces, Git Studio actions (tabs, staging, commit,
-  branches, stashes, workflow runs, recent commits), API Client requests and
-  environments, extensions, detected SDK toolchains and notification filters.
+  branches, stashes, workflow runs, PRs, recent commits), API Client requests
+  and environments, extensions, MCP servers, detected SDK toolchains, themes,
+  checkpoints, index refresh and notification filters.
   It ranks fuzzy subsequence matches with recents boosted; `↑`/`↓` and
   `PageUp`/`PageDown` navigate, `Enter` runs, `Esc` closes, `Ctrl+V` pastes
   and `Ctrl+U` clears the query.
@@ -95,15 +109,22 @@ What to look at in the UI:
   two clearly separate sections: **BYOK / local providers** and
   **Subscriptions (account-tied CLIs)** with risk level, risk notice, stored
   acknowledgement status and mode.
-- `Ctrl+1..7` switches surfaces (1 Development, 2 Command Center,
-  3 Intelligence, 4 Task Review, 5 IDE, 6 Git Studio, 7 API Client),
-  `Ctrl+Shift+P` / `F1` opens the command palette, `Ctrl+B` toggles the
-  activity panel, `Ctrl+M` toggles the Models panel, `Ctrl+Tab` /
-  `Ctrl+Shift+Tab` cycle surfaces. Inside the IDE: `Ctrl+S` save,
-  `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` undo/redo, `Ctrl+Space`
-  completions, `Ctrl+\`` terminal, `Ctrl+Shift+I` external check, and
-  `Ctrl+Shift+E/F/M/X/K/H` focus Explorer/Search/Problems/Extensions/SDK/
-  Agent Context.
+- `Ctrl+1..9` and `Ctrl+0` switch surfaces (1 Development, 2 Command Center,
+  3 Intelligence, 4 Task Review, 5 IDE, 6 Git Studio, 7 API Client,
+  8 Orchestrator, 9 Tests, 0 Health), `Ctrl+Shift+P` / `F1` opens the command
+  palette, `Ctrl+P` quick-opens files, `Ctrl+B` toggles the activity panel,
+  `Ctrl+M` toggles the Models panel, `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle
+  surfaces. Inside the IDE: `Ctrl+S` save, `Ctrl+Z` / `Ctrl+Y` /
+  `Ctrl+Shift+Z` undo/redo, `Ctrl+Space` completions, `Ctrl+F` / `Ctrl+H`
+  find/replace (`F3` / `Shift+F3`), `Ctrl+D` next occurrence,
+  `Ctrl+Alt+Up/Down` add cursor, `Ctrl+\` split editor, `Ctrl+Alt+Left/Right`
+  move tab, `Ctrl+K` inline composer, `F2` rename, `Shift+F12` references,
+  `Ctrl+Shift+O` document symbols, `Ctrl+T` workspace symbols,
+  `Ctrl+Shift+Space` signature help, `Ctrl+Alt+Shift+F` format,
+  `Ctrl+\`` terminal, `Ctrl+Shift+I` external check, and
+  `Ctrl+Shift+E/F/M/X/L/K/H` focus Explorer/Search/Problems/Extensions/MCP/
+  SDK/Agent Context. `Ctrl+=`/`Ctrl+-`/`Ctrl+Shift+0` zoom, `Ctrl+Alt+T`
+  cycles themes and `Ctrl+Alt+F` toggles focus rings.
 
 ### 2. Stop at the approval gate, then recover the session
 

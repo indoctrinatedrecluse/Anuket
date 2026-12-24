@@ -1,10 +1,13 @@
 //! Git Studio surface renderer (Changes, History + graph, Branches, Stashes,
 //! Tags, Tree and GitHub Actions workflows).
 
-use anuket_git::{BranchInfo, FileStatus, StatusEntry, TreeEntry};
+use anuket_git::{
+    BranchInfo, ConflictChoice, FileStatus, GitService, GraphRow, StatusEntry, TreeEntry,
+    filter_graph, graph_is_truncated, graph_lane_count, merge_count, parse_file_diff,
+};
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, ScrollHandle, Stateful,
-    Styled, div, prelude::*, px, rgb,
+    ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, PathBuilder,
+    ScrollHandle, Stateful, Styled, canvas, div, point, prelude::*, px, rgb, rgba,
 };
 
 use crate::Surface;
@@ -17,10 +20,10 @@ use crate::theme;
 
 fn status_color(status: FileStatus) -> u32 {
     match status {
-        FileStatus::Modified | FileStatus::TypeChanged => theme::AMBER,
-        FileStatus::Added | FileStatus::Untracked | FileStatus::Copied => theme::GREEN,
-        FileStatus::Deleted | FileStatus::Conflicted => theme::RED,
-        FileStatus::Renamed => theme::BLUE,
+        FileStatus::Modified | FileStatus::TypeChanged => theme::amber(),
+        FileStatus::Added | FileStatus::Untracked | FileStatus::Copied => theme::green(),
+        FileStatus::Deleted | FileStatus::Conflicted => theme::red(),
+        FileStatus::Renamed => theme::blue(),
     }
 }
 
@@ -28,16 +31,16 @@ fn entry_glyph(entry: &StatusEntry, mode: u8) -> (String, u32) {
     match mode {
         0 => match entry.index {
             Some(status) => (status.glyph().to_string(), status_color(status)),
-            None => (" ".to_string(), theme::TEXT_DIM),
+            None => (" ".to_string(), theme::text_dim()),
         },
-        2 => ("!".to_string(), theme::RED),
+        2 => ("!".to_string(), theme::red()),
         _ => {
             if entry.untracked {
-                ("?".to_string(), theme::GREEN)
+                ("?".to_string(), theme::green())
             } else {
                 match entry.worktree {
                     Some(status) => (status.glyph().to_string(), status_color(status)),
-                    None => (" ".to_string(), theme::TEXT_DIM),
+                    None => (" ".to_string(), theme::text_dim()),
                 }
             }
         }
@@ -45,62 +48,186 @@ fn entry_glyph(entry: &StatusEntry, mode: u8) -> (String, u32) {
 }
 
 fn lane_color(lane: usize) -> u32 {
-    const COLORS: [u32; 6] = [
-        theme::PURPLE,
-        theme::CYAN,
-        theme::ORANGE,
-        theme::GREEN,
-        theme::BLUE,
-        theme::AMBER,
-    ];
-    COLORS[lane % COLORS.len()]
+    // Palette-driven lanes so the commit graph tracks the active theme.
+    match lane % 6 {
+        0 => theme::purple(),
+        1 => theme::cyan(),
+        2 => theme::orange(),
+        3 => theme::green(),
+        4 => theme::blue(),
+        _ => theme::amber(),
+    }
+}
+
+const HISTORY_LANE_W: f32 = 12.0;
+const HISTORY_ROW_H: f32 = 40.0;
+const HISTORY_MAX_LANES: usize = 10;
+
+/// Canvas-rendered commit-graph cell for one history row: vertical rails for
+/// continuing lanes, the commit node and its diagonal merge/branch edges.
+fn history_graph_cell(
+    row: &GraphRow,
+    prev_lanes: &[Option<String>],
+    lanes_shown: usize,
+    selected: bool,
+) -> Div {
+    let lanes_shown = lanes_shown.max(1);
+    let node_lane = row.lane.min(lanes_shown - 1);
+    let top: Vec<bool> = (0..lanes_shown)
+        .map(|lane| prev_lanes.get(lane).map(Option::is_some).unwrap_or(false))
+        .collect();
+    let bottom: Vec<bool> = (0..lanes_shown)
+        .map(|lane| row.lanes.get(lane).map(Option::is_some).unwrap_or(false))
+        .collect();
+    let edges: Vec<(usize, usize)> = row
+        .edges
+        .iter()
+        .map(|edge| {
+            (
+                edge.from_lane.min(lanes_shown - 1),
+                edge.to_lane.min(lanes_shown - 1),
+            )
+        })
+        .collect();
+    let width = lanes_shown as f32 * HISTORY_LANE_W;
+    let height = HISTORY_ROW_H;
+    let paint_node = node_lane;
+    let paint_top = top;
+    let paint_bottom = bottom;
+    let paint_edges = edges;
+    let layer = canvas(
+        move |_bounds, _window, _cx| (paint_node, paint_top, paint_bottom, paint_edges),
+        move |bounds, (node_lane, top, bottom, edges), window, _cx| {
+            let ox = bounds.origin.x;
+            let oy = bounds.origin.y;
+            let mid_y = oy + px(height / 2.0);
+            let bottom_y = oy + px(height);
+            let lane_x = |lane: usize| {
+                ox + px(lane as f32 * HISTORY_LANE_W + HISTORY_LANE_W / 2.0)
+            };
+            let mut stroke = |from: (gpui::Pixels, gpui::Pixels),
+                              to: (gpui::Pixels, gpui::Pixels),
+                              color: u32,
+                              alpha: u32,
+                              width: f32| {
+                let mut builder = PathBuilder::stroke(px(width));
+                builder.move_to(point(from.0, from.1));
+                builder.line_to(point(to.0, to.1));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, rgba((color << 8) | (alpha & 0xff)));
+                }
+            };
+            // Rails for lanes that continue past this row untouched.
+            for lane in 0..top.len() {
+                if lane == node_lane {
+                    continue;
+                }
+                let x = lane_x(lane);
+                if top[lane] && bottom[lane] {
+                    stroke((x, oy), (x, bottom_y), lane_color(lane), 0xcc, 1.5);
+                } else if top[lane] {
+                    stroke((x, oy), (x, mid_y), lane_color(lane), 0xcc, 1.5);
+                } else if bottom[lane] && !edges.iter().any(|(_, to)| *to == lane) {
+                    stroke((x, mid_y), (x, bottom_y), lane_color(lane), 0xcc, 1.5);
+                }
+            }
+            let node_x = lane_x(node_lane);
+            if top[node_lane] {
+                stroke(
+                    (node_x, oy),
+                    (node_x, mid_y),
+                    lane_color(node_lane),
+                    0xdd,
+                    1.5,
+                );
+            }
+            // Outgoing parent edges from the node to the lanes below.
+            for (from, to) in edges {
+                stroke(
+                    (lane_x(from), mid_y),
+                    (lane_x(to), bottom_y),
+                    lane_color(to),
+                    0xff,
+                    2.0,
+                );
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .w(px(width))
+    .h(px(height));
+    let node_x = node_lane as f32 * HISTORY_LANE_W + HISTORY_LANE_W / 2.0;
+    div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(height))
+        .child(layer)
+        .child(
+            div()
+                .absolute()
+                .left(px(node_x - 4.5))
+                .top(px(height / 2.0 - 4.5))
+                .w(px(9.))
+                .h(px(9.))
+                .rounded_full()
+                .bg(rgb(lane_color(node_lane)))
+                .border_1()
+                .border_color(rgb(if selected {
+                    theme::text()
+                } else {
+                    theme::bg_panel()
+                })),
+        )
 }
 
 fn diff_line_color(line: &str) -> u32 {
     if line.starts_with("+++") || line.starts_with("---") {
-        theme::TEXT_MUTED
+        theme::text_muted()
     } else if line.starts_with('+') {
-        theme::GREEN
+        theme::green()
     } else if line.starts_with('-') {
-        theme::RED
+        theme::red()
     } else if line.starts_with("@@") {
-        theme::CYAN
+        theme::cyan()
     } else if line.starts_with("diff ")
         || line.starts_with("index ")
         || line.starts_with("commit ")
         || line.starts_with("Author:")
         || line.starts_with("Date:")
     {
-        theme::TEXT_DIM
+        theme::text_dim()
     } else {
-        theme::TEXT_SOFT
+        theme::text_soft()
     }
 }
 
 fn conclusion_colors(state: &str) -> (u32, u32, u32) {
     let lower = state.to_ascii_lowercase();
     if lower.contains("success") || lower == "completed" {
-        (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER)
+        (theme::green(), theme::green_soft(), theme::green_border())
     } else if lower.contains("fail") || lower.contains("cancel") || lower.contains("timed") {
-        (theme::RED, theme::RED_SOFT, theme::RED_BORDER)
+        (theme::red(), theme::red_soft(), theme::red_border())
     } else if lower.contains("progress") || lower.contains("running") {
-        (theme::BLUE, theme::BLUE_SOFT, theme::BORDER_STRONG)
+        (theme::blue(), theme::blue_soft(), theme::border_strong())
     } else if lower.contains("queued") || lower.contains("pending") || lower.contains("wait") {
-        (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+        (theme::amber(), theme::amber_soft(), theme::amber_border())
     } else {
-        (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER)
+        (theme::text_muted(), theme::bg_card(), theme::border())
     }
 }
 
 fn ref_colors(reference: &str) -> (u32, u32, u32) {
     if reference.contains("HEAD") {
-        (0xd9d0ff, theme::PURPLE_SOFT, theme::PURPLE_BORDER)
+        (theme::purple_text(), theme::purple_soft(), theme::purple_border())
     } else if reference.starts_with("tag:") {
-        (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+        (theme::amber(), theme::amber_soft(), theme::amber_border())
     } else if reference.contains('/') {
-        (theme::CYAN, theme::BG_CARD, theme::BORDER_STRONG)
+        (theme::cyan(), theme::bg_card(), theme::border_strong())
     } else {
-        (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER)
+        (theme::green(), theme::green_soft(), theme::green_border())
     }
 }
 
@@ -126,7 +253,7 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(theme::BG_DEEP));
+            .bg(rgb(theme::bg_deep()));
         if !self.git.ready {
             return root.child(
                 div()
@@ -135,7 +262,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Loading Git Studio…"),
             );
         }
@@ -164,6 +291,7 @@ impl Shell {
             GitTab::Tags => self.git_tags_view(cx),
             GitTab::Tree => self.git_tree_view(cx),
             GitTab::Workflows => self.git_workflows_view(cx),
+            GitTab::Pulls => self.git_pulls_view(cx),
         };
         root.child(self.git_header(cx))
             .child(self.git_tab_bar(cx))
@@ -193,27 +321,27 @@ impl Shell {
             .p_6()
             .w(px(520.))
             .rounded_md()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER_STRONG))
+            .border_color(rgb(theme::border_strong()))
             .child(
                 div()
                     .text_2xl()
-                    .text_color(rgb(theme::ORANGE))
+                    .text_color(rgb(theme::orange()))
                     .child("⑂"),
             )
             .child(
                 div()
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(title.to_string()),
             )
             .child(
                 div()
                     .text_xs()
                     .line_height(px(18.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(message.to_string()),
             );
         let mut actions = div().flex().flex_row().items_center().gap_2();
@@ -258,11 +386,11 @@ impl Shell {
             });
         let conflicted_count = status.entries.iter().filter(|e| e.conflicted).count();
         let status_color = if conflicted_count > 0 {
-            theme::RED
+            theme::red()
         } else if !status.entries.is_empty() {
-            theme::AMBER
+            theme::amber()
         } else {
-            theme::GREEN
+            theme::green()
         };
         let mut info = div()
             .flex()
@@ -282,12 +410,12 @@ impl Shell {
                     .px_2()
                     .py(px(3.))
                     .rounded_sm()
-                    .bg(rgb(theme::ORANGE_SOFT))
+                    .bg(rgb(theme::orange_soft()))
                     .border_1()
-                    .border_color(rgb(0x7a4d1a))
+                    .border_color(rgb(theme::amber_border()))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::ORANGE))
+                    .text_color(rgb(theme::orange()))
                     .child(crate::shell::beacon(status_color, 5.))
                     .child(truncate(&branch, 34)),
             );
@@ -298,7 +426,7 @@ impl Shell {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(truncate(upstream, 30)),
             );
         }
@@ -306,14 +434,14 @@ impl Shell {
             info = info.child(crate::shell::hud_stat_chip(
                 "ahead",
                 format!("↑{}", status.ahead),
-                theme::GREEN,
+                theme::green(),
             ));
         }
         if status.behind > 0 {
             info = info.child(crate::shell::hud_stat_chip(
                 "behind",
                 format!("↓{}", status.behind),
-                theme::AMBER,
+                theme::amber(),
             ));
         }
         if let Some(operation) = &status.operation {
@@ -323,12 +451,12 @@ impl Shell {
                     .px_2()
                     .py(px(2.))
                     .rounded_sm()
-                    .bg(rgb(theme::AMBER_SOFT))
+                    .bg(rgb(theme::amber_soft()))
                     .border_1()
-                    .border_color(rgb(theme::AMBER_BORDER))
+                    .border_color(rgb(theme::amber_border()))
                     .text_size(px(9.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::AMBER))
+                    .text_color(rgb(theme::amber()))
                     .child(format!("⟳ {operation}")),
             );
         }
@@ -338,16 +466,63 @@ impl Shell {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(status.summary()),
         );
         let mut right = div().flex().flex_row().flex_none().items_center().gap_2();
+        if status.operation.is_some() {
+            right = right
+                .child(
+                    button("git-operation-abort", "Abort", BtnTone::Danger).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git_abort_operation(cx);
+                        }),
+                    ),
+                )
+                .child(
+                    button("git-operation-continue", "Continue", BtnTone::Primary).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git_continue_operation(cx);
+                        }),
+                    ),
+                );
+        }
+        right = right
+            .child(
+                button("git-fetch", "Fetch", BtnTone::Ghost).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.git_sync("fetch", cx);
+                    },
+                )),
+            )
+            .child(
+                button("git-pull", "Pull", BtnTone::Ghost).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.git_sync("pull", cx);
+                    },
+                )),
+            )
+            .child(
+                button("git-push", "Push", BtnTone::Soft).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.git_sync("push", cx);
+                    },
+                )),
+            );
+        if let Some(job) = &self.git.job_status {
+            right = right.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::blue()))
+                    .child(truncate(job, 28)),
+            );
+        }
         if let Some(flash) = &self.git.flash {
             let is_error = flash.contains("failed") || flash.contains("Could not") || flash.contains("first");
             right = right.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(if is_error { theme::RED } else { theme::TEXT_MUTED }))
+                    .text_color(rgb(if is_error { theme::red() } else { theme::text_muted() }))
                     .child(truncate(flash, 52)),
             );
         }
@@ -367,9 +542,9 @@ impl Shell {
             .justify_between()
             .gap_3()
             .px_3()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -385,8 +560,8 @@ impl Shell {
                             .gap_1()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
-                            .child(div().text_color(rgb(theme::ORANGE)).child("⑂"))
+                            .text_color(rgb(theme::text()))
+                            .child(div().text_color(rgb(theme::orange())).child("⑂"))
                             .child("Git Studio"),
                     )
                     .child(info),
@@ -415,6 +590,7 @@ impl Shell {
                 GitTab::Tags => self.git.tags.len(),
                 GitTab::Tree => self.git.tree_files.len(),
                 GitTab::Workflows => self.git.workflows.len(),
+                GitTab::Pulls => self.git.prs.len(),
             };
             let mut item = div()
                 .id(format!("git-tab-{}", tab.slug()))
@@ -436,23 +612,23 @@ impl Shell {
                 .child(
                     div()
                         .text_color(rgb(if active {
-                            theme::ORANGE
+                            theme::orange()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(tab.glyph()),
                 )
                 .child(tab.label().to_string());
             if active {
                 item = item
-                    .bg(rgb(theme::BG_CARD))
-                    .text_color(rgb(theme::TEXT))
+                    .bg(rgb(theme::bg_card()))
+                    .text_color(rgb(theme::text()))
                     .border_1()
-                    .border_color(rgb(0x7a4d1a));
+                    .border_color(rgb(theme::amber_border()));
             } else {
                 item = item
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)));
+                    .text_color(rgb(theme::text_muted()))
+                    .hover(|style| style.bg(rgb(theme::bg_card())).text_color(rgb(theme::text())));
             }
             if count > 0 {
                 item = item.child(
@@ -460,16 +636,16 @@ impl Shell {
                         .px_1()
                         .rounded_sm()
                         .bg(rgb(if active {
-                            theme::ORANGE_SOFT
+                            theme::orange_soft()
                         } else {
-                            theme::BG_CARD
+                            theme::bg_card()
                         }))
                         .text_size(px(9.))
                         .font_family(mono_font())
                         .text_color(rgb(if active {
-                            theme::ORANGE
+                            theme::orange()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(count.to_string()),
                 );
@@ -501,9 +677,9 @@ impl Shell {
                     .flex_none()
                     .child(crate::shell::stacked_ratio_bar(
                         &[
-                            (staged_n, theme::GREEN),
-                            (unstaged_n, theme::AMBER),
-                            (conflict_n, theme::RED),
+                            (staged_n, theme::green()),
+                            (unstaged_n, theme::amber()),
+                            (conflict_n, theme::red()),
                         ],
                         5.0,
                     )),
@@ -519,7 +695,7 @@ impl Shell {
             }
             telemetry = telemetry.child(crate::shell::telemetry_sparkline(
                 &buckets,
-                theme::ORANGE,
+                theme::orange(),
                 14.0,
             ));
         }
@@ -535,9 +711,9 @@ impl Shell {
             .flex_none()
             .min_w_0()
             .overflow_hidden()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(bar)
             .child(telemetry)
     }
@@ -557,6 +733,7 @@ impl Shell {
             .collect();
         let message_focused = self.git.focus == GitFocus::Message;
         let stage_all = self.git.stage_all;
+        let amend = self.git.amend;
         let composer = div()
             .flex()
             .flex_col()
@@ -564,7 +741,7 @@ impl Shell {
             .p_3()
             .flex_none()
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(section_label("COMMIT MESSAGE"))
             .child(
                 text_field(
@@ -596,13 +773,26 @@ impl Shell {
                             cx.notify();
                         })),
                     )
+                    .child(
+                        button(
+                            "git-amend-toggle",
+                            format!("{} Amend", if amend { "☑" } else { "☐" }),
+                            if amend { BtnTone::Soft } else { BtnTone::Ghost },
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git_amend_toggle(cx);
+                        })),
+                    )
                     .child(div().flex_1())
                     .child(
-                        button("git-commit", "Commit", BtnTone::Primary).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.git_commit(cx);
-                            },
-                        )),
+                        button(
+                            "git-commit",
+                            if amend { "Amend commit" } else { "Commit" },
+                            BtnTone::Primary,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git_commit(cx);
+                        })),
                     ),
             );
         let mut list = div().flex().flex_col().py_1();
@@ -612,7 +802,7 @@ impl Shell {
                     .px_3()
                     .py_2()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::RED))
+                    .text_color(rgb(theme::red()))
                     .child(format!("Status failed: {error}")),
             );
         } else if entries.is_empty() {
@@ -626,20 +816,20 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::GREEN))
+                            .text_color(rgb(theme::green()))
                             .child("✓"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("Working tree clean"),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Nothing to stage or commit right now."),
                     ),
             );
@@ -657,7 +847,7 @@ impl Shell {
                         div()
                             .text_size(px(9.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::RED))
+                            .text_color(rgb(theme::red()))
                             .child(format!("CONFLICTS · {}", conflicts.len())),
                     )
                     .child(
@@ -685,7 +875,7 @@ impl Shell {
                         div()
                             .text_size(px(9.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::GREEN))
+                            .text_color(rgb(theme::green()))
                             .child(format!("STAGED CHANGES · {}", staged.len())),
                     )
                     .child(
@@ -713,7 +903,7 @@ impl Shell {
                         div()
                             .text_size(px(9.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::AMBER))
+                            .text_color(rgb(theme::amber()))
                             .child(format!("CHANGES · {}", unstaged.len())),
                     )
                     .child(
@@ -735,9 +925,9 @@ impl Shell {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(composer)
             .child(
                 div()
@@ -778,6 +968,7 @@ impl Shell {
             hint,
             "git-diff-scroll".to_string(),
             &self.git.diff_scroll,
+            self.git.selected_entry.clone(),
             cx,
         );
         div().flex().flex_row().flex_1().min_w_0().min_h_0().child(left).child(right)
@@ -801,9 +992,9 @@ impl Shell {
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(if selected {
-                        theme::TEXT
+                        theme::text()
                     } else {
-                        theme::TEXT_SOFT
+                        theme::text_soft()
                     }))
                     .child(truncate(&entry.path, 34)),
             );
@@ -811,7 +1002,7 @@ impl Shell {
             info = info.child(
                 div()
                     .text_size(px(9.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!("← {orig}")),
             );
         }
@@ -826,8 +1017,8 @@ impl Shell {
             .px_3()
             .py(px(4.))
             .cursor_pointer()
-            .when(selected, |el| el.bg(rgb(theme::BG_CARD)))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+            .when(selected, |el| el.bg(rgb(theme::bg_card())))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
             .child(
                 div()
                     .w(px(18.))
@@ -850,6 +1041,49 @@ impl Shell {
                             this.git_unstage_path(unstage_path.clone(), cx);
                         })),
                 );
+            }
+            2 => {
+                let ours_path = path.clone();
+                let theirs_path = path.clone();
+                row = row
+                    .child(
+                        button(
+                            format!("git-conflict-ours-{}", entry.path),
+                            "Ours",
+                            BtnTone::Soft,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.git_resolve_conflict(
+                                ours_path.clone(),
+                                ConflictChoice::Ours,
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        button(
+                            format!("git-conflict-theirs-{}", entry.path),
+                            "Theirs",
+                            BtnTone::Soft,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.git_resolve_conflict(
+                                theirs_path.clone(),
+                                ConflictChoice::Theirs,
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        button(
+                            format!("git-conflict-stage-{}", entry.path),
+                            "Mark resolved",
+                            BtnTone::Success,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.git_stage_path(stage_path.clone(), cx);
+                        })),
+                    );
             }
             _ => {
                 row = row
@@ -881,6 +1115,7 @@ impl Shell {
         empty_hint: &str,
         scroll_id: String,
         scroll: &ScrollHandle,
+        stage_controls: Option<(String, bool)>,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut header = div()
@@ -892,14 +1127,14 @@ impl Shell {
             .justify_between()
             .gap_2()
             .px_3()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .font_family(mono_font())
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(truncate(title, 70)),
             );
         let split_active = self.git.split_diff;
@@ -943,7 +1178,7 @@ impl Shell {
                     .px_3()
                     .py_2()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(hint.to_string()),
             );
         } else {
@@ -954,9 +1189,9 @@ impl Shell {
                     .my_2()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(theme::BG_DEEP))
+                    .bg(rgb(theme::bg_deep()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -970,14 +1205,14 @@ impl Shell {
                                 div()
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::CYAN))
+                                    .text_color(rgb(theme::cyan()))
                                     .child("DEPENDENCY DIFF"),
                             )
                             .child(
                                 div()
                                     .font_family(mono_font())
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(format!("{} change(s)", dep_changes.len())),
                             ),
                     );
@@ -986,7 +1221,7 @@ impl Shell {
                         div()
                             .font_family(mono_font())
                             .text_size(px(10.))
-                            .text_color(rgb(if *added { theme::GREEN } else { theme::RED }))
+                            .text_color(rgb(if *added { theme::green() } else { theme::red() }))
                             .child(format!(
                                 "{} {}",
                                 if *added { "+" } else { "-" },
@@ -998,7 +1233,7 @@ impl Shell {
                     dep_card = dep_card.child(
                         div()
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(format!(
                                 "… {} more dependency change(s)",
                                 dep_changes.len() - 24
@@ -1011,18 +1246,140 @@ impl Shell {
                 lines = lines.child(render_git_split_diff(text));
             } else {
                 let total = text.lines().count();
-                for (idx, line) in text.lines().take(1400).enumerate() {
-                    lines = lines.child(diff_line_row(idx + 1, line));
-                }
-                if total > 1400 {
-                    lines = lines.child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_DIM))
-                            .child(format!("… {} more lines truncated", total - 1400)),
-                    );
+                let parsed = parse_file_diff(text);
+                let stageable = stage_controls
+                    .clone()
+                    .filter(|_| !parsed.binary && !parsed.hunks.is_empty() && total <= 1400);
+                if let Some((stage_path, staged)) = stageable {
+                    let mut row_no = 0usize;
+                    if !parsed.header.trim().is_empty() {
+                        for raw in parsed.header.split('\n') {
+                            let line = raw.trim_end_matches('\r');
+                            if line.is_empty() {
+                                continue;
+                            }
+                            row_no += 1;
+                            lines = lines.child(diff_line_row(row_no, line));
+                        }
+                    }
+                    for hunk in &parsed.hunks {
+                        row_no += 1;
+                        let selected_in_hunk = self
+                            .git
+                            .line_selection
+                            .iter()
+                            .filter(|(hunk_index, _)| *hunk_index == hunk.index)
+                            .count();
+                        let mut hunk_actions =
+                            div().flex().flex_row().flex_none().items_center().gap_1();
+                        if selected_in_hunk > 0 {
+                            let select_path = stage_path.clone();
+                            let hunk_index = hunk.index;
+                            hunk_actions = hunk_actions.child(
+                                button(
+                                    format!("git-hunk-selected-{}", hunk.index),
+                                    format!(
+                                        "{} selected ({selected_in_hunk})",
+                                        if staged { "Unstage" } else { "Stage" }
+                                    ),
+                                    BtnTone::Soft,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.git_stage_selected_lines(
+                                        select_path.clone(),
+                                        hunk_index,
+                                        staged,
+                                        cx,
+                                    );
+                                })),
+                            );
+                        }
+                        let whole_path = stage_path.clone();
+                        let hunk_index = hunk.index;
+                        hunk_actions = hunk_actions.child(
+                            button(
+                                format!("git-hunk-action-{}", hunk.index),
+                                if staged { "Unstage hunk" } else { "Stage hunk" },
+                                BtnTone::Ghost,
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.git_stage_hunk(whole_path.clone(), hunk_index, staged, cx);
+                            })),
+                        );
+                        lines = lines.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_none()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_3()
+                                .py(px(3.))
+                                .bg(rgb(theme::bg_panel_alt()))
+                                .border_t_1()
+                                .border_b_1()
+                                .border_color(rgb(theme::border_soft()))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .font_family(mono_font())
+                                        .text_size(px(10.))
+                                        .text_color(rgb(theme::cyan()))
+                                        .child(truncate(
+                                            &format!(
+                                                "{}  +{} -{}",
+                                                hunk.header, hunk.added, hunk.removed
+                                            ),
+                                            62,
+                                        )),
+                                )
+                                .child(hunk_actions),
+                        );
+                        for (line_idx, raw) in hunk.lines.iter().enumerate() {
+                            row_no += 1;
+                            let line = raw.trim_end_matches('\r');
+                            let selected_line = self
+                                .git
+                                .line_selection
+                                .contains(&(hunk.index, line_idx));
+                            let is_change = (line.starts_with('+')
+                                && !line.starts_with("+++"))
+                                || (line.starts_with('-') && !line.starts_with("---"));
+                            let selectable = is_change && !line.starts_with('\\');
+                            let row = diff_hunk_line_row(row_no, line, selected_line);
+                            if selectable {
+                                let hunk_index = hunk.index;
+                                lines = lines.child(
+                                    row.id(format!("git-diff-line-{}-{line_idx}", hunk.index))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::bg_card_hover())))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.git_toggle_line(hunk_index, line_idx, cx);
+                                            },
+                                        )),
+                                );
+                            } else {
+                                lines = lines.child(row);
+                            }
+                        }
+                    }
+                } else {
+                    for (idx, line) in text.lines().take(1400).enumerate() {
+                        lines = lines.child(diff_line_row(idx + 1, line));
+                    }
+                    if total > 1400 {
+                        lines = lines.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::text_dim()))
+                                .child(format!("… {} more lines truncated", total - 1400)),
+                        );
+                    }
                 }
             }
         }
@@ -1051,14 +1408,38 @@ impl Shell {
     // -----------------------------------------------------------------------
 
     fn git_history_view(&self, cx: &mut Context<Self>) -> Div {
-        let max_lanes = self
-            .git
-            .graph
-            .iter()
-            .map(|row| row.lane.max(1).max(row.lanes.len()))
-            .max()
-            .unwrap_or(1)
-            .clamp(1, 6);
+        let filtering = !self.git.history_query.trim().is_empty() || self.git.history_merges_only;
+        let filtered = if filtering {
+            Some(filter_graph(
+                &self.git.commits,
+                &self.git.history_query,
+                self.git.history_merges_only,
+            ))
+        } else {
+            None
+        };
+        let visible_commits: &[anuket_git::CommitInfo] = filtered
+            .as_ref()
+            .map(|(commits, _)| commits.as_slice())
+            .unwrap_or(&self.git.commits);
+        let visible_graph: &[GraphRow] = filtered
+            .as_ref()
+            .map(|(_, graph)| graph.as_slice())
+            .unwrap_or(&self.git.graph);
+        let max_lanes = graph_lane_count(visible_graph).clamp(1, HISTORY_MAX_LANES);
+        let merges_shown = merge_count(visible_commits);
+        let truncated = graph_is_truncated(visible_graph);
+        let total_commits = self.git.commits.len();
+        let headline = if filtering {
+            format!(
+                "HISTORY · {} / {} commits",
+                visible_commits.len(),
+                total_commits
+            )
+        } else {
+            format!("HISTORY · {total_commits} commits")
+        };
+        let search_focused = self.git.focus == GitFocus::HistorySearch;
         let mut left = div()
             .w(px(560.))
             .flex_none()
@@ -1066,9 +1447,9 @@ impl Shell {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -1079,18 +1460,122 @@ impl Shell {
                     .py(px(7.))
                     .flex_none()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
-                    .child(section_label(format!(
-                        "HISTORY · {} commits",
-                        self.git.commits.len()
-                    )))
+                    .border_color(rgb(theme::border_soft()))
                     .child(
-                        button("git-history-more", "Load more", BtnTone::Ghost).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.git_load_more_history(cx);
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(section_label(headline))
+                            .child(tag_pill(
+                                format!(
+                                    "{max_lanes} lane{}",
+                                    if max_lanes == 1 { "" } else { "s" }
+                                ),
+                                theme::purple(),
+                                theme::purple_soft(),
+                                theme::purple_border(),
+                            ))
+                            .when(merges_shown > 0, |el| {
+                                el.child(tag_pill(
+                                    format!(
+                                        "{merges_shown} merge{}",
+                                        if merges_shown == 1 { "" } else { "s" }
+                                    ),
+                                    theme::cyan(),
+                                    theme::bg_card(),
+                                    theme::border_strong(),
+                                ))
+                            })
+                            .when(truncated, |el| {
+                                el.child(tag_pill(
+                                    "continues · load more",
+                                    theme::amber(),
+                                    theme::amber_soft(),
+                                    theme::amber_border(),
+                                ))
                             }),
-                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .when(self.git.commits.len() >= 2, |el| {
+                                el.child(
+                                    button("git-squash-2", "Squash 2", BtnTone::Ghost)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.git_squash_last(2, cx);
+                                        })),
+                                )
+                            })
+                            .when(self.git.commits.len() >= 3, |el| {
+                                el.child(
+                                    button("git-squash-3", "Squash 3", BtnTone::Ghost)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.git_squash_last(3, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                button("git-history-more", "Load more", BtnTone::Ghost).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.git_load_more_history(cx);
+                                    }),
+                                ),
+                            ),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(theme::border_soft()))
+                    .child(
+                        text_field(
+                            &self.git.history_query,
+                            "Filter commits: message, author, sha, ref…",
+                            search_focused,
+                            true,
+                        )
+                        .id("git-history-filter")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git.focus = GitFocus::HistorySearch;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip(
+                            "git-history-merges",
+                            if self.git.history_merges_only {
+                                "Merges · on"
+                            } else {
+                                "Merges"
+                            },
+                            self.git.history_merges_only,
+                            theme::purple(),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git_toggle_history_merges(cx);
+                        })),
+                    )
+                    .when(filtering, |el| {
+                        el.child(
+                            button("git-history-clear", "Clear", BtnTone::Ghost).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.git_clear_history_filter(cx);
+                                }),
+                            ),
+                        )
+                    }),
             );
         let mut rows = div().flex().flex_col().py_1();
         if let Some(error) = &self.git.history_error {
@@ -1099,7 +1584,7 @@ impl Shell {
                     .px_3()
                     .py_3()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::RED))
+                    .text_color(rgb(theme::red()))
                     .child(format!("History failed: {error}")),
             );
         } else if self.git.commits.is_empty() {
@@ -1113,73 +1598,78 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("◈"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("No commits yet"),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Stage files and create your first commit to start history."),
                     ),
             );
-        } else {
-            for (idx, commit) in self.git.commits.iter().enumerate() {
-                let row = self.git.graph.get(idx);
-                let selected = self.git.selected_commit.as_deref() == Some(commit.sha.as_str());
-                let mut graph = div().flex().flex_row().flex_none();
-                for lane in 0..max_lanes {
-                    let (glyph, color) = match row {
-                        Some(graph_row) => {
-                            if graph_row.lane == lane {
-                                ("●", lane_color(lane))
-                            } else if graph_row
-                                .edges
-                                .iter()
-                                .any(|edge| edge.to_lane == lane && edge.from_lane != edge.to_lane)
-                            {
-                                (
-                                    if graph_row.lane < lane { "╲" } else { "╱" },
-                                    lane_color(lane),
-                                )
-                            } else if graph_row
-                                .lanes
-                                .get(lane)
-                                .map(|slot| slot.is_some())
-                                .unwrap_or(false)
-                            {
-                                ("│", lane_color(lane))
-                            } else {
-                                (" ", theme::TEXT_DIM)
-                            }
-                        }
-                        None => (" ", theme::TEXT_DIM),
-                    };
-                    graph = graph.child(
+        } else if visible_commits.is_empty() {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .py_6()
+                    .child(
                         div()
-                            .w(px(14.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(mono_font())
+                            .text_2xl()
+                            .text_color(rgb(theme::text_dim()))
+                            .child("⌕"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text_soft()))
+                            .child("No commits match the filter"),
+                    )
+                    .child(
+                        div()
                             .text_size(px(10.))
-                            .line_height(px(16.))
-                            .text_color(rgb(color))
-                            .child(if selected && row.map(|r| r.lane == lane).unwrap_or(false) {
-                                crate::shell::beacon(theme::ORANGE, 5.).into_any_element()
-                            } else {
-                                glyph.into_any_element()
-                            }),
-                    );
-                }
+                            .text_color(rgb(theme::text_muted()))
+                            .child("Adjust the query or turn off Merges-only to see more history."),
+                    )
+                    .child(
+                        button("git-history-empty-clear", "Clear filter", BtnTone::Ghost)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.git_clear_history_filter(cx);
+                            })),
+                    ),
+            );
+        } else {
+            for (idx, commit) in visible_commits.iter().enumerate() {
+                let row = visible_graph.get(idx);
+                let prev_lanes: &[Option<String>] = if idx == 0 {
+                    &[]
+                } else {
+                    visible_graph
+                        .get(idx - 1)
+                        .map(|prev| prev.lanes.as_slice())
+                        .unwrap_or(&[])
+                };
+                let selected = self.git.selected_commit.as_deref() == Some(commit.sha.as_str());
+                let cell = match row {
+                    Some(graph_row) => {
+                        history_graph_cell(graph_row, prev_lanes, max_lanes, selected)
+                    }
+                    None => div()
+                        .flex_none()
+                        .w(px(max_lanes as f32 * HISTORY_LANE_W))
+                        .h(px(HISTORY_ROW_H)),
+                };
                 let mut info = div()
                     .flex()
                     .flex_col()
@@ -1197,9 +1687,9 @@ impl Shell {
                                     .font_family(mono_font())
                                     .text_size(px(10.))
                                     .text_color(rgb(if selected {
-                                        theme::ORANGE
+                                        theme::orange()
                                     } else {
-                                        theme::TEXT_MUTED
+                                        theme::text_muted()
                                     }))
                                     .child(commit.short_sha.clone()),
                             )
@@ -1214,31 +1704,51 @@ impl Shell {
                                         FontWeight::MEDIUM
                                     })
                                     .text_color(rgb(if selected {
-                                        theme::TEXT
+                                        theme::text()
                                     } else {
-                                        theme::TEXT_SOFT
+                                        theme::text_soft()
                                     }))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(truncate(&commit.subject, 72)),
                             )
+                            .when(commit.is_merge(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(theme::purple_soft()))
+                                        .border_1()
+                                        .border_color(rgb(theme::purple_border()))
+                                        .font_family(mono_font())
+                                        .text_size(px(8.))
+                                        .text_color(rgb(theme::purple_text()))
+                                        .child(format!("M{}", commit.parents.len())),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_none()
                                     .text_size(px(10.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(truncate(&commit.author, 14)),
                             )
                             .child(
                                 div()
                                     .flex_none()
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(git_age(commit.timestamp)),
                             ),
                     );
                 if !commit.refs.is_empty() {
-                    let mut refs_row = div().flex().flex_row().flex_wrap().items_center().gap_1();
+                    let mut refs_row = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .overflow_hidden();
                     for reference in commit.refs.iter().take(5) {
                         refs_row = refs_row.child(ref_pill(reference));
                     }
@@ -1246,7 +1756,7 @@ impl Shell {
                         refs_row = refs_row.child(
                             div()
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(format!("+{}", commit.refs.len() - 5)),
                         );
                     }
@@ -1259,12 +1769,13 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .h(px(HISTORY_ROW_H))
+                    .flex_none()
                     .px_2()
-                    .py(px(4.))
                     .cursor_pointer()
-                    .when(selected, |el| el.bg(rgb(theme::BG_CARD)))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
-                    .child(graph)
+                    .when(selected, |el| el.bg(rgb(theme::bg_card())))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
+                    .child(cell)
                     .child(info);
                 rows = rows.child(el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.git_select_commit(sha.clone(), cx);
@@ -1296,6 +1807,24 @@ impl Shell {
                     ),
                 );
             }
+            if self.git.status.head_sha.as_deref() != Some(sha.as_str()) {
+                let cherry_sha = sha.clone();
+                actions = actions.child(
+                    button("git-commit-cherry-pick", "Cherry-pick", BtnTone::Soft).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.git_cherry_pick(cherry_sha.clone(), cx);
+                        }),
+                    ),
+                );
+            }
+            let revert_sha = sha.clone();
+            actions = actions.child(
+                button("git-commit-revert", "Revert", BtnTone::Warn).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.git_revert_commit(revert_sha.clone(), cx);
+                    },
+                )),
+            );
             actions = actions.child(
                 button("git-commit-tree", "View tree", BtnTone::Soft).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
@@ -1312,14 +1841,14 @@ impl Shell {
                 .justify_between()
                 .gap_2()
                 .px_3()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(theme::bg_panel()))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .child(
                     div()
                         .font_family(mono_font())
                         .text_size(px(11.))
-                        .text_color(rgb(theme::ORANGE))
+                        .text_color(rgb(theme::orange()))
                         .child(format!("COMMIT {}", commit.short_sha)),
                 )
                 .child(actions);
@@ -1332,7 +1861,7 @@ impl Shell {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .child(commit.subject.clone()),
                 )
                 .child(
@@ -1345,13 +1874,13 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(theme::text_soft()))
                                 .child(format!("{} <{}>", commit.author, commit.email)),
                         )
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .child(format!(
                                     "{} · {}",
                                     format_unix(commit.timestamp),
@@ -1370,23 +1899,62 @@ impl Shell {
                 div()
                     .font_family(mono_font())
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(commit.sha.clone()),
             );
+            if !commit.parents.is_empty() {
+                let mut parents_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::text_dim()))
+                            .child("PARENTS"),
+                    );
+                for (pidx, parent) in commit.parents.iter().enumerate() {
+                    let parent_sha = parent.clone();
+                    let label: String = parent.chars().take(7).collect();
+                    parents_row = parents_row.child(
+                        div()
+                            .id(format!("git-commit-parent-{pidx}"))
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(rgb(theme::bg_card()))
+                            .border_1()
+                            .border_color(rgb(theme::border()))
+                            .cursor_pointer()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::cyan()))
+                            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.git_follow_parent(parent_sha.clone(), cx);
+                            })),
+                    );
+                }
+                meta = meta.child(parents_row);
+            }
             content = content.child(meta);
             if !commit.body.trim().is_empty() {
                 content = content.child(
                     div()
                         .p_2()
                         .rounded_sm()
-                        .bg(rgb(theme::BG_CARD))
+                        .bg(rgb(theme::bg_card()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_SOFT))
+                        .border_color(rgb(theme::border_soft()))
                         .text_size(px(11.))
                         .line_height(px(17.))
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(commit.body.clone()),
                 );
             }
@@ -1399,20 +1967,20 @@ impl Shell {
                     .flex_wrap()
                     .child(tag_pill(
                         format!("+{}", detail.additions),
-                        theme::GREEN,
-                        theme::GREEN_SOFT,
-                        theme::GREEN_BORDER,
+                        theme::green(),
+                        theme::green_soft(),
+                        theme::green_border(),
                     ))
                     .child(tag_pill(
                         format!("-{}", detail.deletions),
-                        theme::RED,
-                        theme::RED_SOFT,
-                        theme::RED_BORDER,
+                        theme::red(),
+                        theme::red_soft(),
+                        theme::red_border(),
                     ))
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(format!(
                                 "{} file{} changed",
                                 detail.files.len(),
@@ -1422,9 +1990,9 @@ impl Shell {
                     .when(commit.is_merge(), |el| {
                         el.child(tag_pill(
                             format!("merge · {} parents", commit.parents.len()),
-                            theme::PURPLE,
-                            theme::PURPLE_SOFT,
-                            theme::PURPLE_BORDER,
+                            theme::purple(),
+                            theme::purple_soft(),
+                            theme::purple_border(),
                         ))
                     }),
             );
@@ -1446,17 +2014,17 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(rgb(if selected_file {
-                        theme::BG_CARD
+                        theme::bg_card()
                     } else {
-                        theme::BG_PANEL
+                        theme::bg_panel()
                     }))
                     .border_1()
                     .border_color(rgb(if selected_file {
-                        theme::PURPLE_BORDER
+                        theme::purple_border()
                     } else {
-                        theme::BORDER_SOFT
+                        theme::border_soft()
                     }))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child(
                         div()
                             .w(px(16.))
@@ -1474,9 +2042,9 @@ impl Shell {
                             .font_family(mono_font())
                             .text_size(px(11.))
                             .text_color(rgb(if selected_file {
-                                theme::TEXT
+                                theme::text()
                             } else {
-                                theme::TEXT_SOFT
+                                theme::text_soft()
                             }))
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -1487,7 +2055,7 @@ impl Shell {
                         div()
                             .flex_none()
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("BIN"),
                     );
                 } else {
@@ -1497,7 +2065,7 @@ impl Shell {
                                 .flex_none()
                                 .font_family(mono_font())
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::GREEN))
+                                .text_color(rgb(theme::green()))
                                 .child(format!("+{}", file.additions)),
                         )
                         .child(
@@ -1505,7 +2073,7 @@ impl Shell {
                                 .flex_none()
                                 .font_family(mono_font())
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::RED))
+                                .text_color(rgb(theme::red()))
                                 .child(format!("-{}", file.deletions)),
                         );
                 }
@@ -1525,7 +2093,7 @@ impl Shell {
                 content = content.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("No textual diff for this selection."),
                 );
             } else {
@@ -1535,9 +2103,9 @@ impl Shell {
                     .flex_col()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::BG_CODE))
+                    .bg(rgb(theme::bg_code()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER_SOFT));
+                    .border_color(rgb(theme::border_soft()));
                 for (lidx, line) in diff_text.lines().take(1600).enumerate() {
                     diff_box = diff_box.child(diff_line_row(lidx + 1, line));
                 }
@@ -1547,7 +2115,7 @@ impl Shell {
                             .px_3()
                             .py_1()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(format!("… {} more lines truncated", total - 1600)),
                     );
                 }
@@ -1574,14 +2142,14 @@ impl Shell {
                         .flex_row()
                         .items_center()
                         .px_3()
-                        .bg(rgb(theme::BG_PANEL))
+                        .bg(rgb(theme::bg_panel()))
                         .border_b_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::border()))
                         .child(
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(11.))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .child("COMMIT"),
                         ),
                 )
@@ -1592,7 +2160,7 @@ impl Shell {
                         .items_center()
                         .justify_center()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(if self.git.commits.is_empty() {
                             "No commits to inspect yet."
                         } else {
@@ -1624,9 +2192,9 @@ impl Shell {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -1635,7 +2203,7 @@ impl Shell {
                     .p_3()
                     .flex_none()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .child(
                         div()
                             .flex()
@@ -1647,7 +2215,7 @@ impl Shell {
                                 el.child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .text_color(rgb(theme::text_muted()))
                                         .child(format!("current · {}", truncate(&cur, 30))),
                                 )
                             }),
@@ -1692,7 +2260,7 @@ impl Shell {
                     .px_3()
                     .py_4()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No branches found."),
             );
         }
@@ -1708,19 +2276,19 @@ impl Shell {
                 .px_3()
                 .py(px(5.))
                 .cursor_pointer()
-                .when(selected, |el| el.bg(rgb(theme::BG_CARD)))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .when(selected, |el| el.bg(rgb(theme::bg_card())))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(
                     div()
                         .w(px(16.))
                         .flex_none()
                         .text_size(px(11.))
                         .text_color(rgb(if branch.current {
-                            theme::ORANGE
+                            theme::orange()
                         } else if branch.remote {
-                            theme::CYAN
+                            theme::cyan()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(if branch.current {
                             "◉"
@@ -1751,9 +2319,9 @@ impl Shell {
                                             FontWeight::MEDIUM
                                         })
                                         .text_color(rgb(if selected {
-                                            theme::TEXT
+                                            theme::text()
                                         } else {
-                                            theme::TEXT_SOFT
+                                            theme::text_soft()
                                         }))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
@@ -1763,7 +2331,7 @@ impl Shell {
                                     el.child(
                                         div()
                                             .text_size(px(9.))
-                                            .text_color(rgb(theme::TEXT_DIM))
+                                            .text_color(rgb(theme::text_dim()))
                                             .whitespace_nowrap()
                                             .child(truncate(&upstream, 22)),
                                     )
@@ -1772,7 +2340,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(truncate(&branch.subject, 46)),
@@ -1787,7 +2355,7 @@ impl Shell {
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .text_right()
                                 .child(branch.short_sha.clone()),
                         )
@@ -1802,7 +2370,7 @@ impl Shell {
                                         div()
                                             .text_size(px(9.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::GREEN))
+                                            .text_color(rgb(theme::green()))
                                             .child(format!("↑{}", branch.ahead)),
                                     )
                                 })
@@ -1811,7 +2379,7 @@ impl Shell {
                                         div()
                                             .text_size(px(9.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::AMBER))
+                                            .text_color(rgb(theme::amber()))
                                             .child(format!("↓{}", branch.behind)),
                                     )
                                 })
@@ -1819,7 +2387,7 @@ impl Shell {
                                     el.child(
                                         div()
                                             .text_size(px(9.))
-                                            .text_color(rgb(theme::TEXT_DIM))
+                                            .text_color(rgb(theme::text_dim()))
                                             .child(git_age(branch.timestamp)),
                                     )
                                 }),
@@ -1891,6 +2459,17 @@ impl Shell {
                         }),
                     ),
                 );
+                let rebase_name = name.clone();
+                actions = actions.child(
+                    button(
+                        "git-branch-rebase",
+                        "Rebase current onto this",
+                        BtnTone::Soft,
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.git_rebase_onto(rebase_name.clone(), cx);
+                    })),
+                );
             }
             if !branch.current && !branch.remote {
                 let delete_name = name.clone();
@@ -1914,7 +2493,7 @@ impl Shell {
                 actions = actions.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("This is the current branch — checkout another branch to modify it."),
                 );
             }
@@ -1924,9 +2503,9 @@ impl Shell {
                 .gap_3()
                 .p_3()
                 .rounded_md()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(theme::bg_panel()))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .child(
                     div()
                         .flex()
@@ -1938,23 +2517,23 @@ impl Shell {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::text()))
                                 .child(branch.name.clone()),
                         )
                         .when(branch.current, |el| {
                             el.child(tag_pill(
                                 "current",
-                                theme::ORANGE,
-                                theme::ORANGE_SOFT,
-                                0x7a4d1a,
+                                theme::orange(),
+                                theme::orange_soft(),
+                                theme::amber_border(),
                             ))
                         })
                         .when(branch.remote, |el| {
                             el.child(tag_pill(
                                 "remote",
-                                theme::CYAN,
-                                theme::BG_CARD,
-                                theme::BORDER_STRONG,
+                                theme::cyan(),
+                                theme::bg_card(),
+                                theme::border_strong(),
                             ))
                         }),
                 )
@@ -1966,11 +2545,11 @@ impl Shell {
                 div()
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(theme::bg_panel()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Select a branch on the left to inspect it, check it out, merge or delete it."),
             );
         }
@@ -1980,15 +2559,15 @@ impl Shell {
             .gap_2()
             .p_3()
             .rounded_md()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(section_label(format!("REMOTES · {}", self.git.remotes.len())));
         if self.git.remotes.is_empty() {
             remotes = remotes.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No remotes configured for this repository."),
             );
         }
@@ -2001,9 +2580,9 @@ impl Shell {
                     .gap_2()
                     .child(tag_pill(
                         remote.name.clone(),
-                        theme::CYAN,
-                        theme::BG_CARD,
-                        theme::BORDER_STRONG,
+                        theme::cyan(),
+                        theme::bg_card(),
+                        theme::border_strong(),
                     ))
                     .child(
                         div()
@@ -2011,7 +2590,7 @@ impl Shell {
                             .min_w_0()
                             .font_family(mono_font())
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(truncate(&remote.url, 80)),
@@ -2028,9 +2607,9 @@ impl Shell {
                     .gap_2()
                     .p_3()
                     .rounded_md()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(theme::bg_panel()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(section_label("REPOSITORY HEAD"))
                     .child(detail_row("HEAD", &short, true))
                     .when_some(self.git.status.head_subject.clone(), |el, subject| {
@@ -2052,14 +2631,14 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .px_3()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(theme::bg_panel()))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child("Branch details"),
                     ),
             )
@@ -2097,9 +2676,8 @@ impl Shell {
             .gap_2()
             .p_3()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border_soft()))
             .child(section_label(format!("STASHES · {}", self.git.stashes.len())))
             .child(
                 div()
@@ -2158,20 +2736,20 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("▣"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("No stashes"),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Save work-in-progress with the form above."),
                     ),
             );
@@ -2179,28 +2757,33 @@ impl Shell {
         for stash in &self.git.stashes {
             let index = stash.index;
             let short: String = stash.sha.chars().take(8).collect();
+            let selected = self.git.stash_selected == Some(index);
             let row = div()
+                .id(format!("git-stash-row-{index}"))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .px_3()
                 .py(px(6.))
+                .cursor_pointer()
+                .when(selected, |el| el.bg(rgb(theme::bg_card())))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SOFT))
+                .border_color(rgb(theme::border_soft()))
                 .child(
                     div()
                         .flex_none()
                         .px_2()
                         .py(px(2.))
                         .rounded_sm()
-                        .bg(rgb(theme::PURPLE_SOFT))
+                        .bg(rgb(theme::purple_soft()))
                         .border_1()
-                        .border_color(rgb(theme::PURPLE_BORDER))
+                        .border_color(rgb(theme::purple_border()))
                         .font_family(mono_font())
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xd9d0ff))
+                        .text_color(rgb(theme::purple_text()))
                         .child(format!("stash@{{{index}}}")),
                 )
                 .child(
@@ -2212,16 +2795,20 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(if selected {
+                                    theme::text()
+                                } else {
+                                    theme::text_soft()
+                                }))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
-                                .child(truncate(&stash.message, 72)),
+                                .child(truncate(&stash.message, 56)),
                         )
                         .child(
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(format!(
                                     "{} · {} · {short}",
                                     format_unix(stash.timestamp),
@@ -2246,15 +2833,22 @@ impl Shell {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.git_stash_drop(index, cx);
                         })),
-                );
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.git_select_stash(index, cx);
+                }));
             list = list.child(row);
         }
-        div()
+        let left = div()
+            .w(px(500.))
+            .flex_none()
+            .h_full()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w_0()
             .min_h_0()
+            .bg(rgb(theme::bg_panel()))
+            .border_r_1()
+            .border_color(rgb(theme::border()))
             .child(form)
             .child(
                 div()
@@ -2266,7 +2860,481 @@ impl Shell {
                     .overflow_y_scroll()
                     .track_scroll(&self.git.list_scroll)
                     .child(list),
+            );
+        let has_selection = self.git.stash_selected.is_some();
+        let diff_title = if has_selection && !self.git.stash_diff_title.is_empty() {
+            self.git.stash_diff_title.clone()
+        } else {
+            "Stash preview".to_string()
+        };
+        let hint = if has_selection {
+            ""
+        } else {
+            "Select a stash on the left to preview its diff."
+        };
+        let right = self.git_diff_view(
+            &diff_title,
+            &self.git.stash_diff,
+            None,
+            hint,
+            "git-stash-diff-scroll".to_string(),
+            &self.git.stash_scroll,
+            None,
+            cx,
+        );
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(left)
+            .child(right)
+    }
+
+    // -----------------------------------------------------------------------
+    // Pull requests
+    // -----------------------------------------------------------------------
+
+    fn git_pulls_view(&self, cx: &mut Context<Self>) -> Div {
+        let gh_ready = self.git.gh_available;
+        if gh_ready != Some(true) {
+            let checking = gh_ready.is_none();
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .p_6()
+                .w(px(520.))
+                .rounded_md()
+                .bg(rgb(theme::bg_panel()))
+                .border_1()
+                .border_color(rgb(theme::border_strong()))
+                .child(
+                    div()
+                        .text_2xl()
+                        .text_color(rgb(theme::orange()))
+                        .child("⇄"),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::text()))
+                        .child(if checking {
+                            "Checking for GitHub CLI…"
+                        } else {
+                            "GitHub CLI required"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(18.))
+                        .text_color(rgb(theme::text_muted()))
+                        .child("Pull requests are managed through the GitHub CLI (`gh`). Install it from cli.github.com, then run `gh auth login` in a terminal so Anuket can list, create and check out pull requests."),
+                );
+            if !checking {
+                card = card.child(
+                    button("git-prs-check-gh", "Check again", BtnTone::Primary).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let available = GitService::open(&this.model.project_root).gh_available();
+                            this.git.gh_available = Some(available);
+                            this.git.prs_loaded = false;
+                            this.git.prs_error = None;
+                            this.git_refresh_prs(cx);
+                        }),
+                    ),
+                );
+            }
+            return div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(card);
+        }
+        let mut form = div()
+            .w(px(460.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .bg(rgb(theme::bg_panel()))
+            .border_r_1()
+            .border_color(rgb(theme::border()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .flex_none()
+                    .child(section_label("NEW PULL REQUEST"))
+                    .child(
+                        text_field(
+                            &self.git.pr_title,
+                            "Pull request title…",
+                            self.git.focus == GitFocus::PrTitle,
+                            false,
+                        )
+                        .id("git-pr-title")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git.focus = GitFocus::PrTitle;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        text_field(
+                            &self.git.pr_body,
+                            "Description (optional)…",
+                            self.git.focus == GitFocus::PrBody,
+                            false,
+                        )
+                        .id("git-pr-body")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.git.focus = GitFocus::PrBody;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    text_field(
+                                        &self.git.pr_base,
+                                        "base (default branch)",
+                                        self.git.focus == GitFocus::PrBase,
+                                        true,
+                                    )
+                                    .id("git-pr-base")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.git.focus = GitFocus::PrBase;
+                                        cx.notify();
+                                    })),
+                                ),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    text_field(
+                                        &self.git.pr_head,
+                                        "head (current branch)",
+                                        self.git.focus == GitFocus::PrHead,
+                                        true,
+                                    )
+                                    .id("git-pr-head")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.git.focus = GitFocus::PrHead;
+                                        cx.notify();
+                                    })),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "git-pr-draft",
+                                    format!(
+                                        "{} Draft",
+                                        if self.git.pr_draft { "☑" } else { "☐" }
+                                    ),
+                                    if self.git.pr_draft {
+                                        BtnTone::Soft
+                                    } else {
+                                        BtnTone::Ghost
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.git.pr_draft = !this.git.pr_draft;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                button("git-pr-create", "Create pull request", BtnTone::Primary)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.git_create_pr(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::text_dim()))
+                            .child("Runs `gh pr create` in the project root. Leave base/head empty to use GitHub defaults."),
+                    ),
+            );
+        if let Some(status) = &self.git.job_status {
+            form = form.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::blue()))
+                    .child(truncate(status, 60)),
+            );
+        }
+        let mut list = div().flex().flex_col().py_1();
+        if let Some(error) = &self.git.prs_error {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_3()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::red()))
+                            .child(format!("Could not load pull requests: {error}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_muted()))
+                            .child("Ensure `gh` is signed in and this repository has a GitHub remote."),
+                    ),
+            );
+        } else if !self.git.prs_loaded {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .py_5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::text_soft()))
+                            .child("Pull requests not loaded yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_muted()))
+                            .child("Press Refresh to query pull requests via GitHub CLI."),
+                    ),
+            );
+        } else if self.git.prs.is_empty() {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .py_6()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .text_color(rgb(theme::text_dim()))
+                            .child("⇄"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text_soft()))
+                            .child("No pull requests"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_muted()))
+                            .child("Create the first one with the form on the left."),
+                    ),
+            );
+        }
+        for pr in &self.git.prs {
+            let number = pr.number;
+            let state = pr.state_label();
+            let (fg, bg, border) = match state.as_str() {
+                "open" => (theme::green(), theme::green_soft(), theme::green_border()),
+                "merged" => (theme::purple_text(), theme::purple_soft(), theme::purple_border()),
+                "closed" => (theme::red(), theme::red_soft(), theme::red_border()),
+                "draft" => (theme::amber(), theme::amber_soft(), theme::amber_border()),
+                _ => (theme::text_muted(), theme::bg_card(), theme::border()),
+            };
+            let is_open = state == "open" || state == "draft";
+            let url = pr.url.clone();
+            let updated = pr
+                .updated_at
+                .split('T')
+                .next()
+                .unwrap_or(&pr.updated_at)
+                .to_string();
+            let mut meta = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::cyan()))
+                        .child(format!("{} → {}", pr.head_ref, pr.base_ref)),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::text_muted()))
+                        .child(format!("by {}", pr.author_login())),
+                );
+            if pr.additions > 0 {
+                meta = meta.child(
+                    div()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::green()))
+                        .child(format!("+{}", pr.additions)),
+                );
+            }
+            if pr.deletions > 0 {
+                meta = meta.child(
+                    div()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::red()))
+                        .child(format!("-{}", pr.deletions)),
+                );
+            }
+            if !updated.is_empty() {
+                meta = meta.child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::text_dim()))
+                        .child(format!("updated {updated}")),
+                );
+            }
+            let mut row = div()
+                .id(format!("git-pr-{number}"))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py(px(6.))
+                .border_b_1()
+                .border_color(rgb(theme::border_soft()))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::text_muted()))
+                        .child(format!("#{number}")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::text()))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(truncate(&pr.title, 64)),
+                                )
+                                .child(tag_pill(state.clone(), fg, bg, border)),
+                        )
+                        .child(meta),
+                );
+            if !url.is_empty() {
+                row = row.child(
+                    button(format!("git-pr-open-{number}"), "Open", BtnTone::Ghost).on_click(
+                        cx.listener(move |_this, _: &ClickEvent, _, _cx| {
+                            open_external_url(&url);
+                        }),
+                    ),
+                );
+            }
+            if is_open {
+                row = row.child(
+                    button(format!("git-pr-checkout-{number}"), "Checkout", BtnTone::Soft)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.git_checkout_pr(number, cx);
+                        })),
+                );
+            }
+            list = list.child(row);
+        }
+        let right = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                div()
+                    .h(px(38.))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .bg(rgb(theme::bg_panel()))
+                    .border_b_1()
+                    .border_color(rgb(theme::border()))
+                    .child(section_label(format!(
+                        "PULL REQUESTS · {}",
+                        self.git.prs.len()
+                    )))
+                    .child(
+                        button("git-prs-refresh", "Refresh", BtnTone::Ghost).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.git_refresh_prs(cx);
+                            }),
+                        ),
+                    ),
             )
+            .child(
+                div()
+                    .id("git-prs-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.git.list_scroll)
+                    .child(list),
+            );
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(form)
+            .child(right)
     }
 
     // -----------------------------------------------------------------------
@@ -2281,9 +3349,9 @@ impl Shell {
             .gap_2()
             .p_3()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(section_label(format!("TAGS · {}", self.git.tags.len())))
             .child(
                 div()
@@ -2319,20 +3387,20 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("◆"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("No tags yet"),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Create a tag to mark a release point."),
                     ),
             );
@@ -2355,27 +3423,27 @@ impl Shell {
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::text()))
                                 .child(truncate(&tag.name, 36)),
                         )
                         .child(tag_pill(
                             if tag.annotated { "annotated" } else { "lightweight" },
-                            theme::AMBER,
-                            theme::AMBER_SOFT,
-                            theme::AMBER_BORDER,
+                            theme::amber(),
+                            theme::amber_soft(),
+                            theme::amber_border(),
                         ))
                         .child(
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(tag.short_sha.clone()),
                         ),
                 )
                 .child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(
                             "{} · {}",
                             format_unix(tag.timestamp),
@@ -2386,7 +3454,7 @@ impl Shell {
                 info = info.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .child(truncate(&tag.message, 72)),
@@ -2400,11 +3468,11 @@ impl Shell {
                 .px_3()
                 .py(px(6.))
                 .border_b_1()
-                .border_color(rgb(theme::BORDER_SOFT))
+                .border_color(rgb(theme::border_soft()))
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(theme::AMBER))
+                        .text_color(rgb(theme::amber()))
                         .child("◆"),
                 )
                 .child(info)
@@ -2459,9 +3527,9 @@ impl Shell {
             .gap_2()
             .p_3()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -2508,7 +3576,7 @@ impl Shell {
                         div()
                             .flex_none()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(format!(
                                 "{} / {} files · {}",
                                 filtered.len(),
@@ -2524,7 +3592,7 @@ impl Shell {
                     .px_3()
                     .py_3()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::RED))
+                    .text_color(rgb(theme::red()))
                     .child(format!("Tree failed: {error}")),
             );
         } else if self.git.tree_files.is_empty() {
@@ -2538,20 +3606,20 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("▤"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("No files at this revision"),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Load a revision above to browse its tree."),
                     ),
             );
@@ -2561,7 +3629,7 @@ impl Shell {
                     .px_3()
                     .py_3()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(format!("No files match \"{}\".", self.git.tree_filter.trim())),
             );
         } else {
@@ -2577,7 +3645,7 @@ impl Shell {
                     .gap_2()
                     .px_3()
                     .py(px(4.))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child(
                         div()
                             .w(px(14.))
@@ -2593,9 +3661,9 @@ impl Shell {
                             .font_family(mono_font())
                             .text_size(px(11.))
                             .text_color(rgb(if is_dir {
-                                theme::CYAN
+                                theme::cyan()
                             } else {
-                                theme::TEXT_SOFT
+                                theme::text_soft()
                             }))
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -2605,7 +3673,7 @@ impl Shell {
                         div()
                             .flex_none()
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(if is_dir {
                                 entry.kind.clone()
                             } else if entry.size > 0 {
@@ -2633,7 +3701,7 @@ impl Shell {
                         .px_3()
                         .py_2()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(
                             "… {} more entries hidden; refine the filter.",
                             filtered.len() - 3000
@@ -2680,20 +3748,20 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("▶"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("No workflows found"),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Add YAML files under .github/workflows to see them here."),
                     ),
             );
@@ -2711,17 +3779,17 @@ impl Shell {
                 .rounded_md()
                 .cursor_pointer()
                 .bg(rgb(if selected {
-                    theme::BG_CARD
+                    theme::bg_card()
                 } else {
-                    theme::BG_PANEL
+                    theme::bg_panel()
                 }))
                 .border_1()
                 .border_color(rgb(if selected {
-                    0x7a4d1a
+                    theme::amber_border()
                 } else {
-                    theme::BORDER
+                    theme::border()
                 }))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(
                     div()
                         .flex()
@@ -2737,13 +3805,13 @@ impl Shell {
                                     div()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT))
+                                        .text_color(rgb(theme::text()))
                                         .child(workflow.name.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(9.))
-                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child(format!("{} jobs", workflow.jobs.len())),
                                 ),
                         )
@@ -2751,7 +3819,7 @@ impl Shell {
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(truncate(&workflow.path, 48)),
@@ -2764,7 +3832,7 @@ impl Shell {
                         format!("git-wf-trigger-{idx}-{tidx}"),
                         trigger.clone(),
                         false,
-                        theme::ORANGE,
+                        theme::orange(),
                     ));
                 }
                 card = card.child(triggers);
@@ -2777,9 +3845,9 @@ impl Shell {
                         .gap_1()
                         .p_2()
                         .rounded_sm()
-                        .bg(rgb(theme::BG_CODE))
+                        .bg(rgb(theme::bg_code()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_SOFT))
+                        .border_color(rgb(theme::border_soft()))
                         .child(
                             div()
                                 .flex()
@@ -2791,7 +3859,7 @@ impl Shell {
                                     div()
                                         .text_size(px(10.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .text_color(rgb(theme::text_soft()))
                                         .child(job.name.clone()),
                                 )
                                 .when(!job.runs_on.is_empty(), |el| {
@@ -2799,14 +3867,14 @@ impl Shell {
                                         div()
                                             .font_family(mono_font())
                                             .text_size(px(9.))
-                                            .text_color(rgb(theme::TEXT_DIM))
+                                            .text_color(rgb(theme::text_dim()))
                                             .child(format!("on {}", job.runs_on.join(", "))),
                                     )
                                 })
                                 .child(
                                     div()
                                         .text_size(px(9.))
-                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child(format!("{} steps", job.steps.len())),
                                 ),
                         );
@@ -2830,13 +3898,13 @@ impl Shell {
                                         .flex_none()
                                         .font_family(mono_font())
                                         .text_size(px(9.))
-                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child(format!("{}. ", sidx + 1)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .text_color(rgb(theme::text_soft()))
                                         .child(truncate(&step.name, 44)),
                                 )
                                 .when(!detail_first.is_empty(), |el| {
@@ -2844,7 +3912,7 @@ impl Shell {
                                         div()
                                             .font_family(mono_font())
                                             .text_size(px(9.))
-                                            .text_color(rgb(theme::TEXT_DIM))
+                                            .text_color(rgb(theme::text_dim()))
                                             .whitespace_nowrap()
                                             .overflow_hidden()
                                             .child(truncate(&detail_first, 28)),
@@ -2875,8 +3943,8 @@ impl Shell {
             .p_3()
             .flex_none()
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::BG_PANEL))
+            .border_color(rgb(theme::border()))
+            .bg(rgb(theme::bg_panel()))
             .child(
                 div()
                     .flex()
@@ -2888,15 +3956,15 @@ impl Shell {
                     .child(match &selected_file {
                         Some(file) => tag_pill(
                             file.clone(),
-                            theme::ORANGE,
-                            theme::ORANGE_SOFT,
-                            0x7a4d1a,
+                            theme::orange(),
+                            theme::orange_soft(),
+                            theme::amber_border(),
                         ),
                         None => tag_pill(
                             "no workflow selected",
-                            theme::TEXT_MUTED,
-                            theme::BG_CARD,
-                            theme::BORDER,
+                            theme::text_muted(),
+                            theme::bg_card(),
+                            theme::border(),
                         ),
                     }),
             )
@@ -2931,7 +3999,7 @@ impl Shell {
             dispatch = dispatch.child(
                 div()
                     .text_size(px(9.))
-                    .text_color(rgb(theme::AMBER))
+                    .text_color(rgb(theme::amber()))
                     .child("GitHub CLI (`gh`) was not found — run inspection and dispatch require it."),
             );
         }
@@ -2942,9 +4010,9 @@ impl Shell {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -2956,26 +4024,26 @@ impl Shell {
                     .py(px(7.))
                     .flex_none()
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .child(section_label(format!(
                         "WORKFLOWS · {}",
                         self.git.workflows.len()
                     )))
                     .child(match gh_ready {
                         Some(true) => {
-                            tag_pill("gh ready", theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER)
+                            tag_pill("gh ready", theme::green(), theme::green_soft(), theme::green_border())
                         }
                         Some(false) => tag_pill(
                             "gh CLI unavailable",
-                            theme::AMBER,
-                            theme::AMBER_SOFT,
-                            theme::AMBER_BORDER,
+                            theme::amber(),
+                            theme::amber_soft(),
+                            theme::amber_border(),
                         ),
                         None => tag_pill(
                             "checking gh…",
-                            theme::TEXT_MUTED,
-                            theme::BG_CARD,
-                            theme::BORDER,
+                            theme::text_muted(),
+                            theme::bg_card(),
+                            theme::border(),
                         ),
                     }),
             )
@@ -3003,13 +4071,13 @@ impl Shell {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(theme::RED))
+                            .text_color(rgb(theme::red()))
                             .child(format!("Could not load runs: {error}")),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Ensure the GitHub CLI is signed in and this repository has a GitHub remote."),
                     ),
             );
@@ -3024,13 +4092,13 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("Workflow runs not loaded yet"),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Press Refresh to query recent runs via GitHub CLI."),
                     ),
             );
@@ -3040,7 +4108,7 @@ impl Shell {
                     .px_3()
                     .py_4()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No workflow runs found for this repository."),
             );
         }
@@ -3074,8 +4142,8 @@ impl Shell {
                 .px_3()
                 .py(px(5.))
                 .cursor_pointer()
-                .when(selected, |el| el.bg(rgb(theme::BG_CARD)))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .when(selected, |el| el.bg(rgb(theme::bg_card())))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(
                     div()
                         .w(px(10.))
@@ -3094,7 +4162,7 @@ impl Shell {
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::text()))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(truncate(workflow_name, 32)),
@@ -3102,7 +4170,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(theme::text_soft()))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(truncate(title, 52)),
@@ -3110,7 +4178,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(truncate(&meta, 60)),
@@ -3190,7 +4258,7 @@ impl Shell {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::text()))
                                     .child(format!("#{run_id} {workflow_label}")),
                             )
                             .child(tag_pill(state.clone(), fg, bg, border)),
@@ -3204,27 +4272,27 @@ impl Shell {
                             .flex_wrap()
                             .child(tag_pill(
                                 format!("branch {}", run.head_branch),
-                                theme::CYAN,
-                                theme::BG_CARD,
-                                theme::BORDER_STRONG,
+                                theme::cyan(),
+                                theme::bg_card(),
+                                theme::border_strong(),
                             ))
                             .child(tag_pill(
                                 format!("event {}", run.event),
-                                theme::PURPLE,
-                                theme::PURPLE_SOFT,
-                                theme::PURPLE_BORDER,
+                                theme::purple(),
+                                theme::purple_soft(),
+                                theme::purple_border(),
                             ))
                             .child(
                                 div()
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(format!("created {}", run.created_at)),
                             )
                             .when(!run.updated_at.trim().is_empty(), |el| {
                                 el.child(
                                     div()
                                         .text_size(px(9.))
-                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child(format!("updated {}", run.updated_at)),
                                 )
                             }),
@@ -3233,7 +4301,7 @@ impl Shell {
                     run_head = run_head.child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(run.display_title.clone()),
                     );
                 }
@@ -3246,7 +4314,7 @@ impl Shell {
                     content = content.child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Loading jobs…"),
                     );
                 }
@@ -3259,9 +4327,9 @@ impl Shell {
                         .gap_1()
                         .p_2()
                         .rounded_sm()
-                        .bg(rgb(theme::BG_PANEL))
+                        .bg(rgb(theme::bg_panel()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_SOFT))
+                        .border_color(rgb(theme::border_soft()))
                         .child(
                             div()
                                 .flex()
@@ -3273,7 +4341,7 @@ impl Shell {
                                     div()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .text_color(rgb(theme::text_soft()))
                                         .child(job.name.clone()),
                                 )
                                 .child(tag_pill(job_state, jfg, jbg, jborder)),
@@ -3294,7 +4362,7 @@ impl Shell {
                                         .flex_none()
                                         .font_family(mono_font())
                                         .text_size(px(9.))
-                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child(format!("{}. ", step.number)),
                                 )
                                 .child(
@@ -3302,7 +4370,7 @@ impl Shell {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .text_color(rgb(theme::text_soft()))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .child(truncate(&step.name, 48)),
@@ -3346,9 +4414,9 @@ impl Shell {
                         .flex_col()
                         .py_1()
                         .rounded_sm()
-                        .bg(rgb(theme::BG_CODE))
+                        .bg(rgb(theme::bg_code()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_SOFT));
+                        .border_color(rgb(theme::border_soft()));
                     for (lidx, line) in log.lines().take(1200).enumerate() {
                         box_el = box_el.child(log_line_row(lidx + 1, line));
                     }
@@ -3358,7 +4426,7 @@ impl Shell {
                                 .px_3()
                                 .py_1()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(format!("… {} more lines truncated", total - 1200)),
                         );
                     }
@@ -3367,7 +4435,7 @@ impl Shell {
                     content = content.child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Use Load log or Failed steps above to fetch the run log via GitHub CLI."),
                     );
                 }
@@ -3383,12 +4451,12 @@ impl Shell {
                             .py_2()
                             .flex_none()
                             .border_b_1()
-                            .border_color(rgb(theme::BORDER_SOFT))
+                            .border_color(rgb(theme::border_soft()))
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .text_color(rgb(theme::text_soft()))
                                     .child("RUN DETAILS"),
                             )
                             .child(buttons),
@@ -3412,7 +4480,7 @@ impl Shell {
                         .items_center()
                         .justify_center()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("Run not found in the loaded list."),
                 );
             }
@@ -3424,7 +4492,7 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Select a workflow run above to inspect jobs and logs."),
             );
         }
@@ -3444,9 +4512,9 @@ impl Shell {
                     .justify_between()
                     .gap_3()
                     .px_3()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(theme::bg_panel()))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(
                         div()
                             .flex()
@@ -3458,14 +4526,14 @@ impl Shell {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::text()))
                                     .child("Workflow runs"),
                             )
                             .when_some(self.git.job_status.clone(), |el, status| {
                                 el.child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::CYAN))
+                                        .text_color(rgb(theme::cyan()))
                                         .child(truncate(&status, 48)),
                                 )
                             }),
@@ -3485,9 +4553,9 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .min_h_0()
-                    .bg(rgb(theme::BG_PANEL))
+                    .bg(rgb(theme::bg_panel()))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .child(
                         div()
                             .id("git-runs-scroll")
@@ -3532,7 +4600,7 @@ fn detail_row(label: &str, value: &str, mono: bool) -> Div {
         .flex_1()
         .min_w_0()
         .text_size(px(11.))
-        .text_color(rgb(theme::TEXT_SOFT))
+        .text_color(rgb(theme::text_soft()))
         .whitespace_nowrap()
         .overflow_hidden()
         .child(truncate(value, 90));
@@ -3550,7 +4618,7 @@ fn detail_row(label: &str, value: &str, mono: bool) -> Div {
                 .flex_none()
                 .text_size(px(9.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(label.to_string()),
         )
         .child(value_el)
@@ -3559,21 +4627,21 @@ fn detail_row(label: &str, value: &str, mono: bool) -> Div {
 fn commit_status_glyph(status: &str) -> (String, u32) {
     let first = status.chars().next().unwrap_or('M');
     match first {
-        'A' => ("A".to_string(), theme::GREEN),
-        'D' => ("D".to_string(), theme::RED),
-        'R' => ("R".to_string(), theme::BLUE),
-        'C' => ("C".to_string(), theme::BLUE),
-        'T' => ("T".to_string(), theme::AMBER),
-        _ => ("M".to_string(), theme::AMBER),
+        'A' => ("A".to_string(), theme::green()),
+        'D' => ("D".to_string(), theme::red()),
+        'R' => ("R".to_string(), theme::blue()),
+        'C' => ("C".to_string(), theme::blue()),
+        'T' => ("T".to_string(), theme::amber()),
+        _ => ("M".to_string(), theme::amber()),
     }
 }
 
 fn tree_kind_glyph(kind: &str) -> (&'static str, u32) {
     match kind {
-        "blob" => ("▤", theme::TEXT_MUTED),
-        "tree" => ("▸", theme::BLUE),
-        "commit" => ("◈", theme::PURPLE),
-        _ => ("·", theme::TEXT_DIM),
+        "blob" => ("▤", theme::text_muted()),
+        "tree" => ("▸", theme::blue()),
+        "commit" => ("◈", theme::purple()),
+        _ => ("·", theme::text_dim()),
     }
 }
 
@@ -3596,15 +4664,15 @@ fn log_line_color(line: &str) -> u32 {
         || lower.contains("failed")
         || lower.contains("failure")
     {
-        theme::RED
+        theme::red()
     } else if line.contains("##[warning]") || lower.contains("warning:") {
-        theme::AMBER
+        theme::amber()
     } else if line.contains("##[group]") || line.starts_with("Run ") || line.starts_with("Job ") {
-        theme::CYAN
+        theme::cyan()
     } else if line.contains("##[notice]") || lower.contains("success") {
-        theme::GREEN
+        theme::green()
     } else {
-        theme::TEXT_SOFT
+        theme::text_soft()
     }
 }
 
@@ -3622,7 +4690,7 @@ fn log_line_row(number: usize, line: &str) -> Div {
                 .font_family(mono_font())
                 .text_size(px(10.))
                 .line_height(px(16.))
-                .text_color(rgb(0x46535f))
+                .text_color(rgb(theme::text_dim()))
                 .child(number.to_string()),
         )
         .child(
@@ -3653,7 +4721,53 @@ fn diff_line_row(number: usize, line: &str) -> Div {
                 .font_family(mono_font())
                 .text_size(px(10.))
                 .line_height(px(17.))
-                .text_color(rgb(0x46535f))
+                .text_color(rgb(theme::text_dim()))
+                .child(number.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(mono_font())
+                .text_size(px(11.))
+                .line_height(px(17.))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_color(rgb(diff_line_color(line)))
+                .child(line.to_string()),
+        )
+}
+
+fn diff_hunk_line_row(number: usize, line: &str, selected: bool) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .when(selected, |el| el.bg(rgb(theme::purple_soft())))
+        .child(
+            div()
+                .w(px(14.))
+                .flex_none()
+                .font_family(mono_font())
+                .text_size(px(10.))
+                .line_height(px(17.))
+                .text_color(rgb(if selected {
+                    theme::cyan()
+                } else {
+                    theme::text_dim()
+                }))
+                .child(if selected { "▸" } else { "" }),
+        )
+        .child(
+            div()
+                .w(px(36.))
+                .flex_none()
+                .pr_2()
+                .text_right()
+                .font_family(mono_font())
+                .text_size(px(10.))
+                .line_height(px(17.))
+                .text_color(rgb(theme::text_dim()))
                 .child(number.to_string()),
         )
         .child(
@@ -4260,7 +5374,7 @@ fn split_diff_cell(
         .gap_2()
         .when_some(bg, |el, color| el.bg(rgb(color)));
     if border_left {
-        cell = cell.border_l_1().border_color(rgb(theme::BORDER_SOFT));
+        cell = cell.border_l_1().border_color(rgb(theme::border_soft()));
     }
     cell.child(
         div()
@@ -4269,7 +5383,7 @@ fn split_diff_cell(
             .text_right()
             .font_family(mono_font())
             .text_size(px(10.))
-            .text_color(rgb(theme::TEXT_DIM))
+            .text_color(rgb(theme::text_dim()))
             .child(line_no.map(|n| n.to_string()).unwrap_or_default()),
     )
     .child(
@@ -4341,14 +5455,14 @@ fn render_git_split_diff(text: &str) -> Div {
                 left.map(|(n, _)| n),
                 left.map(|(_, s)| format!("-{s}")),
                 if left.is_some() {
-                    theme::RED
+                    theme::red()
                 } else {
-                    theme::TEXT_DIM
+                    theme::text_dim()
                 },
                 Some(if left.is_some() {
-                    0x2b171b
+                    theme::red_soft()
                 } else {
-                    theme::BG_DEEP
+                    theme::bg_deep()
                 }),
                 false,
             );
@@ -4356,14 +5470,14 @@ fn render_git_split_diff(text: &str) -> Div {
                 right.map(|(n, _)| n),
                 right.map(|(_, s)| format!("+{s}")),
                 if right.is_some() {
-                    theme::GREEN
+                    theme::green()
                 } else {
-                    theme::TEXT_DIM
+                    theme::text_dim()
                 },
                 Some(if right.is_some() {
-                    0x13271e
+                    theme::green_soft()
                 } else {
-                    theme::BG_DEEP
+                    theme::bg_deep()
                 }),
                 true,
             );
@@ -4389,7 +5503,7 @@ fn render_git_split_diff(text: &str) -> Div {
                 break;
             }
             in_hunk = false;
-            rows = rows.child(split_diff_meta_row(line, theme::BG_PANEL, theme::TEXT_DIM));
+            rows = rows.child(split_diff_meta_row(line, theme::bg_panel(), theme::text_dim()));
             emitted += 1;
             continue;
         }
@@ -4411,7 +5525,7 @@ fn render_git_split_diff(text: &str) -> Div {
                 truncated = true;
                 break;
             }
-            rows = rows.child(split_diff_meta_row(line, theme::BG_PANEL, theme::TEXT_DIM));
+            rows = rows.child(split_diff_meta_row(line, theme::bg_panel(), theme::text_dim()));
             emitted += 1;
             continue;
         }
@@ -4437,7 +5551,7 @@ fn render_git_split_diff(text: &str) -> Div {
                     }
                 }
             }
-            rows = rows.child(split_diff_meta_row(line, theme::BLUE_SOFT, theme::BLUE));
+            rows = rows.child(split_diff_meta_row(line, theme::blue_soft(), theme::blue()));
             emitted += 1;
             continue;
         }
@@ -4476,14 +5590,14 @@ fn render_git_split_diff(text: &str) -> Div {
         let l_cell = split_diff_cell(
             Some(old_ln),
             Some(rest.to_string()),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
             None,
             false,
         );
         let r_cell = split_diff_cell(
             Some(new_ln),
             Some(rest.to_string()),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
             None,
             true,
         );
@@ -4501,7 +5615,7 @@ fn render_git_split_diff(text: &str) -> Div {
                 .px_3()
                 .py_1()
                 .text_size(px(10.))
-                .text_color(rgb(theme::AMBER))
+                .text_color(rgb(theme::amber()))
                 .child(format!(
                     "Split diff truncated at {MAX_SPLIT_DIFF_ROWS} rows. Use Unified view for the full diff."
                 )),

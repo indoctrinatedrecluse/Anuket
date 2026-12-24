@@ -1105,6 +1105,16 @@ fn parse_js(output: &str) -> ParsedTestOutput {
 // Running test runners
 // ---------------------------------------------------------------------------
 
+/// Full captured output plus the parsed summary for one runner invocation.
+/// Used by the Test Explorer, which shows the raw console output alongside
+/// per-case statuses.
+#[derive(Debug, Clone)]
+pub struct TestRunCapture {
+    pub summary: TestRunSummary,
+    /// Runner output (stdout + stderr), bounded to the parser cap.
+    pub output: String,
+}
+
 fn cap_middle(text: &str, max_chars: usize) -> String {
     let total = text.chars().count();
     if total <= max_chars {
@@ -1140,6 +1150,27 @@ pub async fn run_test_runner(
     timeout_secs: u64,
     cancel: &CancellationToken,
 ) -> TestRunSummary {
+    execute_test_runner(root, runner, timeout_secs, cancel).await.0
+}
+
+/// Like [`run_test_runner`], also returning the bounded raw runner output so
+/// callers can render a test console.
+pub async fn run_test_runner_capture(
+    root: &Path,
+    runner: &TestRunner,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> TestRunCapture {
+    let (summary, output) = execute_test_runner(root, runner, timeout_secs, cancel).await;
+    TestRunCapture { summary, output }
+}
+
+async fn execute_test_runner(
+    root: &Path,
+    runner: &TestRunner,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> (TestRunSummary, String) {
     let started = Instant::now();
     let cwd = plain_path(root);
     let mut command = Command::new(&runner.program);
@@ -1205,9 +1236,10 @@ pub async fn run_test_runner(
         }
         combined.push_str(error);
     }
-    let parsed = parse_runner_output(runner, &cap_middle(&combined, MAX_RUNNER_OUTPUT_CHARS));
+    let bounded = cap_middle(&combined, MAX_RUNNER_OUTPUT_CHARS);
+    let parsed = parse_runner_output(runner, &bounded);
     let success = exit_code == 0 && !timed_out && !cancelled && spawn_error.is_none();
-    TestRunSummary {
+    let summary = TestRunSummary {
         runner: runner.clone(),
         passed: parsed.passed,
         failed: parsed.failed,
@@ -1219,7 +1251,8 @@ pub async fn run_test_runner(
         cancelled,
         duration_ms: started.elapsed().as_millis() as u64,
         output_excerpt: cap_middle(&combined, MAX_EXCERPT_CHARS),
-    }
+    };
+    (summary, bounded)
 }
 
 /// Run every runner sequentially and collect one summary per runner.

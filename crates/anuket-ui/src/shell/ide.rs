@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
-use anuket_editor::Document;
+use anuket_editor::{Document, newline_with_indent};
 use anuket_ide::{
     ActionKind, CompletionItem, CompletionKind, Diagnostic, DiagnosticSeverity, ExtensionKind,
     ExtensionManager, FileResolution, HighlightKind, IdeFocusPlan, LspCompletionItem, LspManager,
@@ -24,11 +24,21 @@ use gpui::{Context, KeyDownEvent, Modifiers, ScrollHandle};
 
 use crate::Surface;
 use crate::shell::Shell;
+use crate::shell::mcp::McpInput;
 use crate::shell::widgets::truncate;
 
 pub(crate) const SEARCH_HIT_LIMIT: usize = 300;
 pub(crate) const SEARCH_FILE_LIMIT: usize = 4000;
 pub(crate) const SEARCH_FILE_BYTES: u64 = 512 * 1024;
+pub(crate) const FIND_MATCH_LIMIT: usize = 2000;
+/// Maximum retained debug console entries (oldest dropped first).
+pub(crate) const DEBUG_CONSOLE_LIMIT: usize = 200;
+/// Maximum characters accepted in a console or watch expression.
+pub(crate) const DEBUG_INPUT_MAX_CHARS: usize = 400;
+/// Maximum remembered debug console submissions for history recall.
+pub(crate) const DEBUG_HISTORY_LIMIT: usize = 80;
+/// Maximum watch expressions per workspace session.
+pub(crate) const DEBUG_WATCH_LIMIT: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IdePanel {
@@ -38,18 +48,20 @@ pub(crate) enum IdePanel {
     Problems,
     Debug,
     Extensions,
+    Mcp,
     Sdk,
     Context,
 }
 
 impl IdePanel {
-    pub(crate) const ALL: [IdePanel; 8] = [
+    pub(crate) const ALL: [IdePanel; 9] = [
         IdePanel::Explorer,
         IdePanel::Outline,
         IdePanel::Search,
         IdePanel::Problems,
         IdePanel::Debug,
         IdePanel::Extensions,
+        IdePanel::Mcp,
         IdePanel::Sdk,
         IdePanel::Context,
     ];
@@ -62,6 +74,7 @@ impl IdePanel {
             IdePanel::Problems => "Problems",
             IdePanel::Debug => "Debug",
             IdePanel::Extensions => "Extensions",
+            IdePanel::Mcp => "MCP Servers",
             IdePanel::Sdk => "SDK & Toolchains",
             IdePanel::Context => "Context Handoff",
         }
@@ -75,6 +88,7 @@ impl IdePanel {
             IdePanel::Problems => "PROB",
             IdePanel::Debug => "DBG",
             IdePanel::Extensions => "EXT",
+            IdePanel::Mcp => "MCP",
             IdePanel::Sdk => "SDK",
             IdePanel::Context => "CTX",
         }
@@ -88,6 +102,7 @@ impl IdePanel {
             IdePanel::Problems => "!",
             IdePanel::Debug => "◉",
             IdePanel::Extensions => "⊞",
+            IdePanel::Mcp => "◈",
             IdePanel::Sdk => "⚙",
             IdePanel::Context => "⇄",
         }
@@ -101,6 +116,7 @@ impl IdePanel {
             IdePanel::Problems => "problems",
             IdePanel::Debug => "debug",
             IdePanel::Extensions => "extensions",
+            IdePanel::Mcp => "mcp",
             IdePanel::Sdk => "sdk",
             IdePanel::Context => "context",
         }
@@ -114,6 +130,7 @@ impl IdePanel {
             "problems" | "diagnostics" => Some(IdePanel::Problems),
             "debug" | "dap" | "breakpoints" => Some(IdePanel::Debug),
             "extensions" | "ext" => Some(IdePanel::Extensions),
+            "mcp" | "mcp-servers" | "servers" => Some(IdePanel::Mcp),
             "sdk" | "toolchains" => Some(IdePanel::Sdk),
             "context" | "handoff" => Some(IdePanel::Context),
             _ => None,
@@ -126,6 +143,35 @@ pub(crate) enum IdeFocus {
     Editor,
     Terminal,
     Search,
+    Debug,
+    Mcp,
+}
+
+/// Which debug panel input line currently captures keystrokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DebugInput {
+    #[default]
+    None,
+    Console,
+    Watch,
+}
+
+/// One evaluated debug console expression.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DebugConsoleEntry {
+    pub(crate) expression: String,
+    pub(crate) result: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+/// A watch expression plus its most recent evaluation against the paused frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WatchEntry {
+    pub(crate) expression: String,
+    pub(crate) value: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -157,11 +203,228 @@ pub(crate) struct SearchState {
     pub(crate) results: Vec<SearchHit>,
     pub(crate) selected: usize,
     pub(crate) case_sensitive: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) regex: bool,
     pub(crate) scanned_files: usize,
     pub(crate) truncated: bool,
     pub(crate) ran: bool,
     /// True when keystrokes edit the replacement field instead of the query.
     pub(crate) editing_replace: bool,
+}
+
+/// One search match in char coordinates plus byte offsets into the searched
+/// document text (byte offsets support capture-aware regex replacement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TextMatch {
+    pub(crate) start_row: usize,
+    pub(crate) start_col: usize,
+    pub(crate) end_row: usize,
+    pub(crate) end_col: usize,
+    pub(crate) start_byte: usize,
+    pub(crate) end_byte: usize,
+}
+
+/// Secondary cursor position (the primary cursor lives on `EditorTab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CursorPos {
+    pub(crate) row: usize,
+    pub(crate) col: usize,
+    pub(crate) anchor: Option<(usize, usize)>,
+}
+
+impl CursorPos {
+    pub(crate) fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.anchor?;
+        let cursor = (self.row, self.col);
+        if anchor == cursor {
+            return None;
+        }
+        if anchor <= cursor {
+            Some((anchor, cursor))
+        } else {
+            Some((cursor, anchor))
+        }
+    }
+}
+
+/// In-file find/replace widget state for the active editor tab.
+#[derive(Debug, Clone)]
+pub(crate) struct FindState {
+    pub(crate) visible: bool,
+    pub(crate) query: String,
+    pub(crate) replace: String,
+    pub(crate) case_sensitive: bool,
+    pub(crate) whole_word: bool,
+    pub(crate) regex: bool,
+    pub(crate) editing_replace: bool,
+    pub(crate) matches: Vec<TextMatch>,
+    pub(crate) active: usize,
+    pub(crate) error: Option<String>,
+    /// Workspace-relative path the `matches` were computed against.
+    pub(crate) path: Option<String>,
+}
+
+impl Default for FindState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            query: String::new(),
+            replace: String::new(),
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            editing_replace: false,
+            matches: Vec::new(),
+            active: 0,
+            error: None,
+            path: None,
+        }
+    }
+}
+
+/// Inline agent composer (Ctrl+K) captured against the active editor tab.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InlineComposerState {
+    pub(crate) open: bool,
+    pub(crate) draft: String,
+    pub(crate) path: String,
+    pub(crate) language: String,
+    /// 1-based inclusive selection line range when the selection is non-empty.
+    pub(crate) selection: Option<(usize, usize)>,
+    /// 1-based line under the cursor when there is no selection.
+    pub(crate) line: usize,
+    /// Selected text (or the current line) captured when the composer opened.
+    pub(crate) excerpt: String,
+    pub(crate) status: Option<String>,
+}
+
+impl InlineComposerState {
+    pub(crate) fn scope_label(&self) -> String {
+        match self.selection {
+            Some((start, end)) if start == end => format!("{} · line {start}", self.path),
+            Some((start, end)) => format!("{} · lines {start}-{end}", self.path),
+            None => format!("{} · line {}", self.path, self.line),
+        }
+    }
+}
+
+/// Persisted editor session stored in `<workspace>/.anuket/session.json`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionTab {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) cursor_row: usize,
+    #[serde(default)]
+    pub(crate) cursor_col: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionPrefs {
+    #[serde(default)]
+    pub(crate) tabs: Vec<SessionTab>,
+    #[serde(default)]
+    pub(crate) active_path: Option<String>,
+    #[serde(default)]
+    pub(crate) split_path: Option<String>,
+    #[serde(default)]
+    pub(crate) panel: Option<String>,
+    #[serde(default)]
+    pub(crate) show_terminal: Option<bool>,
+    #[serde(default)]
+    pub(crate) recent_files: Vec<String>,
+    #[serde(default)]
+    pub(crate) watches: Vec<String>,
+}
+
+impl SessionPrefs {
+    pub(crate) fn load(root: &str) -> Self {
+        if root.trim().is_empty() {
+            return Self::default();
+        }
+        let path = Path::new(root).join(".anuket").join("session.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn save(&self, root: &str) {
+        if root.trim().is_empty() {
+            return;
+        }
+        let dir = Path::new(root).join(".anuket");
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(dir.join("session.json"), text);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QuickPickItem {
+    pub(crate) label: String,
+    pub(crate) detail: String,
+    /// Target opened when the item is accepted: relative path, 1-based line,
+    /// 0-based char column.
+    pub(crate) target: Option<(String, usize, usize)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QuickPickState {
+    pub(crate) title: String,
+    pub(crate) items: Vec<QuickPickItem>,
+    /// Indices into `items` matching `query`, best match first.
+    pub(crate) filtered: Vec<usize>,
+    pub(crate) query: String,
+    pub(crate) selected: usize,
+    pub(crate) visible: bool,
+}
+
+impl QuickPickState {
+    /// Recompute `filtered` from the current query and clamp `selected`.
+    pub(crate) fn refresh(&mut self) {
+        let query = self.query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            self.filtered = (0..self.items.len()).collect();
+        } else {
+            let mut scored: Vec<(i32, usize)> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let haystack = format!("{} {}", item.label, item.detail).to_ascii_lowercase();
+                    fuzzy_score(&query, &haystack).map(|score| (score, idx))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            self.filtered = scored.into_iter().map(|(_, idx)| idx).collect();
+        }
+        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SignatureState {
+    pub(crate) help: Option<anuket_ide::LspSignatureHelp>,
+    pub(crate) visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LspPromptKind {
+    Rename,
+}
+
+/// Modal text prompt for language-server operations that need user input.
+#[derive(Debug, Clone)]
+pub(crate) struct LspPromptState {
+    pub(crate) kind: LspPromptKind,
+    pub(crate) title: String,
+    pub(crate) text: String,
+    pub(crate) path: String,
+    pub(crate) language_id: String,
+    /// 0-based line and UTF-16 character offset of the symbol to rename.
+    pub(crate) row: u32,
+    pub(crate) position: u32,
 }
 
 pub(crate) struct TerminalTab {
@@ -189,6 +452,8 @@ pub(crate) struct EditorTab {
     pub(crate) cursor_row: usize,
     pub(crate) cursor_col: usize,
     pub(crate) anchor: Option<(usize, usize)>,
+    /// Additional cursors/selections for multi-cursor editing.
+    pub(crate) extra_cursors: Vec<CursorPos>,
     pub(crate) highlight: Vec<Vec<Span>>,
     pub(crate) highlight_version: u64,
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -315,6 +580,7 @@ pub(crate) struct IdeState {
     pub(crate) explorer_scroll: ScrollHandle,
     pub(crate) problems_scroll: ScrollHandle,
     pub(crate) ext_scroll: ScrollHandle,
+    pub(crate) mcp_scroll: ScrollHandle,
     pub(crate) sdk_scroll: ScrollHandle,
     pub(crate) next_terminal_id: u64,
     pub(crate) problems_show_errors: bool,
@@ -325,6 +591,8 @@ pub(crate) struct IdeState {
     pub(crate) ext_kind_filter: Option<ExtensionKind>,
     pub(crate) ext_status: Option<String>,
     pub(crate) sdk_message: Option<String>,
+    /// MCP server list, add form and probe statuses.
+    pub(crate) mcp: crate::shell::mcp::McpState,
     pub(crate) initialized: bool,
     /// Language-server clients for the open workspace (lazy).
     pub(crate) lsp: Option<LspManager>,
@@ -349,12 +617,47 @@ pub(crate) struct IdeState {
     /// Selected index into `ide_dap_available_adapters()`.
     pub(crate) dap_adapter_idx: usize,
     pub(crate) debug_scroll: ScrollHandle,
+    /// Debug console entries, oldest first (bounded by `DEBUG_CONSOLE_LIMIT`).
+    pub(crate) debug_console: Vec<DebugConsoleEntry>,
+    pub(crate) debug_console_input: String,
+    /// Previous console submissions for Up/Down recall, oldest first.
+    pub(crate) debug_console_history: Vec<String>,
+    /// Position in `debug_console_history` counted from the newest (0 = latest).
+    pub(crate) debug_console_history_pos: Option<usize>,
+    pub(crate) debug_console_scroll: ScrollHandle,
+    /// Watch expressions evaluated against the paused frame.
+    pub(crate) debug_watches: Vec<WatchEntry>,
+    pub(crate) debug_watch_input: String,
+    pub(crate) debug_input: DebugInput,
     /// Cached real `git blame` line summary `(rel_path, line_1based, text)`.
     pub(crate) blame_info: Option<(String, u32, String)>,
     /// Cached conflict audit refreshed whenever extensions or SDK state change.
     pub(crate) ext_audit: anuket_ide::ConflictAudit,
     /// Cached installed/missing toolchain report per enabled extension.
     pub(crate) ext_toolchains: Vec<anuket_ide::ExtensionToolchainReport>,
+    /// Modal quick-pick list (references, document/workspace symbols).
+    pub(crate) quick_pick: QuickPickState,
+    /// Active language-server text prompt (rename).
+    pub(crate) lsp_prompt: Option<LspPromptState>,
+    /// Signature-help popup for the call at the cursor.
+    pub(crate) signature: SignatureState,
+    /// Format the active buffer with its language server before saving.
+    pub(crate) format_on_save: bool,
+    /// In-file find/replace widget for the active tab.
+    pub(crate) find: FindState,
+    /// Inline agent composer (Ctrl+K) for the active tab.
+    pub(crate) inline: InlineComposerState,
+    /// Secondary split-pane tab index (shares the same tab model).
+    pub(crate) split_tab: Option<usize>,
+    /// Primary pane's tab while the split pane owns `active_tab`.
+    pub(crate) split_primary_tab: Option<usize>,
+    /// True while keyboard/editing focus is in the split pane.
+    pub(crate) split_focused: bool,
+    pub(crate) split_scroll: ScrollHandle,
+    /// Recently opened files, most recent first (persisted in the session).
+    pub(crate) recent_files: Vec<String>,
+    /// True while restoring a persisted session (suppresses intermediate saves).
+    pub(crate) restoring_session: bool,
 }
 
 impl IdeState {
@@ -377,6 +680,7 @@ impl IdeState {
             explorer_scroll: ScrollHandle::new(),
             problems_scroll: ScrollHandle::new(),
             ext_scroll: ScrollHandle::new(),
+            mcp_scroll: ScrollHandle::new(),
             sdk_scroll: ScrollHandle::new(),
             next_terminal_id: 0,
             problems_show_errors: true,
@@ -387,6 +691,7 @@ impl IdeState {
             ext_kind_filter: None,
             ext_status: None,
             sdk_message: None,
+            mcp: crate::shell::mcp::McpState::new(),
             initialized: false,
             lsp: None,
             lsp_generation: 0,
@@ -401,9 +706,29 @@ impl IdeState {
             dap_status: None,
             dap_adapter_idx: 0,
             debug_scroll: ScrollHandle::new(),
+            debug_console: Vec::new(),
+            debug_console_input: String::new(),
+            debug_console_history: Vec::new(),
+            debug_console_history_pos: None,
+            debug_console_scroll: ScrollHandle::new(),
+            debug_watches: Vec::new(),
+            debug_watch_input: String::new(),
+            debug_input: DebugInput::None,
             blame_info: None,
             ext_audit: anuket_ide::ConflictAudit::default(),
             ext_toolchains: Vec::new(),
+            quick_pick: QuickPickState::default(),
+            lsp_prompt: None,
+            signature: SignatureState::default(),
+            format_on_save: true,
+            find: FindState::default(),
+            inline: InlineComposerState::default(),
+            split_tab: None,
+            split_primary_tab: None,
+            split_focused: false,
+            split_scroll: ScrollHandle::new(),
+            recent_files: Vec::new(),
+            restoring_session: false,
         }
     }
 }
@@ -414,31 +739,31 @@ impl IdeState {
 
 pub(crate) fn highlight_color(kind: HighlightKind) -> u32 {
     match kind {
-        HighlightKind::Plain => crate::theme::TEXT,
-        HighlightKind::Keyword => 0xc39bff,
-        HighlightKind::Type => 0x7dd3fc,
-        HighlightKind::String => 0xe0b57a,
-        HighlightKind::Comment => 0x5f7a6c,
-        HighlightKind::Number => 0xf2a65a,
-        HighlightKind::Function => 0x79c9ff,
-        HighlightKind::Macro => 0xff9f43,
-        HighlightKind::Attribute => 0xffb86c,
-        HighlightKind::Operator => 0x9fb0c0,
-        HighlightKind::Punctuation => 0x8190a0,
-        HighlightKind::Constant => 0xd5c8ff,
-        HighlightKind::Tag => 0x7ee787,
-        HighlightKind::Property => 0x9cdcfe,
-        HighlightKind::Key => 0xb7a6ff,
-        HighlightKind::Heading => 0x7dd3fc,
+        HighlightKind::Plain => crate::theme::text(),
+        HighlightKind::Keyword => crate::theme::syntax_keyword(),
+        HighlightKind::Type => crate::theme::syntax_function(),
+        HighlightKind::String => crate::theme::syntax_string(),
+        HighlightKind::Comment => crate::theme::syntax_comment(),
+        HighlightKind::Number => crate::theme::syntax_control(),
+        HighlightKind::Function => crate::theme::syntax_function(),
+        HighlightKind::Macro => crate::theme::orange(),
+        HighlightKind::Attribute => crate::theme::syntax_control(),
+        HighlightKind::Operator => crate::theme::text_muted(),
+        HighlightKind::Punctuation => crate::theme::text_muted(),
+        HighlightKind::Constant => crate::theme::syntax_variable(),
+        HighlightKind::Tag => crate::theme::green(),
+        HighlightKind::Property => crate::theme::syntax_function(),
+        HighlightKind::Key => crate::theme::syntax_keyword(),
+        HighlightKind::Heading => crate::theme::syntax_function(),
     }
 }
 
 pub(crate) fn severity_color(severity: DiagnosticSeverity) -> u32 {
     match severity {
-        DiagnosticSeverity::Error => crate::theme::RED,
-        DiagnosticSeverity::Warning => crate::theme::AMBER,
-        DiagnosticSeverity::Info => crate::theme::BLUE,
-        DiagnosticSeverity::Hint => crate::theme::CYAN,
+        DiagnosticSeverity::Error => crate::theme::red(),
+        DiagnosticSeverity::Warning => crate::theme::amber(),
+        DiagnosticSeverity::Info => crate::theme::blue(),
+        DiagnosticSeverity::Hint => crate::theme::cyan(),
     }
 }
 
@@ -485,6 +810,7 @@ fn clamp_cursor(tab: &mut EditorTab) {
         tab.cursor_row = 0;
         tab.cursor_col = 0;
         tab.anchor = None;
+        tab.extra_cursors.clear();
         return;
     }
     tab.cursor_row = tab.cursor_row.min(rows - 1);
@@ -495,6 +821,74 @@ fn clamp_cursor(tab: &mut EditorTab) {
         let len = tab.doc.line(ar).chars().count();
         tab.anchor = Some((ar, ac.min(len)));
     }
+    tab.extra_cursors.retain(|cursor| cursor.row < rows);
+    for cursor in &mut tab.extra_cursors {
+        let len = tab.doc.line(cursor.row).chars().count();
+        cursor.col = cursor.col.min(len);
+        if let Some((ar, ac)) = cursor.anchor {
+            let ar = ar.min(rows - 1);
+            let len = tab.doc.line(ar).chars().count();
+            cursor.anchor = Some((ar, ac.min(len)));
+        }
+    }
+    // Drop duplicate secondary cursors and any that match the primary cursor.
+    let primary = (tab.cursor_row, tab.cursor_col);
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(primary);
+    tab.extra_cursors.retain(|cursor| seen.insert((cursor.row, cursor.col)));
+}
+
+/// Map a tab index through a single move `from -> to`.
+pub(crate) fn moved_tab_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if to < from && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+/// Every cursor's editable range (normalized start..end) paired with its
+/// active caret position, primary first then secondary cursors in order.
+pub(crate) fn multi_cursor_sites(tab: &EditorTab) -> Vec<(((usize, usize), (usize, usize)), (usize, usize))> {
+    let mut sites = Vec::with_capacity(1 + tab.extra_cursors.len());
+    let primary_cursor = (tab.cursor_row, tab.cursor_col);
+    let primary_range = tab.selection().unwrap_or((primary_cursor, primary_cursor));
+    sites.push((primary_range, primary_cursor));
+    for extra in &tab.extra_cursors {
+        let cursor = (extra.row, extra.col);
+        let range = extra.selection().unwrap_or((cursor, cursor));
+        sites.push((range, cursor));
+    }
+    sites
+}
+
+/// All non-overlapping literal occurrences of `needle` (single line) in
+/// document order, as `(start, end)` char positions.
+pub(crate) fn literal_occurrences(
+    doc: &Document,
+    needle: &str,
+) -> Vec<((usize, usize), (usize, usize))> {
+    let mut out = Vec::new();
+    if needle.is_empty() || needle.contains('\n') {
+        return out;
+    }
+    for row in 0..doc.line_count() {
+        let line = doc.line(row);
+        let mut from = 0usize;
+        while let Some(pos) = line[from..].find(needle) {
+            let start_byte = from + pos;
+            let end_byte = start_byte + needle.len();
+            let start_col = line[..start_byte].chars().count();
+            let end_col = start_col + needle.chars().count();
+            out.push(((row, start_col), (row, end_col)));
+            from = end_byte;
+        }
+    }
+    out
 }
 
 fn char_col_to_utf16(line: &str, char_col: usize) -> u32 {
@@ -532,6 +926,184 @@ fn apply_lsp_edits_to_doc(doc: &mut Document, edits: &[(anuket_ide::LspRange, St
         let sc = utf16_col_to_char_col(&sline, range.start.character);
         let ec = utf16_col_to_char_col(&eline, range.end.character);
         let _ = doc.replace_range(sr, sc, er, ec, new_text);
+    }
+}
+
+/// Subsequence fuzzy score for quick-pick filtering. Every char of `query`
+/// must appear in `candidate` (already lowercased) in order; consecutive and
+/// word-start matches score higher, shorter candidates break ties.
+fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let hay: Vec<(usize, usize, char)> = candidate
+        .char_indices()
+        .map(|(start, ch)| (start, start + ch.len_utf8(), ch.to_ascii_lowercase()))
+        .collect();
+    let mut cursor = 0usize;
+    let mut prev_end: Option<usize> = None;
+    let mut score = 0i32;
+    for q in query.chars() {
+        let mut matched = None;
+        for (pos, (start, end, ch)) in hay.iter().enumerate().skip(cursor) {
+            if *ch == q {
+                matched = Some((pos, *start, *end));
+                break;
+            }
+        }
+        let (pos, start, end) = matched?;
+        cursor = pos + 1;
+        let consecutive = prev_end == Some(start);
+        let word_start = start == 0
+            || hay
+                .get(pos.saturating_sub(1))
+                .map(|(_, _, prev)| !prev.is_alphanumeric())
+                .unwrap_or(false);
+        score += 4 + if consecutive { 12 } else { 0 } + if word_start { 8 } else { 0 };
+        prev_end = Some(end);
+    }
+    score -= (hay.len() as i32) / 8;
+    Some(score)
+}
+
+/// Return the identifier-like word touching `col` (char column) in `line`.
+fn identifier_at(line: &str, col: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let mut start = col.min(chars.len());
+    if start < chars.len() && is_ident(chars[start]) {
+        // Cursor sits on the first character of the identifier.
+    } else if start > 0 && is_ident(chars[start - 1]) {
+        start -= 1;
+    } else {
+        return String::new();
+    }
+    let mut begin = start;
+    while begin > 0 && is_ident(chars[begin - 1]) {
+        begin -= 1;
+    }
+    let mut end = start;
+    while end < chars.len() && is_ident(chars[end]) {
+        end += 1;
+    }
+    chars[begin..end].iter().collect()
+}
+
+/// Return `(truncated line preview, char column)` for a 1-based line in
+/// `rel`, preferring an open tab's in-memory buffer over disk. `utf16_col`
+/// is converted to a scalar-value column.
+fn preview_line_at(
+    tabs: &[EditorTab],
+    root: &Path,
+    rel: &str,
+    line_1based: usize,
+    utf16_col: u32,
+) -> (String, usize) {
+    let row = line_1based.saturating_sub(1);
+    let text = if let Some(tab) = tabs.iter().find(|tab| tab.path == rel) {
+        let row = row.min(tab.doc.line_count().saturating_sub(1));
+        tab.doc.line(row).to_string()
+    } else {
+        let abs = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            root.join(rel)
+        };
+        fs::read_to_string(&abs)
+            .ok()
+            .and_then(|content| content.lines().nth(row).map(ToOwned::to_owned))
+            .unwrap_or_default()
+    };
+    let char_col = utf16_col_to_char_col(&text, utf16_col);
+    (truncate(text.trim(), 84), char_col)
+}
+
+/// Status suffix explaining why a language-server request produced no result.
+fn lsp_status_hint(manager: &LspManager, language_id: &str, what: &str) -> String {
+    match manager.status(language_id) {
+        anuket_ide::LspStatus::Running { program } => format!(" ({program} returned no {what})"),
+        anuket_ide::LspStatus::Starting { program } => format!(" ({program} is still starting)"),
+        anuket_ide::LspStatus::Unavailable { reason } => format!(" ({})", truncate(&reason, 56)),
+        anuket_ide::LspStatus::NotConfigured => " (no language server configured)".to_string(),
+    }
+}
+
+/// Human-readable label for an LSP `SymbolKind`.
+fn symbol_kind_label(kind: u64) -> &'static str {
+    match kind {
+        1 => "File",
+        2 => "Module",
+        3 => "Namespace",
+        4 => "Package",
+        5 => "Class",
+        6 => "Method",
+        7 => "Property",
+        8 => "Field",
+        9 => "Constructor",
+        10 => "Enum",
+        11 => "Interface",
+        12 => "Function",
+        13 => "Variable",
+        14 => "Constant",
+        15 => "String",
+        16 => "Number",
+        17 => "Boolean",
+        18 => "Array",
+        19 => "Object",
+        20 => "Key",
+        21 => "Null",
+        22 => "EnumMember",
+        23 => "Struct",
+        24 => "Event",
+        25 => "Operator",
+        26 => "TypeParameter",
+        _ => "Symbol",
+    }
+}
+
+/// Flatten a hierarchical document-symbol tree into quick-pick items,
+/// indenting nested symbols with two spaces per level.
+fn flatten_document_symbols(
+    symbols: &[anuket_ide::LspDocumentSymbol],
+    depth: usize,
+    path: &str,
+    tabs: &[EditorTab],
+    root: &Path,
+    out: &mut Vec<QuickPickItem>,
+) {
+    for symbol in symbols {
+        let line = symbol.selection_range.start.line as usize + 1;
+        let (preview, char_col) = preview_line_at(
+            tabs,
+            root,
+            path,
+            line,
+            symbol.selection_range.start.character,
+        );
+        let mut detail = format!("L{line} · {}", symbol_kind_label(symbol.kind));
+        if let Some(extra) = symbol
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            detail.push_str(" · ");
+            detail.push_str(&truncate(extra, 32));
+        }
+        if !preview.is_empty() {
+            detail.push_str(" · ");
+            detail.push_str(&preview);
+        }
+        let indent = "  ".repeat(depth.min(6));
+        out.push(QuickPickItem {
+            label: format!("{indent}{}", symbol.name),
+            detail,
+            target: Some((path.to_string(), line, char_col)),
+        });
+        flatten_document_symbols(&symbol.children, depth + 1, path, tabs, root, out);
     }
 }
 
@@ -686,6 +1258,75 @@ pub(crate) fn char_input(key: &str, key_char: Option<&str>, mods: Modifiers) -> 
     None
 }
 
+/// Next position in a recallable history list addressed from the newest entry
+/// (`0` = latest). `None` means "back to the live draft" (past the newest).
+pub(crate) fn debug_history_index(
+    current: Option<usize>,
+    delta: isize,
+    len: usize,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        None => {
+            if delta < 0 {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        Some(pos) => {
+            // Up (`delta < 0`) walks toward older entries (higher index);
+            // Down (`delta > 0`) walks back toward the newest (index 0).
+            let target = pos as isize - delta;
+            if target < 0 {
+                None
+            } else if target as usize >= len {
+                Some(len - 1)
+            } else {
+                Some(target as usize)
+            }
+        }
+    }
+}
+
+/// Maximum characters accepted in the inline composer instruction.
+pub(crate) const INLINE_PROMPT_MAX_CHARS: usize = 2000;
+/// Maximum characters of selected/current-line context attached to a prompt.
+const INLINE_EXCERPT_MAX_CHARS: usize = 4000;
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push_str("\n…");
+    out
+}
+
+/// Build the agent prompt sent by the inline composer: scope + instruction +
+/// the captured selection (or current line) as fenced context.
+pub(crate) fn build_inline_prompt(inline: &InlineComposerState) -> String {
+    let instruction = inline.draft.trim();
+    let scope = match inline.selection {
+        Some((start, end)) if start == end => format!("line {start}"),
+        Some((start, end)) => format!("lines {start}-{end}"),
+        None => format!("line {}", inline.line),
+    };
+    let fence = inline.language.trim();
+    let excerpt = truncate_chars(&inline.excerpt, INLINE_EXCERPT_MAX_CHARS);
+    let label = if inline.selection.is_some() {
+        "Selected text"
+    } else {
+        "Current line"
+    };
+    format!(
+        "Apply this change in `{}` ({scope}):\n{instruction}\n\n{label}:\n```{fence}\n{excerpt}\n```",
+        inline.path
+    )
+}
+
 /// Lowercase `line` using full Unicode folding while recording, for every
 /// folded char, the original byte range it came from: `(fold_start, fold_end,
 /// orig_start, orig_end)`. Expansion such as `İ` -> `i` + combining dot is
@@ -788,6 +1429,156 @@ pub(crate) fn replace_matches(
     (out, count)
 }
 
+/// Compile a search pattern. Literal mode escapes the query; regex mode uses
+/// it verbatim. Case-insensitive matching follows Unicode simple folding.
+pub(crate) fn compile_search_regex(
+    query: &str,
+    case_sensitive: bool,
+    regex_mode: bool,
+) -> Result<regex::Regex, String> {
+    let pattern = if regex_mode {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(4 * 1024 * 1024)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// True when `start..end` sits on word boundaries inside `haystack`.
+pub(crate) fn respects_whole_word(haystack: &str, start: usize, end: usize) -> bool {
+    let before = haystack[..start].chars().next_back();
+    let after = haystack[end..].chars().next();
+    !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+}
+
+fn search_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn search_offset_to_line_col(text: &str, starts: &[usize], offset: usize) -> (usize, usize) {
+    let idx = match starts.binary_search(&offset) {
+        Ok(index) => index,
+        Err(index) => index.saturating_sub(1),
+    };
+    let line_start = starts[idx];
+    let end = offset.min(text.len()).max(line_start);
+    let col = text[line_start..end].chars().count();
+    (idx, col)
+}
+
+/// Find every match of `query` in `text` with char coordinates and byte
+/// offsets. Zero-width matches are skipped. Stops after `limit` matches.
+pub(crate) fn find_text_matches(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex_mode: bool,
+    limit: usize,
+) -> Result<Vec<TextMatch>, String> {
+    if query.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let re = compile_search_regex(query, case_sensitive, regex_mode)?;
+    let starts = search_line_starts(text);
+    let mut out = Vec::new();
+    for found in re.find_iter(text) {
+        if found.start() == found.end() {
+            continue;
+        }
+        if whole_word && !respects_whole_word(text, found.start(), found.end()) {
+            continue;
+        }
+        let (start_row, start_col) = search_offset_to_line_col(text, &starts, found.start());
+        let (end_row, end_col) = search_offset_to_line_col(text, &starts, found.end());
+        out.push(TextMatch {
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+            start_byte: found.start(),
+            end_byte: found.end(),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Replace every match of `query` in `text`. Literal mode inserts the
+/// replacement verbatim; regex mode expands `$1`/`${name}` capture references.
+pub(crate) fn replace_text_matches(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex_mode: bool,
+) -> Result<(String, usize), String> {
+    if query.is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+    let re = compile_search_regex(query, case_sensitive, regex_mode)?;
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    for found in re.find_iter(text) {
+        if found.start() == found.end() {
+            continue;
+        }
+        if whole_word && !respects_whole_word(text, found.start(), found.end()) {
+            continue;
+        }
+        out.push_str(&text[cursor..found.start()]);
+        if regex_mode {
+            let expanded = re.replace(&text[found.start()..found.end()], replacement);
+            out.push_str(&expanded);
+        } else {
+            out.push_str(replacement);
+        }
+        cursor = found.end();
+        count += 1;
+    }
+    out.push_str(&text[cursor..]);
+    Ok((out, count))
+}
+
+/// Matches of a compiled pattern on one line as `(start_byte, end_byte,
+/// char_col)` triples (used by line-oriented workspace search).
+pub(crate) fn find_line_matches(
+    re: &regex::Regex,
+    line: &str,
+    whole_word: bool,
+) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for found in re.find_iter(line) {
+        if found.start() == found.end() {
+            continue;
+        }
+        if whole_word && !respects_whole_word(line, found.start(), found.end()) {
+            continue;
+        }
+        let col = line[..found.start()].chars().count();
+        out.push((found.start(), found.end(), col));
+    }
+    out
+}
+
 /// Parse RFC-4180 style delimited text (CSV/TSV) into rows of fields.
 ///
 /// Handles double-quoted fields, escaped quotes (`""`), embedded delimiters
@@ -858,6 +1649,10 @@ impl Shell {
                 Surface::Ide => self.prepare_ide_focus(cx),
                 Surface::GitStudio => self.prepare_git_surface(cx),
                 Surface::ApiClient => self.prepare_api_surface(cx),
+                Surface::TaskBoard => self.prepare_orchestrator_surface(cx),
+                Surface::TestExplorer => self.prepare_tests_surface(cx),
+                Surface::WorkspaceHealth => self.prepare_health_surface(cx),
+                Surface::ProjectIntelligence => self.symbol_graph_ensure_index(cx),
                 _ => {}
             }
             return;
@@ -870,6 +1665,13 @@ impl Shell {
             Surface::Ide => self.prepare_ide_focus(cx),
             Surface::GitStudio => self.prepare_git_surface(cx),
             Surface::ApiClient => self.prepare_api_surface(cx),
+            Surface::TaskBoard => self.prepare_orchestrator_surface(cx),
+            Surface::TestExplorer => self.prepare_tests_surface(cx),
+            Surface::WorkspaceHealth => self.prepare_health_surface(cx),
+            Surface::ProjectIntelligence => {
+                self.symbol_graph_ensure_index(cx);
+                self.model.ide_focus = self.model.ide_handoff.plan_ide_focus();
+            }
             _ => {
                 self.model.ide_focus = self.model.ide_handoff.plan_ide_focus();
             }
@@ -937,6 +1739,7 @@ impl Shell {
         }
         self.model.ide_focus = self.model.ide_handoff.plan_ide_focus();
         self.model.persist_handoff();
+        self.ide_persist_session();
     }
 
     /// Rebuild the handoff diagnostics list from every open tab plus untouched
@@ -1064,6 +1867,11 @@ impl Shell {
         if self.ide.terminals.is_empty() {
             self.ide_spawn_terminal(cx);
         }
+        if !self.ide.initialized {
+            self.ide.restoring_session = true;
+            self.ide_restore_session(cx);
+            self.ide.restoring_session = false;
+        }
         let plan = self.model.ide_handoff.plan_ide_focus();
         let root = PathBuf::from(&self.model.project_root);
         let mut opened = 0usize;
@@ -1141,10 +1949,12 @@ impl Shell {
         };
         self.model.ide_focus = plan;
         self.ide_sync_extensions();
+        self.ide.mcp.ensure_loaded(&root);
         self.ide.initialized = true;
         self.refresh_ide_diff_baselines();
         self.ide_sync_handoff_diagnostics();
         self.model.persist_handoff();
+        self.ide_persist_session();
         cx.notify();
     }
 
@@ -1169,13 +1979,191 @@ impl Shell {
             self.switch_surface_with_handoff(Surface::Ide, cx);
         }
         self.ide.panel = panel;
-        self.ide.focus = if panel == IdePanel::Search {
-            IdeFocus::Search
+        if panel == IdePanel::Mcp {
+            let root = PathBuf::from(&self.model.project_root);
+            self.ide.mcp.reload(&root);
+            self.ide.mcp.input_focus = None;
+            self.ide.debug_input = DebugInput::None;
+            self.ide.focus = IdeFocus::Mcp;
+            self.ide.status_flash = self.ide.mcp.status.clone();
         } else {
-            IdeFocus::Editor
-        };
+            self.ide.mcp.input_focus = None;
+            self.ide.focus = if panel == IdePanel::Search {
+                self.ide.find.visible = false;
+                self.ide.find.editing_replace = false;
+                self.ide.find.error = None;
+                self.ide.debug_input = DebugInput::None;
+                IdeFocus::Search
+            } else if panel == IdePanel::Debug {
+                self.ide.debug_input = DebugInput::Console;
+                IdeFocus::Debug
+            } else {
+                self.ide.debug_input = DebugInput::None;
+                IdeFocus::Editor
+            };
+        }
         self.ide.completions.visible = false;
         cx.notify();
+    }
+
+    /// Focus the debug console input (opens the IDE Debug panel).
+    pub(crate) fn ide_debug_focus_console(&mut self, cx: &mut Context<Self>) {
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        self.ide.panel = IdePanel::Debug;
+        self.ide.focus = IdeFocus::Debug;
+        self.ide.debug_input = DebugInput::Console;
+        self.ide.completions.visible = false;
+        cx.notify();
+    }
+
+    /// Focus the watch expression input (opens the IDE Debug panel).
+    pub(crate) fn ide_debug_focus_watch(&mut self, cx: &mut Context<Self>) {
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        self.ide.panel = IdePanel::Debug;
+        self.ide.focus = IdeFocus::Debug;
+        self.ide.debug_input = DebugInput::Watch;
+        self.ide.completions.visible = false;
+        cx.notify();
+    }
+
+    pub(crate) fn ide_mcp_ensure_loaded(&mut self) {
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.ensure_loaded(&root);
+    }
+
+    /// Focus the MCP panel and reload `.anuket/mcp.json` from disk.
+    pub(crate) fn ide_mcp_reload(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.panel = IdePanel::Mcp;
+        self.ide.focus = IdeFocus::Mcp;
+        self.ide.debug_input = DebugInput::None;
+        self.ide.mcp.input_focus = None;
+        self.ide.mcp.reload(&root);
+        self.ide.completions.visible = false;
+        self.ide.status_flash = self.ide.mcp.status.clone();
+        cx.notify();
+    }
+
+    /// Focus the MCP panel and open the "Add server" form.
+    pub(crate) fn ide_mcp_open_add(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.ensure_loaded(&root);
+        self.ide.panel = IdePanel::Mcp;
+        self.ide.focus = IdeFocus::Mcp;
+        self.ide.debug_input = DebugInput::None;
+        self.ide.mcp.open_add_form();
+        self.ide.completions.visible = false;
+        cx.notify();
+    }
+
+    /// Focus one input of the add form (opens the form if needed).
+    pub(crate) fn ide_mcp_focus_input(&mut self, input: McpInput, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.ensure_loaded(&root);
+        self.ide.panel = IdePanel::Mcp;
+        self.ide.focus = IdeFocus::Mcp;
+        self.ide.debug_input = DebugInput::None;
+        self.ide.mcp.add_open = true;
+        self.ide.mcp.focus_input(input);
+        self.ide.completions.visible = false;
+        cx.notify();
+    }
+
+    pub(crate) fn ide_mcp_submit_add(&mut self, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.submit_add(&root);
+        self.ide.status_flash = self
+            .ide
+            .mcp
+            .add_error
+            .clone()
+            .or_else(|| self.ide.mcp.status.clone());
+        cx.notify();
+    }
+
+    pub(crate) fn ide_mcp_toggle(&mut self, name: &str, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.toggle(&root, name);
+        self.ide.status_flash = self.ide.mcp.status.clone();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_mcp_remove(&mut self, name: &str, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.remove(&root, name);
+        self.ide.status_flash = self.ide.mcp.status.clone();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_mcp_test(&mut self, name: &str, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.ensure_loaded(&root);
+        self.ide.mcp.start_test(name);
+        self.ide.status_flash = self.ide.mcp.status.clone();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_mcp_test_all(&mut self, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.model.project_root);
+        self.ide.mcp.ensure_loaded(&root);
+        let names: Vec<String> = self
+            .ide
+            .mcp
+            .config
+            .servers
+            .iter()
+            .map(|server| server.name.clone())
+            .collect();
+        if names.is_empty() {
+            self.ide.mcp.status = Some("No MCP servers configured to test".to_string());
+        } else {
+            let mut started = 0usize;
+            for name in &names {
+                if self.ide.mcp.start_test(name) {
+                    started += 1;
+                }
+            }
+            if started == 0 {
+                self.ide.mcp.status = Some("All MCP servers are already being tested".to_string());
+            } else {
+                self.ide.mcp.status = Some(format!(
+                    "Testing {started} MCP server(s) in the background…"
+                ));
+            }
+        }
+        self.ide.status_flash = self.ide.mcp.status.clone();
+        cx.notify();
+    }
+
+    /// Drain background MCP probe results; returns true when any changed.
+    pub(crate) fn drain_mcp(&mut self) -> bool {
+        let changed = self.ide.mcp.drain_probes();
+        if changed {
+            self.ide.status_flash = self.ide.mcp.status.clone();
+        }
+        changed
     }
 
     // -----------------------------------------------------------------------
@@ -1195,6 +2183,9 @@ impl Shell {
         }
         if let Some(existing) = self.ide.tabs.iter().position(|t| t.path == rel) {
             self.ide.active_tab = Some(existing);
+            if self.ide.split_focused {
+                self.ide.split_tab = Some(existing);
+            }
             if let Some(target) = line {
                 let row = {
                     let tab = &self.ide.tabs[existing];
@@ -1211,7 +2202,10 @@ impl Shell {
             if focus_editor {
                 self.ide.focus = IdeFocus::Editor;
             }
+            self.ide_note_recent(&rel);
+            self.ide_find_after_tab_change();
             self.ide_sync_model_document();
+            self.ide_persist_session();
             cx.notify();
             return true;
         }
@@ -1258,6 +2252,7 @@ impl Shell {
             cursor_row: row,
             cursor_col: 0,
             anchor: None,
+            extra_cursors: Vec::new(),
             highlight: highlight_rows,
             highlight_version,
             diagnostics: tab_diagnostics,
@@ -1271,16 +2266,24 @@ impl Shell {
         self.ide.tabs.push(tab);
         let idx = self.ide.tabs.len() - 1;
         self.ide.active_tab = Some(idx);
+        if self.ide.split_focused {
+            self.ide.split_tab = Some(idx);
+        }
         self.ide.completions.visible = false;
         if focus_editor {
             self.ide.focus = IdeFocus::Editor;
         }
         self.ide.editor_scroll.scroll_to_top_of_item(row);
+        self.ide_note_recent(&rel);
+        self.ide_find_after_tab_change();
         self.ide_sync_model_document();
         self.ide_sync_handoff_diagnostics();
         self.ide_notify_problem_status();
         self.model.persist_handoff();
-        self.ide.status_flash = Some(format!("Opened {rel}"));
+        self.ide_persist_session();
+        if !self.ide.restoring_session {
+            self.ide.status_flash = Some(format!("Opened {rel}"));
+        }
         cx.notify();
         true
     }
@@ -1296,9 +2299,12 @@ impl Shell {
                 tab.cursor_row = row;
                 tab.cursor_col = col.min(tab.doc.line(row).chars().count());
                 tab.anchor = None;
+                tab.extra_cursors.clear();
             }
             self.ide.focus = IdeFocus::Editor;
             self.ide.editor_scroll.scroll_to_item(line.saturating_sub(1));
+            self.ide_note_recent(&self.ide.tabs[idx].path.clone());
+            self.ide_persist_session();
             cx.notify();
         }
     }
@@ -1336,9 +2342,149 @@ impl Shell {
             None
         };
         self.ide.completions.visible = false;
+        let remap = |i: usize| -> Option<usize> {
+            if i == idx {
+                None
+            } else if i > idx {
+                Some(i - 1)
+            } else {
+                Some(i)
+            }
+        };
+        let was_split_focused = self.ide.split_focused;
+        let mut next_split = self.ide.split_tab.and_then(remap);
+        let mut next_primary = self.ide.split_primary_tab.and_then(remap);
+        if next_split.is_none() {
+            if was_split_focused {
+                if let Some(primary) = next_primary.filter(|p| *p < self.ide.tabs.len()) {
+                    self.ide.active_tab = Some(primary);
+                }
+            }
+            self.ide.split_focused = false;
+            next_primary = None;
+        }
+        if self.ide.tabs.is_empty() {
+            next_split = None;
+            next_primary = None;
+            self.ide.split_focused = false;
+        }
+        self.ide.split_tab = next_split;
+        self.ide.split_primary_tab = next_primary;
+        self.ide_find_after_tab_change();
         self.ide_sync_handoff_diagnostics();
         self.ide_sync_model_document();
+        self.ide_persist_session();
         cx.notify();
+    }
+
+    /// Reload open editor tabs from disk after a checkpoint restore (or any
+    /// controller-driven disk change). Tabs for files that no longer exist are
+    /// closed; live tabs are re-read, keeping the cursor in bounds.
+    pub(crate) fn reload_ide_files(&mut self, paths: &[String], _cx: &mut Context<Self>) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let wanted: Vec<String> = paths
+            .iter()
+            .map(|path| normalize_relative(&self.model.project_root, path))
+            .filter(|path| !path.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            return false;
+        }
+        let active_path = self
+            .ide
+            .active_tab
+            .and_then(|idx| self.ide.tabs.get(idx))
+            .map(|tab| tab.path.clone());
+        let mut reloaded = 0usize;
+        let mut removed_paths: Vec<String> = Vec::new();
+        for tab in &mut self.ide.tabs {
+            if !wanted.iter().any(|path| path == &tab.path) {
+                continue;
+            }
+            let rel = tab.path.clone();
+            let full = root.join(&rel);
+            match fs::read_to_string(&full) {
+                Ok(text) => {
+                    tab.doc = Document::from_text(full, &text);
+                    let max_row = tab.doc.line_count().saturating_sub(1);
+                    tab.cursor_row = tab.cursor_row.min(max_row);
+                    let max_col = tab.doc.line(tab.cursor_row).chars().count();
+                    tab.cursor_col = tab.cursor_col.min(max_col);
+                    tab.anchor = None;
+                    tab.extra_cursors.clear();
+                    tab.lsp_synced_version = u64::MAX;
+                    tab.lsp_diagnostics.clear();
+                    tab.diff_baseline = read_head_baseline(&root, &rel);
+                    recompute_tab(tab);
+                    reloaded += 1;
+                }
+                Err(_) => removed_paths.push(tab.path.clone()),
+            }
+        }
+        let mut closed = 0usize;
+        for path in removed_paths {
+            let Some(idx) = self.ide.tabs.iter().position(|tab| tab.path == path) else {
+                continue;
+            };
+            if let Some(manager) = &self.ide.lsp {
+                manager.close_document(&root.join(&path));
+            }
+            self.ide.tabs.remove(idx);
+            let remap = |i: usize| -> Option<usize> {
+                if i == idx {
+                    None
+                } else if i > idx {
+                    Some(i - 1)
+                } else {
+                    Some(i)
+                }
+            };
+            let next_active = match self.ide.active_tab {
+                Some(current) if current == idx => {
+                    if self.ide.tabs.is_empty() {
+                        None
+                    } else {
+                        Some(idx.min(self.ide.tabs.len() - 1))
+                    }
+                }
+                Some(current) => remap(current),
+                None => None,
+            };
+            self.ide.active_tab = next_active;
+            self.ide.split_tab = self.ide.split_tab.and_then(remap);
+            self.ide.split_primary_tab = self.ide.split_primary_tab.and_then(remap);
+            if self.ide.split_tab.is_none() || self.ide.tabs.is_empty() {
+                self.ide.split_focused = false;
+                self.ide.split_primary_tab = None;
+            }
+            closed += 1;
+        }
+        if reloaded == 0 && closed == 0 {
+            return false;
+        }
+        self.ide.completions.visible = false;
+        self.ide.code_actions_visible = false;
+        self.ide.signature = SignatureState::default();
+        if active_path.is_some() {
+            self.ide_find_after_tab_change();
+        }
+        self.ide_sync_handoff_diagnostics();
+        self.ide_sync_model_document();
+        self.ide_notify_problem_status();
+        self.model.persist_handoff();
+        self.ide_persist_session();
+        let mut parts = Vec::new();
+        if reloaded > 0 {
+            parts.push(format!("{reloaded} reloaded"));
+        }
+        if closed > 0 {
+            parts.push(format!("{closed} closed"));
+        }
+        self.ide.status_flash = Some(format!("Workspace restored · {}", parts.join(", ")));
+        true
     }
 
     pub(crate) fn ide_save_active(&mut self, cx: &mut Context<Self>) {
@@ -1350,6 +2496,28 @@ impl Shell {
             cx.notify();
             return;
         };
+        if self.ide.format_on_save {
+            let target = self
+                .ide
+                .tabs
+                .get(idx)
+                .map(|tab| (tab.path.clone(), tab.language_id.clone()));
+            if let (Some((path, language_id)), Some(manager)) = (target, self.ide.lsp.clone()) {
+                let abs = PathBuf::from(&self.model.project_root).join(&path);
+                let edits = manager.formatting(&abs, &language_id);
+                if !edits.is_empty() {
+                    let converted: Vec<(anuket_ide::LspRange, String)> = edits
+                        .into_iter()
+                        .map(|edit| (edit.range, edit.new_text))
+                        .collect();
+                    if let Some(tab) = self.ide.tabs.get_mut(idx) {
+                        apply_lsp_edits_to_doc(&mut tab.doc, &converted);
+                        clamp_cursor(tab);
+                        recompute_tab(tab);
+                    }
+                }
+            }
+        }
         let saved = {
             let Some(tab) = self.ide.tabs.get_mut(idx) else {
                 return;
@@ -1411,6 +2579,7 @@ impl Shell {
                     let len = tab.doc.line(tab.cursor_row).chars().count();
                     tab.cursor_col = col.min(len);
                     tab.anchor = None;
+                    tab.extra_cursors.clear();
                     true
                 }
                 None => false,
@@ -1446,6 +2615,7 @@ impl Shell {
                     let len = tab.doc.line(tab.cursor_row).chars().count();
                     tab.cursor_col = col.min(len);
                     tab.anchor = None;
+                    tab.extra_cursors.clear();
                     true
                 }
                 None => false,
@@ -1472,16 +2642,78 @@ impl Shell {
         }
         self.ide.code_actions_visible = false;
         self.ide.code_actions.clear();
-        if let Some(path) = path {
-            self.model.ide_handoff.note_ide_change(&path);
+        if let Some(ref path) = path {
+            self.model.ide_handoff.note_ide_change(path);
         }
         self.ide_sync_handoff_diagnostics();
+        if self.ide.find.visible {
+            if self.ide.find.path != path {
+                self.ide.find.active = 0;
+                self.ide_find_recompute(false);
+            } else {
+                self.ide_find_recompute(true);
+            }
+        }
         if auto_complete {
+            self.ide_maybe_signature_help();
             self.ide_refresh_completions(true, false, cx);
         } else {
             self.ide.completions.visible = false;
             self.ide.completions.items.clear();
             cx.notify();
+        }
+    }
+
+    /// Refresh the signature-help popup when the cursor sits right after `(`
+    /// or `,`; dismiss it when the call closes or the cursor starts a line.
+    fn ide_maybe_signature_help(&mut self) {
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.signature = SignatureState::default();
+            return;
+        };
+        let Some(tab) = self.ide.tabs.get(idx) else {
+            return;
+        };
+        let row = tab.cursor_row.min(tab.doc.line_count().saturating_sub(1));
+        let line = tab.doc.line(row).to_string();
+        let col = tab.cursor_col.min(line.chars().count());
+        let prev = if col == 0 {
+            None
+        } else {
+            line.chars().nth(col - 1)
+        };
+        match prev {
+            Some('(') | Some(',') => {}
+            Some(')') | None => {
+                self.ide.signature = SignatureState::default();
+                return;
+            }
+            _ => return,
+        }
+        let Some(manager) = self.ide.lsp.clone() else {
+            self.ide.signature = SignatureState::default();
+            return;
+        };
+        let language_id = tab.language_id.clone();
+        if !matches!(
+            manager.status(&language_id),
+            anuket_ide::LspStatus::Running { .. }
+        ) {
+            self.ide.signature = SignatureState::default();
+            return;
+        }
+        let abs = PathBuf::from(&self.model.project_root).join(&tab.path);
+        let position = char_col_to_utf16(&line, col);
+        match manager.signature_help(&abs, &language_id, row as u32, position) {
+            Some(help) if !help.signatures.is_empty() => {
+                self.ide.signature = SignatureState {
+                    help: Some(help),
+                    visible: true,
+                };
+            }
+            _ => {
+                self.ide.signature = SignatureState::default();
+            }
         }
     }
 
@@ -1948,6 +3180,36 @@ impl Shell {
         self.ide.ext_toolchains = report.toolchains;
     }
 
+    /// Re-scan `.anuket/extensions/*.json`, validate and merge manifests into
+    /// the catalog, then refresh every dependent extension artifact.
+    pub(crate) fn ide_reload_manifests(&mut self, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.model.project_root);
+        self.model.extensions.reload_from_disk(&root);
+        self.ide_sync_extensions();
+        self.ide_refresh_tab_resolutions(cx);
+        let issues = self.model.extensions.manifest_issues();
+        let errors = issues
+            .iter()
+            .filter(|issue| issue.severity == anuket_ide::ManifestSeverity::Error)
+            .count();
+        let first_error = issues
+            .iter()
+            .find(|issue| issue.severity == anuket_ide::ManifestSeverity::Error)
+            .map(|issue| format!("{}: {}", issue.file, issue.message));
+        let mut status = format!(
+            "Reloaded {} manifest(s) from {} file(s) · {} issue(s) ({} error(s))",
+            self.model.extensions.manifest_count(),
+            self.model.extensions.manifest_scanned(),
+            issues.len(),
+            errors
+        );
+        if let Some(first) = first_error {
+            status.push_str(&format!(" · {first}"));
+        }
+        self.ide.ext_status = Some(status);
+        cx.notify();
+    }
+
     pub(crate) fn ide_refresh_workspace(&mut self, cx: &mut Context<Self>) {
         self.refresh_workspace();
         let root = PathBuf::from(&self.model.project_root);
@@ -2111,10 +3373,20 @@ impl Shell {
         }
         let root = PathBuf::from(&self.model.project_root);
         let case_sensitive = self.ide.search.case_sensitive;
-        let needle = if case_sensitive {
-            query.clone()
-        } else {
-            query.to_ascii_lowercase()
+        let whole_word = self.ide.search.whole_word;
+        let regex_mode = self.ide.search.regex;
+        let re = match compile_search_regex(&query, case_sensitive, regex_mode) {
+            Ok(re) => re,
+            Err(err) => {
+                self.ide.search.results.clear();
+                self.ide.search.selected = 0;
+                self.ide.search.scanned_files = 0;
+                self.ide.search.truncated = false;
+                self.ide.search.ran = false;
+                self.ide.status_flash = Some(format!("Invalid search pattern: {err}"));
+                cx.notify();
+                return;
+            }
         };
         let mut hits: Vec<SearchHit> = Vec::new();
         let mut scanned = 0usize;
@@ -2162,22 +3434,13 @@ impl Shell {
                     .replace('\\', "/");
                 let mut stop_file = false;
                 for (line_idx, line) in text.lines().enumerate() {
-                    let haystack = if case_sensitive {
-                        line.to_string()
-                    } else {
-                        line.to_ascii_lowercase()
-                    };
-                    let mut from = 0usize;
-                    while let Some(pos) = haystack[from..].find(&needle) {
-                        let byte_idx = from + pos;
-                        let col = line[..byte_idx].chars().count();
+                    for (_start_byte, _end_byte, col) in find_line_matches(&re, line, whole_word) {
                         hits.push(SearchHit {
                             path: rel.clone(),
                             line: line_idx + 1,
                             col,
                             preview: truncate(line.trim(), 96),
                         });
-                        from = byte_idx + needle.len().max(1);
                         if hits.len() >= SEARCH_HIT_LIMIT {
                             truncated = true;
                             stop_file = true;
@@ -2221,6 +3484,13 @@ impl Shell {
             self.ide_run_search(cx);
         }
         let case_sensitive = self.ide.search.case_sensitive;
+        let whole_word = self.ide.search.whole_word;
+        let regex_mode = self.ide.search.regex;
+        if let Err(err) = compile_search_regex(&query, case_sensitive, regex_mode) {
+            self.ide.status_flash = Some(format!("Invalid search pattern: {err}"));
+            cx.notify();
+            return;
+        }
         let mut paths: Vec<String> = Vec::new();
         for hit in &self.ide.search.results {
             if !paths.iter().any(|p| p == &hit.path) {
@@ -2234,37 +3504,58 @@ impl Shell {
         for rel in paths {
             if let Some(idx) = self.ide.tabs.iter().position(|t| t.path == rel) {
                 let text = self.ide.tabs[idx].doc.text();
-                let (new_text, count) = replace_matches(&text, &query, &replacement, case_sensitive);
-                if count > 0 {
-                    let saved = {
-                        let tab = &mut self.ide.tabs[idx];
-                        tab.doc.replace_all(&new_text);
-                        clamp_cursor(tab);
-                        recompute_tab(tab);
-                        tab.doc.save().is_ok()
-                    };
-                    if saved {
-                        total += count;
-                        changed_files += 1;
-                        self.model.ide_handoff.note_ide_change(&rel);
-                    } else {
-                        failed += 1;
+                let replaced = replace_text_matches(
+                    &text,
+                    &query,
+                    &replacement,
+                    case_sensitive,
+                    whole_word,
+                    regex_mode,
+                );
+                match replaced {
+                    Ok((new_text, count)) if count > 0 => {
+                        let saved = {
+                            let tab = &mut self.ide.tabs[idx];
+                            tab.doc.replace_all(&new_text);
+                            clamp_cursor(tab);
+                            recompute_tab(tab);
+                            tab.doc.save().is_ok()
+                        };
+                        if saved {
+                            total += count;
+                            changed_files += 1;
+                            self.model.ide_handoff.note_ide_change(&rel);
+                        } else {
+                            failed += 1;
+                        }
                     }
+                    Ok(_) => {}
+                    Err(_) => failed += 1,
                 }
             } else {
                 let full = root.join(&rel);
                 match fs::read_to_string(&full) {
                     Ok(text) => {
-                        let (new_text, count) =
-                            replace_matches(&text, &query, &replacement, case_sensitive);
-                        if count > 0 {
-                            if fs::write(&full, new_text).is_ok() {
-                                total += count;
-                                changed_files += 1;
-                                self.model.ide_handoff.note_ide_change(&rel);
-                            } else {
-                                failed += 1;
+                        let replaced = replace_text_matches(
+                            &text,
+                            &query,
+                            &replacement,
+                            case_sensitive,
+                            whole_word,
+                            regex_mode,
+                        );
+                        match replaced {
+                            Ok((new_text, count)) if count > 0 => {
+                                if fs::write(&full, new_text).is_ok() {
+                                    total += count;
+                                    changed_files += 1;
+                                    self.model.ide_handoff.note_ide_change(&rel);
+                                } else {
+                                    failed += 1;
+                                }
                             }
+                            Ok(_) => {}
+                            Err(_) => failed += 1,
                         }
                     }
                     Err(_) => failed += 1,
@@ -2295,6 +3586,1155 @@ impl Shell {
         self.ide_run_search(cx);
         self.ide.status_flash = Some(message);
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // In-file find & replace
+    // -----------------------------------------------------------------------
+
+    fn ide_find_target_path(&self) -> Option<String> {
+        self.ide
+            .active_tab
+            .and_then(|idx| self.ide.tabs.get(idx))
+            .map(|tab| tab.path.clone())
+    }
+
+    fn ide_find_after_tab_change(&mut self) {
+        if self.ide.find.visible {
+            self.ide.find.active = 0;
+            self.ide_find_recompute(false);
+        } else {
+            self.ide.find.matches.clear();
+            self.ide.find.path = None;
+            self.ide.find.active = 0;
+        }
+    }
+
+    fn ide_find_scroll_to_active(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.ide.find.matches.get(self.ide.find.active) {
+            self.ide.editor_scroll.scroll_to_item(m.start_row);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ide_find_open(&mut self, with_replace: bool, cx: &mut Context<Self>) {
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to find in".to_string());
+            cx.notify();
+            return;
+        };
+        let selected = self
+            .ide
+            .tabs
+            .get(idx)
+            .map(|tab| {
+                tab.selection().and_then(|((sr, sc), (er, ec))| {
+                    (sr == er).then(|| doc_slice(&tab.doc, sr, sc, er, ec))
+                })
+            })
+            .flatten()
+            .filter(|text| !text.is_empty() && !text.contains('\n'));
+        if let Some(query) = selected {
+            self.ide.find.query = query;
+        }
+        self.ide.find.visible = true;
+        self.ide.find.editing_replace = with_replace;
+        self.ide.find.error = None;
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.completions.visible = false;
+        self.ide.code_actions_visible = false;
+        self.ide.signature = SignatureState::default();
+        self.ide_find_recompute(false);
+        self.ide_find_scroll_to_active(cx);
+    }
+
+    pub(crate) fn ide_find_close(&mut self, cx: &mut Context<Self>) {
+        self.ide.find.visible = false;
+        self.ide.find.editing_replace = false;
+        self.ide.find.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn ide_find_recompute(&mut self, keep_active: bool) {
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.find.matches.clear();
+            self.ide.find.path = None;
+            self.ide.find.active = 0;
+            return;
+        };
+        let (path, text, cursor) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            (
+                tab.path.clone(),
+                tab.doc.text(),
+                (tab.cursor_row, tab.cursor_col),
+            )
+        };
+        self.ide.find.path = Some(path);
+        let query = self.ide.find.query.clone();
+        if query.is_empty() {
+            self.ide.find.matches.clear();
+            self.ide.find.active = 0;
+            self.ide.find.error = None;
+            return;
+        }
+        let case_sensitive = self.ide.find.case_sensitive;
+        let whole_word = self.ide.find.whole_word;
+        let regex_mode = self.ide.find.regex;
+        match find_text_matches(
+            &text,
+            &query,
+            case_sensitive,
+            whole_word,
+            regex_mode,
+            FIND_MATCH_LIMIT,
+        ) {
+            Ok(matches) => {
+                self.ide.find.matches = matches;
+                self.ide.find.error = None;
+            }
+            Err(err) => {
+                self.ide.find.matches.clear();
+                self.ide.find.error = Some(err);
+            }
+        }
+        if self.ide.find.matches.is_empty() {
+            self.ide.find.active = 0;
+        } else if keep_active {
+            self.ide.find.active = self.ide.find.active.min(self.ide.find.matches.len() - 1);
+        } else {
+            self.ide.find.active = self
+                .ide
+                .find
+                .matches
+                .iter()
+                .position(|m| (m.start_row, m.start_col) >= cursor)
+                .unwrap_or(0);
+        }
+    }
+
+    pub(crate) fn ide_find_next(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.ide.find.visible {
+            self.ide_find_open(false, cx);
+            return;
+        }
+        let target_path = self.ide_find_target_path();
+        if self.ide.find.path != target_path {
+            self.ide.find.active = 0;
+            self.ide_find_recompute(false);
+        } else if self.ide.find.query.is_empty() {
+            self.ide.find.matches.clear();
+            self.ide.find.active = 0;
+        }
+        if self.ide.find.query.is_empty() {
+            self.ide.status_flash = Some("Enter text to find".to_string());
+            cx.notify();
+            return;
+        }
+        let total = self.ide.find.matches.len();
+        if total == 0 {
+            let message = match &self.ide.find.error {
+                Some(err) => format!("Invalid pattern: {}", truncate(err, 96)),
+                None => "No matches in file".to_string(),
+            };
+            self.ide.status_flash = Some(message);
+            cx.notify();
+            return;
+        }
+        let current = self.ide.find.active.min(total - 1) as isize;
+        let next = (current + delta).rem_euclid(total as isize) as usize;
+        self.ide.find.active = next;
+        let m = self.ide.find.matches[next].clone();
+        if let Some(idx) = self.ide.active_tab {
+            if let Some(tab) = self.ide.tabs.get_mut(idx) {
+                tab.anchor = Some((m.start_row, m.start_col));
+                tab.cursor_row = m.end_row;
+                tab.cursor_col = m.end_col;
+                tab.extra_cursors.clear();
+            }
+        }
+        self.ide.completions.visible = false;
+        self.ide.editor_scroll.scroll_to_item(m.start_row);
+        self.ide.status_flash = Some(format!("Match {} of {total}", next + 1));
+        cx.notify();
+    }
+
+    pub(crate) fn ide_find_push(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.ide.find.editing_replace {
+            self.ide.find.replace.push_str(text);
+            cx.notify();
+            return;
+        }
+        self.ide.find.query.push_str(text);
+        self.ide_find_recompute(true);
+        self.ide_find_scroll_to_active(cx);
+    }
+
+    pub(crate) fn ide_find_backspace(&mut self, cx: &mut Context<Self>) {
+        if self.ide.find.editing_replace {
+            if self.ide.find.replace.pop().is_some() {
+                cx.notify();
+            }
+        } else if self.ide.find.query.pop().is_some() {
+            self.ide_find_recompute(true);
+            self.ide_find_scroll_to_active(cx);
+        }
+    }
+
+    pub(crate) fn ide_find_toggle_case(&mut self, cx: &mut Context<Self>) {
+        if !self.ide.find.visible {
+            self.ide_find_open(false, cx);
+        }
+        self.ide.find.case_sensitive = !self.ide.find.case_sensitive;
+        self.ide_find_recompute(true);
+        let state = if self.ide.find.case_sensitive {
+            "case-sensitive"
+        } else {
+            "case-insensitive"
+        };
+        self.ide.status_flash = Some(format!("Find mode: {state}"));
+        self.ide_find_scroll_to_active(cx);
+    }
+
+    pub(crate) fn ide_find_toggle_whole_word(&mut self, cx: &mut Context<Self>) {
+        if !self.ide.find.visible {
+            self.ide_find_open(false, cx);
+        }
+        self.ide.find.whole_word = !self.ide.find.whole_word;
+        self.ide_find_recompute(true);
+        let state = if self.ide.find.whole_word {
+            "whole word"
+        } else {
+            "any word"
+        };
+        self.ide.status_flash = Some(format!("Find mode: {state}"));
+        self.ide_find_scroll_to_active(cx);
+    }
+
+    pub(crate) fn ide_find_toggle_regex(&mut self, cx: &mut Context<Self>) {
+        if !self.ide.find.visible {
+            self.ide_find_open(false, cx);
+        }
+        self.ide.find.regex = !self.ide.find.regex;
+        self.ide_find_recompute(true);
+        let state = if self.ide.find.regex {
+            "regex"
+        } else {
+            "literal"
+        };
+        self.ide.status_flash = Some(format!("Find mode: {state}"));
+        self.ide_find_scroll_to_active(cx);
+    }
+
+    pub(crate) fn ide_find_replace_current(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.ide.active_tab else {
+            return;
+        };
+        let target_path = self.ide_find_target_path();
+        if self.ide.find.path != target_path {
+            self.ide.find.active = 0;
+            self.ide_find_recompute(false);
+        }
+        let query = self.ide.find.query.clone();
+        let replacement = self.ide.find.replace.clone();
+        let case_sensitive = self.ide.find.case_sensitive;
+        let regex_mode = self.ide.find.regex;
+        if let Err(err) = compile_search_regex(&query, case_sensitive, regex_mode) {
+            self.ide.find.error = Some(err.clone());
+            self.ide.status_flash = Some(format!("Invalid pattern: {}", truncate(&err, 96)));
+            cx.notify();
+            return;
+        }
+        let Some(m) = self.ide.find.matches.get(self.ide.find.active).cloned() else {
+            self.ide.status_flash = Some("No matches to replace".to_string());
+            cx.notify();
+            return;
+        };
+        let replacement_text = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            let matched = doc_slice(&tab.doc, m.start_row, m.start_col, m.end_row, m.end_col);
+            if regex_mode {
+                match compile_search_regex(&query, case_sensitive, true) {
+                    Ok(re) => re.replace(&matched, &replacement).into_owned(),
+                    Err(_) => replacement.clone(),
+                }
+            } else {
+                replacement.clone()
+            }
+        };
+        if let Some(tab) = self.ide.tabs.get_mut(idx) {
+            let (row, col) = tab.doc.replace_range(
+                m.start_row,
+                m.start_col,
+                m.end_row,
+                m.end_col,
+                &replacement_text,
+            );
+            tab.cursor_row = row;
+            tab.cursor_col = col;
+            tab.anchor = None;
+            tab.extra_cursors.clear();
+        }
+        self.ide.editor_scroll.scroll_to_item(m.start_row);
+        self.ide_after_edit(false, cx);
+        if self.ide.find.visible {
+            self.ide.find.active = 0;
+            self.ide_find_recompute(false);
+        }
+        self.ide.status_flash = Some(format!(
+            "Replaced 1 match · {} remaining",
+            self.ide.find.matches.len()
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn ide_find_replace_all(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to replace in".to_string());
+            cx.notify();
+            return;
+        };
+        let query = self.ide.find.query.clone();
+        if query.is_empty() {
+            self.ide.status_flash = Some("Enter text to find".to_string());
+            cx.notify();
+            return;
+        }
+        let replacement = self.ide.find.replace.clone();
+        let case_sensitive = self.ide.find.case_sensitive;
+        let whole_word = self.ide.find.whole_word;
+        let regex_mode = self.ide.find.regex;
+        let text = match self.ide.tabs.get(idx) {
+            Some(tab) => tab.doc.text(),
+            None => return,
+        };
+        match replace_text_matches(
+            &text,
+            &query,
+            &replacement,
+            case_sensitive,
+            whole_word,
+            regex_mode,
+        ) {
+            Ok((new_text, count)) => {
+                if count == 0 {
+                    self.ide.status_flash = Some("No matches to replace".to_string());
+                    cx.notify();
+                    return;
+                }
+                if let Some(tab) = self.ide.tabs.get_mut(idx) {
+                    let changed_path = tab.path.clone();
+                    tab.doc.replace_all(&new_text);
+                    clamp_cursor(tab);
+                    recompute_tab(tab);
+                    self.model.ide_handoff.note_ide_change(&changed_path);
+                }
+                self.ide_after_edit(false, cx);
+                if self.ide.find.visible {
+                    self.ide.find.active = 0;
+                    self.ide_find_recompute(true);
+                }
+                self.ide.status_flash = Some(format!("Replaced {count} match(es) in file"));
+                cx.notify();
+            }
+            Err(err) => {
+                self.ide.find.error = Some(err.clone());
+                self.ide.status_flash = Some(format!("Invalid pattern: {}", truncate(&err, 96)));
+                cx.notify();
+            }
+        }
+    }
+
+    fn ide_handle_find_key(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        key_char: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if mods.control || mods.platform {
+            match key {
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let normalized = if self.ide.find.editing_replace {
+                            text.replace("\r\n", "\n").replace('\r', "\n")
+                        } else {
+                            text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+                        };
+                        if !normalized.is_empty() {
+                            self.ide_find_push(&normalized, cx);
+                        }
+                    }
+                }
+                "f" => {
+                    self.ide.find.editing_replace = false;
+                    cx.notify();
+                }
+                "h" => {
+                    self.ide.find.editing_replace = true;
+                    cx.notify();
+                }
+                "a" => {
+                    if self.ide.find.editing_replace {
+                        self.ide.find.replace.clear();
+                    } else {
+                        self.ide.find.query.clear();
+                    }
+                    self.ide_find_recompute(false);
+                    self.ide_find_scroll_to_active(cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if mods.alt {
+            match key {
+                "c" => self.ide_find_toggle_case(cx),
+                "w" => self.ide_find_toggle_whole_word(cx),
+                "r" => self.ide_find_toggle_regex(cx),
+                _ => {}
+            }
+            return;
+        }
+        match key {
+            "escape" => self.ide_find_close(cx),
+            "enter" => {
+                if self.ide.find.editing_replace {
+                    self.ide_find_replace_current(cx);
+                } else {
+                    self.ide_find_next(if mods.shift { -1 } else { 1 }, cx);
+                }
+            }
+            "f3" => self.ide_find_next(if mods.shift { -1 } else { 1 }, cx),
+            "tab" => {
+                self.ide.find.editing_replace = !self.ide.find.editing_replace;
+                cx.notify();
+            }
+            "backspace" => self.ide_find_backspace(cx),
+            "space" => self.ide_find_push(" ", cx),
+            _ => {
+                if let Some(text) = char_input(key, key_char, mods) {
+                    self.ide_find_push(&text, cx);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline agent composer (Ctrl+K)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn ide_inline_toggle(&mut self, cx: &mut Context<Self>) {
+        if self.ide.inline.open {
+            self.ide_inline_close(cx);
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to use inline edit".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(tab) = self.ide.tabs.get(idx) else {
+            return;
+        };
+        let mut state = InlineComposerState {
+            open: true,
+            path: tab.path.clone(),
+            language: tab.language_id.clone(),
+            line: tab.cursor_row + 1,
+            ..InlineComposerState::default()
+        };
+        if let Some(((sr, sc), (er, ec))) = tab.selection() {
+            let selected = doc_slice(&tab.doc, sr, sc, er, ec);
+            if !selected.is_empty() {
+                state.selection = Some((sr + 1, er + 1));
+                state.excerpt = selected;
+            }
+        }
+        if state.selection.is_none() {
+            state.line = tab.cursor_row + 1;
+            state.excerpt = tab.doc.line(tab.cursor_row).to_string();
+        }
+        self.ide.inline = state;
+        self.ide.find.visible = false;
+        self.ide.find.editing_replace = false;
+        self.ide.find.error = None;
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.completions.visible = false;
+        self.ide.code_actions_visible = false;
+        self.ide.signature = SignatureState::default();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_inline_close(&mut self, cx: &mut Context<Self>) {
+        self.ide.inline.open = false;
+        self.ide.inline.draft.clear();
+        self.ide.inline.status = None;
+        cx.notify();
+    }
+
+    pub(crate) fn ide_inline_submit(&mut self, cx: &mut Context<Self>) {
+        if self.ide.inline.draft.trim().is_empty() {
+            self.ide.inline.status =
+                Some("Describe the change first (Enter to send, Esc to cancel).".to_string());
+            cx.notify();
+            return;
+        }
+        if self.controller.is_none() {
+            self.ide.inline.status =
+                Some("Inline edit needs the desktop controller window.".to_string());
+            cx.notify();
+            return;
+        }
+        if self.model.session_status.eq_ignore_ascii_case("running")
+            || self.model.pending_approval.is_some()
+        {
+            self.ide.inline.status =
+                Some("Finish or cancel the current run before sending another prompt.".to_string());
+            cx.notify();
+            return;
+        }
+        let prompt = build_inline_prompt(&self.ide.inline);
+        let scope = self.ide.inline.scope_label();
+        self.ide.inline.open = false;
+        self.ide.inline.draft.clear();
+        self.ide.inline.status = None;
+        self.ide.status_flash = Some(format!("Inline edit sent to the agent · {scope}"));
+        self.send_prompt_text(prompt, "Inline edit sent to the agent…", cx);
+    }
+
+    fn ide_handle_inline_key(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        key_char: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if mods.control || mods.platform {
+            match key {
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let flattened = text.replace(['\r', '\n'], " ");
+                        let room = INLINE_PROMPT_MAX_CHARS
+                            .saturating_sub(self.ide.inline.draft.chars().count());
+                        if room > 0 && !flattened.is_empty() {
+                            self.ide.inline.draft.extend(flattened.chars().take(room));
+                            self.ide.inline.status = None;
+                            cx.notify();
+                        }
+                    }
+                }
+                "u" => {
+                    if !self.ide.inline.draft.is_empty() {
+                        self.ide.inline.draft.clear();
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if mods.alt {
+            return;
+        }
+        match key {
+            "escape" => self.ide_inline_close(cx),
+            "enter" => self.ide_inline_submit(cx),
+            "backspace" => {
+                if self.ide.inline.draft.pop().is_some() {
+                    self.ide.inline.status = None;
+                    cx.notify();
+                }
+            }
+            "space" => {
+                if self.ide.inline.draft.chars().count() < INLINE_PROMPT_MAX_CHARS {
+                    self.ide.inline.draft.push(' ');
+                    cx.notify();
+                }
+            }
+            "tab" => {}
+            _ => {
+                if self.ide.inline.draft.chars().count() < INLINE_PROMPT_MAX_CHARS {
+                    if let Some(text) = char_input(key, key_char, mods) {
+                        self.ide.inline.draft.push_str(&text);
+                        self.ide.inline.status = None;
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-cursor editing
+    // -----------------------------------------------------------------------
+
+    fn ide_selection_texts(&self) -> Vec<String> {
+        let Some(idx) = self.ide.active_tab else {
+            return Vec::new();
+        };
+        let Some(tab) = self.ide.tabs.get(idx) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (range, _cursor) in multi_cursor_sites(tab) {
+            if range.0 != range.1 {
+                let text = doc_slice(&tab.doc, range.0 .0, range.0 .1, range.1 .0, range.1 .1);
+                if !text.is_empty() {
+                    out.push(text);
+                }
+            }
+        }
+        out
+    }
+
+    fn ide_multi_transform<F>(
+        &mut self,
+        idx: usize,
+        auto_complete: bool,
+        mut transform: F,
+        cx: &mut Context<Self>,
+    ) -> bool
+    where
+        F: FnMut(
+            &Document,
+            ((usize, usize), (usize, usize)),
+        ) -> Option<((usize, usize), (usize, usize), String)>,
+    {
+        let (mut edits, conflict, primary_is_edit) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return false;
+            };
+            let sites = multi_cursor_sites(tab);
+            let mut edits: Vec<(usize, usize, usize, usize, String)> =
+                Vec::with_capacity(sites.len());
+            let mut changed = false;
+            for (range, cursor) in &sites {
+                match transform(&tab.doc, *range) {
+                    Some(((sr, sc), (er, ec), text)) => {
+                        let (mut sr, mut sc, mut er, mut ec) = (sr, sc, er, ec);
+                        if (er, ec) < (sr, sc) {
+                            std::mem::swap(&mut sr, &mut er);
+                            std::mem::swap(&mut sc, &mut ec);
+                        }
+                        changed = true;
+                        edits.push((sr, sc, er, ec, text));
+                    }
+                    None => {
+                        let (r, c) = *cursor;
+                        edits.push((r, c, r, c, String::new()));
+                    }
+                }
+            }
+            if !changed {
+                return false;
+            }
+            let first = &edits[0];
+            let primary_is_edit =
+                first.0 != first.2 || first.1 != first.3 || !first.4.is_empty();
+            let mut order: Vec<usize> = (0..edits.len()).collect();
+            order.sort_by_key(|&i| (edits[i].0, edits[i].1, edits[i].2, edits[i].3));
+            let mut conflict = false;
+            for pair in order.windows(2) {
+                let a = &edits[pair[0]];
+                let b = &edits[pair[1]];
+                let a_empty = a.0 == a.2 && a.1 == a.3;
+                if (a.2, a.3) > (b.0, b.1) {
+                    conflict = true;
+                    break;
+                }
+                if a_empty && (a.0, a.1) == (b.0, b.1) {
+                    conflict = true;
+                    break;
+                }
+            }
+            (edits, conflict, primary_is_edit)
+        };
+        if conflict {
+            if !primary_is_edit {
+                return false;
+            }
+            edits.truncate(1);
+        }
+        let Some(tab) = self.ide.tabs.get_mut(idx) else {
+            return false;
+        };
+        let results = tab.doc.replace_many(&edits);
+        if let Some(&(row, col)) = results.first() {
+            tab.cursor_row = row;
+            tab.cursor_col = col;
+        }
+        tab.anchor = None;
+        if results.len() > 1 {
+            tab.extra_cursors = results[1..]
+                .iter()
+                .map(|&(row, col)| CursorPos {
+                    row,
+                    col,
+                    anchor: None,
+                })
+                .collect();
+        } else {
+            tab.extra_cursors.clear();
+        }
+        clamp_cursor(tab);
+        let row_after = tab.cursor_row;
+        self.ide.completions.visible = false;
+        self.ide.signature = SignatureState::default();
+        self.ide.editor_scroll.scroll_to_item(row_after);
+        self.ide_after_edit(auto_complete, cx);
+        true
+    }
+
+    pub(crate) fn ide_select_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to select occurrences".to_string());
+            cx.notify();
+            return;
+        };
+        let (cursor, selected_ranges, multi_line_selection, needle) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            let cursor = (tab.cursor_row, tab.cursor_col);
+            let selected_ranges: Vec<((usize, usize), (usize, usize))> = tab
+                .selection()
+                .into_iter()
+                .chain(tab.extra_cursors.iter().filter_map(|c| c.selection()))
+                .collect();
+            if let Some(((sr, sc), (er, ec))) = tab.selection() {
+                let needle = if sr == er {
+                    doc_slice(&tab.doc, sr, sc, er, ec)
+                } else {
+                    String::new()
+                };
+                (cursor, selected_ranges, sr != er, needle)
+            } else {
+                let line = tab.doc.line(tab.cursor_row);
+                let ident = identifier_at(line, tab.cursor_col);
+                (cursor, selected_ranges, false, ident)
+            }
+        };
+        if multi_line_selection {
+            self.ide.status_flash = Some("Select a single-line word to add occurrences".to_string());
+            cx.notify();
+            return;
+        }
+        if needle.is_empty() || needle.contains('\n') {
+            self.ide.status_flash =
+                Some("Place the cursor on a word to select occurrences".to_string());
+            cx.notify();
+            return;
+        }
+        let occurrences = match self.ide.tabs.get(idx) {
+            Some(tab) => literal_occurrences(&tab.doc, &needle),
+            None => return,
+        };
+        if occurrences.is_empty() {
+            self.ide.status_flash = Some(format!("No occurrences of \"{}\"", truncate(&needle, 32)));
+            cx.notify();
+            return;
+        }
+        let total = occurrences.len();
+        if selected_ranges.is_empty() {
+            let target = occurrences
+                .iter()
+                .copied()
+                .find(|occ| occ.0 <= cursor && cursor <= occ.1)
+                .or_else(|| occurrences.iter().copied().find(|occ| occ.0 > cursor))
+                .unwrap_or(occurrences[0]);
+            if let Some(tab) = self.ide.tabs.get_mut(idx) {
+                tab.anchor = Some(target.0);
+                tab.cursor_row = target.1 .0;
+                tab.cursor_col = target.1 .1;
+                tab.extra_cursors.clear();
+            }
+            self.ide.completions.visible = false;
+            self.ide.editor_scroll.scroll_to_item(target.0 .0);
+            self.ide.status_flash = Some(format!("1 of {total} occurrence(s) selected"));
+            cx.notify();
+            return;
+        }
+        let covered = |occ: &((usize, usize), (usize, usize))| {
+            selected_ranges
+                .iter()
+                .any(|(start, end)| *start == occ.0 && *end == occ.1)
+        };
+        let max_end = selected_ranges
+            .iter()
+            .map(|(_, end)| *end)
+            .max()
+            .unwrap_or(cursor);
+        let next = occurrences
+            .iter()
+            .copied()
+            .find(|occ| occ.0 >= max_end && !covered(occ))
+            .or_else(|| occurrences.iter().copied().find(|occ| !covered(occ)));
+        let Some(next) = next else {
+            self.ide.status_flash = Some(format!("All {total} occurrence(s) already selected"));
+            cx.notify();
+            return;
+        };
+        let selected_now = selected_ranges.len() + 1;
+        if let Some(tab) = self.ide.tabs.get_mut(idx) {
+            tab.extra_cursors.push(CursorPos {
+                row: next.1 .0,
+                col: next.1 .1,
+                anchor: Some(next.0),
+            });
+            clamp_cursor(tab);
+        }
+        self.ide.completions.visible = false;
+        self.ide.editor_scroll.scroll_to_item(next.0 .0);
+        self.ide.status_flash =
+            Some(format!("{selected_now} of {total} occurrence(s) selected"));
+        cx.notify();
+    }
+
+    pub(crate) fn ide_add_cursor_vertical(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let Some(idx) = self.ide.active_tab else {
+            return;
+        };
+        let Some(tab) = self.ide.tabs.get_mut(idx) else {
+            return;
+        };
+        let rows = tab.doc.line_count();
+        if rows == 0 {
+            return;
+        }
+        let mut min_row = tab.cursor_row;
+        let mut max_row = tab.cursor_row;
+        for extra in &tab.extra_cursors {
+            min_row = min_row.min(extra.row);
+            max_row = max_row.max(extra.row);
+        }
+        let target = if delta < 0 {
+            min_row.checked_sub(1)
+        } else {
+            Some(max_row + 1).filter(|row| *row < rows)
+        };
+        let Some(target_row) = target else {
+            self.ide.status_flash = Some("No more lines for another cursor".to_string());
+            cx.notify();
+            return;
+        };
+        let col = tab.cursor_col.min(tab.doc.line(target_row).chars().count());
+        tab.extra_cursors.push(CursorPos {
+            row: target_row,
+            col,
+            anchor: None,
+        });
+        clamp_cursor(tab);
+        self.ide.completions.visible = false;
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.editor_scroll.scroll_to_item(target_row);
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Split panes, tab ordering and session
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn ide_toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        if self.ide.split_tab.is_some() {
+            if self.ide.split_focused {
+                if let Some(primary) = self
+                    .ide
+                    .split_primary_tab
+                    .filter(|idx| *idx < self.ide.tabs.len())
+                {
+                    self.ide.active_tab = Some(primary);
+                }
+            }
+            self.ide.split_tab = None;
+            self.ide.split_primary_tab = None;
+            self.ide.split_focused = false;
+            self.ide.focus = IdeFocus::Editor;
+            self.ide.completions.visible = false;
+            self.ide.status_flash = Some("Closed split editor".to_string());
+            self.ide_persist_session();
+            cx.notify();
+            return;
+        }
+        let Some(active) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file before splitting the editor".to_string());
+            cx.notify();
+            return;
+        };
+        let second = if self.ide.tabs.len() > 1 {
+            (active + 1) % self.ide.tabs.len()
+        } else {
+            active
+        };
+        self.ide.split_tab = Some(second);
+        self.ide.split_primary_tab = Some(active);
+        self.ide.split_focused = false;
+        self.ide.status_flash = Some("Split editor opened".to_string());
+        self.ide_persist_session();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_activate_pane(&mut self, pane_tab: usize, is_split: bool, cx: &mut Context<Self>) {
+        if pane_tab >= self.ide.tabs.len() {
+            return;
+        }
+        if is_split {
+            if self.ide.split_tab != Some(pane_tab) {
+                return;
+            }
+            if !self.ide.split_focused {
+                self.ide.split_primary_tab = self.ide.active_tab;
+                self.ide.split_focused = true;
+            }
+            self.ide.active_tab = Some(pane_tab);
+        } else {
+            self.ide.split_focused = false;
+            self.ide.active_tab = Some(pane_tab);
+        }
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.completions.visible = false;
+        self.ide.signature = SignatureState::default();
+        let path = self.ide.tabs[pane_tab].path.clone();
+        let row = self.ide.tabs[pane_tab].cursor_row;
+        self.ide_note_recent(&path);
+        if is_split {
+            self.ide.split_scroll.scroll_to_item(row);
+        } else {
+            self.ide.editor_scroll.scroll_to_item(row);
+        }
+        self.ide_find_after_tab_change();
+        self.ide_sync_model_document();
+        self.ide_persist_session();
+        cx.notify();
+    }
+
+    /// Move the cursor (and editor focus) to a line inside tab `idx` and scroll
+    /// the pane that owns it. Used by breadcrumbs and sticky headers.
+    pub(crate) fn ide_jump_in_tab(&mut self, idx: usize, row: usize, col: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.ide.tabs.get_mut(idx) else {
+            return;
+        };
+        let clamped_row = row.min(tab.doc.line_count().saturating_sub(1));
+        let len = tab.doc.line(clamped_row).chars().count();
+        tab.cursor_row = clamped_row;
+        tab.cursor_col = col.min(len);
+        tab.anchor = None;
+        tab.extra_cursors.clear();
+        let in_split = self.ide.split_focused && self.ide.split_tab == Some(idx);
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.completions.visible = false;
+        if in_split {
+            self.ide.split_scroll.scroll_to_item(clamped_row);
+        } else {
+            self.ide.editor_scroll.scroll_to_item(clamped_row);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ide_select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.ide.tabs.len() {
+            return;
+        }
+        if self.ide.split_focused && self.ide.split_tab.is_some() {
+            self.ide.split_tab = Some(idx);
+        }
+        self.ide.active_tab = Some(idx);
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.completions.visible = false;
+        self.ide.signature = SignatureState::default();
+        let path = self.ide.tabs[idx].path.clone();
+        let row = self.ide.tabs[idx].cursor_row;
+        self.ide_note_recent(&path);
+        if self.ide.split_focused {
+            self.ide.split_scroll.scroll_to_item(row);
+        } else {
+            self.ide.editor_scroll.scroll_to_item(row);
+        }
+        self.ide_find_after_tab_change();
+        self.ide_sync_model_document();
+        self.ide_persist_session();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.ide.tabs.len() || to >= self.ide.tabs.len() {
+            return;
+        }
+        let tab = self.ide.tabs.remove(from);
+        self.ide.tabs.insert(to, tab);
+        self.ide.active_tab = self.ide.active_tab.map(|i| moved_tab_index(i, from, to));
+        self.ide.split_tab = self.ide.split_tab.map(|i| moved_tab_index(i, from, to));
+        self.ide.split_primary_tab = self
+            .ide
+            .split_primary_tab
+            .map(|i| moved_tab_index(i, from, to));
+        self.ide_persist_session();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.model.active != Surface::Ide {
+            self.switch_surface_with_handoff(Surface::Ide, cx);
+        }
+        let Some(from) = self.ide.active_tab else {
+            return;
+        };
+        let to = from as isize + delta;
+        if to < 0 || to as usize >= self.ide.tabs.len() {
+            return;
+        }
+        self.ide_move_tab(from, to as usize, cx);
+        self.ide.status_flash = Some(format!("Moved tab to position {}", to + 1));
+        cx.notify();
+    }
+
+    pub(crate) fn ide_note_recent(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        self.ide.recent_files.retain(|item| item != path);
+        self.ide.recent_files.insert(0, path.to_string());
+        if self.ide.recent_files.len() > 24 {
+            self.ide.recent_files.truncate(24);
+        }
+    }
+
+    pub(crate) fn ide_persist_session(&self) {
+        if self.ide.restoring_session || self.model.project_root.trim().is_empty() {
+            return;
+        }
+        let tabs = self
+            .ide
+            .tabs
+            .iter()
+            .map(|tab| SessionTab {
+                path: tab.path.clone(),
+                cursor_row: tab.cursor_row,
+                cursor_col: tab.cursor_col,
+            })
+            .collect();
+        let active_path = self
+            .ide
+            .active_tab
+            .and_then(|idx| self.ide.tabs.get(idx))
+            .map(|tab| tab.path.clone());
+        let split_path = self
+            .ide
+            .split_tab
+            .and_then(|idx| self.ide.tabs.get(idx))
+            .map(|tab| tab.path.clone());
+        let prefs = SessionPrefs {
+            tabs,
+            active_path,
+            split_path,
+            panel: Some(self.ide.panel.slug().to_string()),
+            show_terminal: Some(self.ide.show_terminal),
+            recent_files: self.ide.recent_files.clone(),
+            watches: self
+                .ide
+                .debug_watches
+                .iter()
+                .map(|watch| watch.expression.clone())
+                .collect(),
+        };
+        prefs.save(&self.model.project_root);
+    }
+
+    pub(crate) fn ide_restore_session(&mut self, cx: &mut Context<Self>) {
+        let prefs = SessionPrefs::load(&self.model.project_root);
+        if prefs.recent_files.is_empty()
+            && prefs.tabs.is_empty()
+            && prefs.panel.is_none()
+            && prefs.watches.is_empty()
+        {
+            return;
+        }
+        self.ide.recent_files = prefs.recent_files.clone();
+        self.ide.recent_files.truncate(24);
+        if self.ide.debug_watches.is_empty() && !prefs.watches.is_empty() {
+            for expression in prefs.watches.iter().take(DEBUG_WATCH_LIMIT) {
+                let expression = expression.trim();
+                if expression.is_empty()
+                    || self
+                        .ide
+                        .debug_watches
+                        .iter()
+                        .any(|watch| watch.expression == expression)
+                {
+                    continue;
+                }
+                self.ide.debug_watches.push(WatchEntry {
+                    expression: expression.to_string(),
+                    ..WatchEntry::default()
+                });
+            }
+        }
+        if let Some(panel) = prefs.panel.as_deref().and_then(IdePanel::from_slug) {
+            self.ide.panel = panel;
+            self.ide.focus = match panel {
+                IdePanel::Search => IdeFocus::Search,
+                IdePanel::Debug => {
+                    self.ide.debug_input = DebugInput::Console;
+                    IdeFocus::Debug
+                }
+                IdePanel::Mcp => IdeFocus::Mcp,
+                _ => IdeFocus::Editor,
+            };
+        }
+        if let Some(show) = prefs.show_terminal {
+            self.ide.show_terminal = show;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let mut saved_positions: std::collections::HashMap<String, (usize, usize)> =
+            std::collections::HashMap::new();
+        for tab in &prefs.tabs {
+            saved_positions.insert(tab.path.clone(), (tab.cursor_row, tab.cursor_col));
+            if root.join(&tab.path).is_file() {
+                self.ide_open_file(&tab.path, None, false, cx);
+            }
+        }
+        for tab in &mut self.ide.tabs {
+            if let Some(&(row, col)) = saved_positions.get(&tab.path) {
+                let row = row.min(tab.doc.line_count().saturating_sub(1));
+                let col = col.min(tab.doc.line(row).chars().count());
+                tab.cursor_row = row;
+                tab.cursor_col = col;
+                tab.anchor = None;
+                tab.extra_cursors.clear();
+            }
+        }
+        if let Some(active_path) = prefs.active_path.as_deref() {
+            if let Some(idx) = self.ide.tabs.iter().position(|tab| tab.path == active_path) {
+                self.ide.active_tab = Some(idx);
+            }
+        }
+        if let Some(split_path) = prefs.split_path.as_deref() {
+            if let Some(idx) = self.ide.tabs.iter().position(|tab| tab.path == split_path) {
+                self.ide.split_tab = Some(idx);
+                self.ide.split_primary_tab = self.ide.active_tab;
+                self.ide.split_focused = false;
+            }
+        }
+        self.ide_sync_model_document();
     }
 
     // -----------------------------------------------------------------------
@@ -2702,11 +5142,36 @@ impl Shell {
             cx.notify();
             return;
         }
+        let (applied_files, errors, _focus_tab) = self.apply_lsp_workspace_edits(&action.edits);
+        if errors.is_empty() {
+            let files = applied_files.len();
+            self.ide.status_flash = Some(format!(
+                "Applied code action: {} ({files} file{}, Ctrl+S to save)",
+                action.title,
+                if files == 1 { "" } else { "s" }
+            ));
+        } else {
+            self.ide.status_flash = Some(format!(
+                "Code action partially failed: {}",
+                errors.join("; ")
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Apply workspace text edits `(uri, range, new_text)` across open tabs
+    /// and on-disk files. Edits are grouped per file and applied from the end
+    /// of each buffer so earlier offsets stay valid. Returns
+    /// `(applied file paths, error messages, focused tab index)`.
+    fn apply_lsp_workspace_edits(
+        &mut self,
+        edits: &[(String, anuket_ide::LspRange, String)],
+    ) -> (Vec<String>, Vec<String>, Option<usize>) {
         let root = PathBuf::from(&self.model.project_root);
         let root_str = self.model.project_root.clone();
         let mut by_path: std::collections::BTreeMap<String, Vec<(anuket_ide::LspRange, String)>> =
             std::collections::BTreeMap::new();
-        for (uri, range, new_text) in &action.edits {
+        for (uri, range, new_text) in edits {
             let raw_path = if uri.starts_with("file://") {
                 anuket_ide::uri_to_path(uri)
             } else {
@@ -2759,22 +5224,572 @@ impl Shell {
             self.ide.focus = IdeFocus::Editor;
         }
         self.ide.completions.visible = false;
+        self.ide.code_actions_visible = false;
+        self.ide.code_actions.clear();
         self.ide_sync_handoff_diagnostics();
         self.ide_notify_problem_status();
         self.model.persist_handoff();
-        if errors.is_empty() {
-            let files = applied_files.len();
-            self.ide.status_flash = Some(format!(
-                "Applied code action: {} ({files} file{}, Ctrl+S to save)",
-                action.title,
-                if files == 1 { "" } else { "s" }
-            ));
-        } else {
-            self.ide.status_flash = Some(format!(
-                "Code action partially failed: {}",
-                errors.join("; ")
-            ));
+        (applied_files, errors, focus_tab)
+    }
+
+    /// Show a modal quick-pick list. Enter opens the selected item's target.
+    fn open_quick_pick(&mut self, title: String, items: Vec<QuickPickItem>, cx: &mut Context<Self>) {
+        if items.is_empty() {
+            self.ide.quick_pick.visible = false;
+            cx.notify();
+            return;
         }
+        let count = items.len();
+        let mut quick_pick = QuickPickState {
+            title,
+            items,
+            filtered: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            visible: true,
+        };
+        quick_pick.refresh();
+        self.ide.quick_pick = quick_pick;
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.completions.visible = false;
+        self.ide.code_actions_visible = false;
+        self.ide.code_actions.clear();
+        self.ide.signature = SignatureState::default();
+        self.ide.status_flash = Some(format!(
+            "{count} result(s) — type to filter, Enter to open, Esc to close"
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn ide_accept_quick_pick(&mut self, cx: &mut Context<Self>) {
+        let Some(&item_idx) = self.ide.quick_pick.filtered.get(self.ide.quick_pick.selected) else {
+            return;
+        };
+        let Some(item) = self.ide.quick_pick.items.get(item_idx).cloned() else {
+            return;
+        };
+        self.ide.quick_pick = QuickPickState::default();
+        if let Some((path, line, col)) = item.target {
+            self.ide_open_at(&path, line, col, cx);
+            self.ide.status_flash = Some(format!("Opened {path}:{line}"));
+            cx.notify();
+        }
+    }
+
+    /// List every language-server reference to the symbol under the cursor.
+    pub(crate) fn ide_lsp_references(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to find references".to_string());
+            cx.notify();
+            return;
+        };
+        let (abs, language_id, row, position, path) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            let abs = PathBuf::from(&self.model.project_root).join(&tab.path);
+            let row = tab.cursor_row.min(tab.doc.line_count().saturating_sub(1));
+            let line_text = tab.doc.line(row).to_string();
+            let col = tab.cursor_col.min(line_text.chars().count());
+            (
+                abs,
+                tab.language_id.clone(),
+                row as u32,
+                char_col_to_utf16(&line_text, col),
+                tab.path.clone(),
+            )
+        };
+        let locations = manager.references(&abs, &language_id, row, position);
+        if locations.is_empty() {
+            let hint = lsp_status_hint(&manager, &language_id, "references");
+            self.ide.status_flash = Some(format!("No references at cursor{hint}"));
+            cx.notify();
+            return;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let root_str = self.model.project_root.clone();
+        let items: Vec<QuickPickItem> = locations
+            .iter()
+            .map(|location| {
+                let rel = normalize_relative(&root_str, &location.path);
+                let line = location.range.start.line as usize + 1;
+                let (preview, char_col) = preview_line_at(
+                    &self.ide.tabs,
+                    &root,
+                    &rel,
+                    line,
+                    location.range.start.character,
+                );
+                let in_current = if rel == path { " · current" } else { "" };
+                QuickPickItem {
+                    label: format!("{rel}:{line}{in_current}"),
+                    detail: preview,
+                    target: Some((rel, line, char_col)),
+                }
+            })
+            .collect();
+        let title = format!("REFERENCES ({})", items.len());
+        self.open_quick_pick(title, items, cx);
+    }
+
+    /// List the active document's symbols from the language server.
+    pub(crate) fn ide_lsp_document_symbols(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to list document symbols".to_string());
+            cx.notify();
+            return;
+        };
+        let (abs, language_id, path) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            (
+                PathBuf::from(&self.model.project_root).join(&tab.path),
+                tab.language_id.clone(),
+                tab.path.clone(),
+            )
+        };
+        let symbols = manager.document_symbols(&abs, &language_id);
+        if symbols.is_empty() {
+            let hint = lsp_status_hint(&manager, &language_id, "symbols");
+            self.ide.status_flash = Some(format!("No document symbols{hint}"));
+            cx.notify();
+            return;
+        }
+        let root = PathBuf::from(&self.model.project_root);
+        let mut items = Vec::new();
+        flatten_document_symbols(&symbols, 0, &path, &self.ide.tabs, &root, &mut items);
+        let title = format!("DOCUMENT SYMBOLS ({})", items.len());
+        self.open_quick_pick(title, items, cx);
+    }
+
+    /// Search workspace-wide symbols in the active language server.
+    pub(crate) fn ide_lsp_workspace_symbols(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let language_id = self
+            .ide
+            .active_tab
+            .and_then(|idx| self.ide.tabs.get(idx))
+            .map(|tab| tab.language_id.clone())
+            .or_else(|| self.ide.tabs.first().map(|tab| tab.language_id.clone()));
+        let Some(language_id) = language_id else {
+            self.ide.status_flash =
+                Some("Open a file first so a language server can be started".to_string());
+            cx.notify();
+            return;
+        };
+        let symbols = manager.workspace_symbols(&language_id, "");
+        if symbols.is_empty() {
+            let hint = lsp_status_hint(&manager, &language_id, "workspace symbols");
+            self.ide.status_flash = Some(format!("No workspace symbols{hint}"));
+            cx.notify();
+            return;
+        }
+        const LIMIT: usize = 600;
+        let total = symbols.len();
+        let root = PathBuf::from(&self.model.project_root);
+        let root_str = self.model.project_root.clone();
+        let items: Vec<QuickPickItem> = symbols
+            .into_iter()
+            .take(LIMIT)
+            .map(|symbol| {
+                let rel = normalize_relative(&root_str, &symbol.path);
+                let line = symbol.range.start.line as usize + 1;
+                let (preview, char_col) = preview_line_at(
+                    &self.ide.tabs,
+                    &root,
+                    &rel,
+                    line,
+                    symbol.range.start.character,
+                );
+                let mut detail = symbol_kind_label(symbol.kind).to_string();
+                if let Some(container) = symbol
+                    .container
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
+                    detail.push_str(" · ");
+                    detail.push_str(container);
+                }
+                detail.push_str(&format!(" · {rel}:{line}"));
+                if !preview.is_empty() {
+                    detail.push_str(" · ");
+                    detail.push_str(&preview);
+                }
+                QuickPickItem {
+                    label: symbol.name,
+                    detail,
+                    target: Some((rel, line, char_col)),
+                }
+            })
+            .collect();
+        let title = if total > LIMIT {
+            format!("WORKSPACE SYMBOLS ({LIMIT} of {total})")
+        } else {
+            format!("WORKSPACE SYMBOLS ({total})")
+        };
+        self.open_quick_pick(title, items, cx);
+    }
+
+    /// Open a prompt for renaming the symbol under the cursor.
+    pub(crate) fn ide_lsp_rename(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to rename a symbol".to_string());
+            cx.notify();
+            return;
+        };
+        let (path, language_id, row, position, word) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            let row = tab.cursor_row.min(tab.doc.line_count().saturating_sub(1));
+            let line_text = tab.doc.line(row).to_string();
+            let col = tab.cursor_col.min(line_text.chars().count());
+            (
+                tab.path.clone(),
+                tab.language_id.clone(),
+                row as u32,
+                char_col_to_utf16(&line_text, col),
+                identifier_at(&line_text, col),
+            )
+        };
+        if !matches!(
+            manager.status(&language_id),
+            anuket_ide::LspStatus::Running { .. }
+        ) {
+            let hint = lsp_status_hint(&manager, &language_id, "rename support");
+            self.ide.status_flash = Some(format!("Rename unavailable{hint}"));
+            cx.notify();
+            return;
+        }
+        if word.is_empty() {
+            self.ide.status_flash = Some("No symbol under cursor to rename".to_string());
+            cx.notify();
+            return;
+        }
+        self.ide.lsp_prompt = Some(LspPromptState {
+            kind: LspPromptKind::Rename,
+            title: format!("RENAME `{word}`"),
+            text: word,
+            path,
+            language_id,
+            row,
+            position,
+        });
+        self.ide.focus = IdeFocus::Editor;
+        self.ide.quick_pick.visible = false;
+        self.ide.completions.visible = false;
+        self.ide.code_actions_visible = false;
+        self.ide.code_actions.clear();
+        self.ide.signature = SignatureState::default();
+        self.ide.status_flash =
+            Some("Rename: type the new name, Enter to apply, Esc to cancel".to_string());
+        cx.notify();
+    }
+
+    fn ide_handle_lsp_prompt_key(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        key_char: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ide.lsp_prompt.is_none() {
+            return;
+        }
+        match key {
+            "escape" => {
+                self.ide.lsp_prompt = None;
+                self.ide.status_flash = Some("Rename cancelled".to_string());
+                cx.notify();
+            }
+            "enter" => {
+                let Some(prompt) = self.ide.lsp_prompt.take() else {
+                    return;
+                };
+                let new_name = prompt.text.trim().to_string();
+                if new_name.is_empty() {
+                    self.ide.status_flash = Some("Rename cancelled: empty name".to_string());
+                    cx.notify();
+                    return;
+                }
+                self.ide_apply_rename(prompt, new_name, cx);
+            }
+            "backspace" => {
+                if let Some(prompt) = self.ide.lsp_prompt.as_mut() {
+                    if prompt.text.pop().is_some() {
+                        cx.notify();
+                    }
+                }
+            }
+            "space" => {}
+            _ => {
+                if let Some(text) = char_input(key, key_char, mods) {
+                    if let Some(prompt) = self.ide.lsp_prompt.as_mut() {
+                        prompt.text.push_str(&text);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn ide_apply_rename(&mut self, prompt: LspPromptState, new_name: String, cx: &mut Context<Self>) {
+        debug_assert_eq!(prompt.kind, LspPromptKind::Rename);
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let abs = PathBuf::from(&self.model.project_root).join(&prompt.path);
+        match manager.rename(
+            &abs,
+            &prompt.language_id,
+            prompt.row,
+            prompt.position,
+            &new_name,
+        ) {
+            Ok(edit) => {
+                if edit.edits.is_empty() {
+                    self.ide.status_flash =
+                        Some(format!("Rename returned no edits for `{new_name}`"));
+                    cx.notify();
+                    return;
+                }
+                let (applied_files, errors, _focus_tab) =
+                    self.apply_lsp_workspace_edits(&edit.edits);
+                if errors.is_empty() {
+                    let files = applied_files.len();
+                    self.ide.status_flash = Some(format!(
+                        "Renamed to `{new_name}` ({files} file{}, Ctrl+S to save)",
+                        if files == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    self.ide.status_flash = Some(format!(
+                        "Rename partially failed: {}",
+                        errors.join("; ")
+                    ));
+                }
+            }
+            Err(err) => {
+                self.ide.status_flash =
+                    Some(format!("Rename failed: {}", truncate(&err.to_string(), 120)));
+            }
+        }
+        cx.notify();
+    }
+
+    fn ide_handle_quick_pick_key(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        key_char: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ide.quick_pick.visible {
+            return;
+        }
+        match key {
+            "escape" => {
+                self.ide.quick_pick = QuickPickState::default();
+                self.ide.status_flash = Some("Closed quick pick".to_string());
+                cx.notify();
+            }
+            "down" => {
+                let len = self.ide.quick_pick.filtered.len();
+                if len > 0 {
+                    self.ide.quick_pick.selected =
+                        (self.ide.quick_pick.selected + 1).min(len - 1);
+                }
+                cx.notify();
+            }
+            "up" => {
+                self.ide.quick_pick.selected = self.ide.quick_pick.selected.saturating_sub(1);
+                cx.notify();
+            }
+            "enter" => self.ide_accept_quick_pick(cx),
+            "backspace" => {
+                if self.ide.quick_pick.query.pop().is_some() {
+                    self.ide.quick_pick.refresh();
+                    cx.notify();
+                }
+            }
+            "space" => {
+                self.ide.quick_pick.query.push(' ');
+                self.ide.quick_pick.refresh();
+                cx.notify();
+            }
+            _ => {
+                if let Some(text) = char_input(key, key_char, mods) {
+                    self.ide.quick_pick.query.push_str(&text);
+                    self.ide.quick_pick.refresh();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Ask the language server for parameter hints at the cursor.
+    pub(crate) fn ide_lsp_signature_help(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to view signature help".to_string());
+            cx.notify();
+            return;
+        };
+        let (abs, language_id, row, position) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            let row = tab.cursor_row.min(tab.doc.line_count().saturating_sub(1));
+            let line_text = tab.doc.line(row).to_string();
+            let col = tab.cursor_col.min(line_text.chars().count());
+            (
+                PathBuf::from(&self.model.project_root).join(&tab.path),
+                tab.language_id.clone(),
+                row as u32,
+                char_col_to_utf16(&line_text, col),
+            )
+        };
+        match manager.signature_help(&abs, &language_id, row, position) {
+            Some(help) if !help.signatures.is_empty() => {
+                let active = help
+                    .signatures
+                    .get(help.active_signature)
+                    .or_else(|| help.signatures.first())
+                    .map(|sig| truncate(&sig.label, 80))
+                    .unwrap_or_default();
+                self.ide.signature = SignatureState {
+                    help: Some(help),
+                    visible: true,
+                };
+                self.ide.completions.visible = false;
+                self.ide.status_flash = Some(format!("Signature: {active}"));
+            }
+            _ => {
+                let hint = lsp_status_hint(&manager, &language_id, "signature help");
+                self.ide.signature = SignatureState::default();
+                self.ide.status_flash = Some(format!("No signature help at cursor{hint}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Format the active buffer using the language server.
+    pub(crate) fn ide_lsp_format(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            return;
+        }
+        if self.model.active != Surface::Ide {
+            return;
+        }
+        let Some(manager) = self.ide_ensure_lsp() else {
+            self.ide.status_flash = Some("Open a project to query the language server".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(idx) = self.ide.active_tab else {
+            self.ide.status_flash = Some("Open a file to format".to_string());
+            cx.notify();
+            return;
+        };
+        let (abs, language_id, path) = {
+            let Some(tab) = self.ide.tabs.get(idx) else {
+                return;
+            };
+            (
+                PathBuf::from(&self.model.project_root).join(&tab.path),
+                tab.language_id.clone(),
+                tab.path.clone(),
+            )
+        };
+        let edits = manager.formatting(&abs, &language_id);
+        if edits.is_empty() {
+            let hint = match manager.status(&language_id) {
+                anuket_ide::LspStatus::Running { .. } => {
+                    " (server returned no changes — already formatted)".to_string()
+                }
+                _ => lsp_status_hint(&manager, &language_id, "formatting edits"),
+            };
+            self.ide.status_flash = Some(format!("No formatting edits{hint}"));
+            cx.notify();
+            return;
+        }
+        let count = edits.len();
+        let converted: Vec<(anuket_ide::LspRange, String)> = edits
+            .into_iter()
+            .map(|edit| (edit.range, edit.new_text))
+            .collect();
+        if let Some(tab) = self.ide.tabs.get_mut(idx) {
+            apply_lsp_edits_to_doc(&mut tab.doc, &converted);
+            clamp_cursor(tab);
+            recompute_tab(tab);
+        }
+        self.model.ide_handoff.note_ide_change(&path);
+        self.ide.completions.visible = false;
+        self.ide.signature = SignatureState::default();
+        self.ide_sync_handoff_diagnostics();
+        self.ide_notify_problem_status();
+        self.ide_sync_model_document();
+        self.model.persist_handoff();
+        self.ide.status_flash = Some(format!(
+            "Formatted {path} ({count} edit{}, Ctrl+S to save)",
+            if count == 1 { "" } else { "s" }
+        ));
         cx.notify();
     }
 
@@ -2860,10 +5875,12 @@ impl Shell {
                     .await;
                 let Ok(changed) = weak.update(cx, |shell, cx| {
                     let terminal = shell.drain_ide_terminals();
-                    let git = shell.drain_git_jobs();
+                    let git = shell.drain_git_jobs(cx);
                     let api = shell.drain_api();
-                    let live = shell.drain_controller_updates();
+                    let live = shell.drain_controller_updates(cx);
                     let updater = shell.drain_updater(cx);
+                    let symbols = shell.drain_symbol_index();
+                    let watch = shell.poll_index_watch(cx);
                     let lsp = if shell.model.active == Surface::Ide {
                         shell.drain_lsp()
                     } else {
@@ -2874,11 +5891,18 @@ impl Shell {
                     } else {
                         false
                     };
+                    let mcp = if shell.model.active == Surface::Ide {
+                        shell.drain_mcp()
+                    } else {
+                        false
+                    };
                     let changed = updater
                         || match shell.model.active {
-                            Surface::Ide => terminal || live || lsp || dap,
+                            Surface::Ide => terminal || live || lsp || dap || mcp,
                             Surface::GitStudio => git || live,
                             Surface::ApiClient => api || live,
+                            Surface::ProjectIntelligence => symbols || watch || live,
+                            Surface::WorkspaceHealth => watch || live,
                             _ => live,
                         };
                     if changed {
@@ -2993,10 +6017,153 @@ impl Shell {
         }
         let mods = event.keystroke.modifiers;
         let key_char = event.keystroke.key_char.as_deref();
+        // Modal language-server and inline-composer overlays capture input
+        // regardless of pane focus.
+        if self.ide.lsp_prompt.is_some() || self.ide.quick_pick.visible || self.ide.inline.open {
+            self.ide_handle_editor_key(key, mods, key_char, cx);
+            return;
+        }
         match self.ide.focus {
             IdeFocus::Search => self.ide_handle_search_key(key, mods, key_char, cx),
             IdeFocus::Terminal => self.ide_handle_terminal_key(key, mods, key_char, cx),
+            IdeFocus::Debug => self.ide_handle_debug_key(key, mods, key_char, cx),
+            IdeFocus::Mcp => self.ide_handle_mcp_key(key, mods, key_char, cx),
             IdeFocus::Editor => self.ide_handle_editor_key(key, mods, key_char, cx),
+        }
+    }
+
+    fn ide_handle_debug_key(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        key_char: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if mods.control || mods.platform {
+            if key == "l" {
+                self.ide_debug_console_clear(cx);
+            }
+            return;
+        }
+        if mods.alt {
+            return;
+        }
+        match key {
+            "escape" => {
+                self.ide.focus = IdeFocus::Editor;
+                self.ide.debug_input = DebugInput::None;
+                cx.notify();
+            }
+            "tab" => {
+                self.ide.debug_input = match self.ide.debug_input {
+                    DebugInput::Console => DebugInput::Watch,
+                    DebugInput::Watch => DebugInput::Console,
+                    DebugInput::None => DebugInput::Console,
+                };
+                cx.notify();
+            }
+            "enter" => match self.ide.debug_input {
+                DebugInput::Console => self.ide_debug_console_submit(cx),
+                DebugInput::Watch => self.ide_debug_watch_add(cx),
+                DebugInput::None => {}
+            },
+            "backspace" => self.ide_debug_backspace(cx),
+            "up" => {
+                if self.ide.debug_input == DebugInput::Console {
+                    self.ide_debug_console_history(-1, cx);
+                }
+            }
+            "down" => {
+                if self.ide.debug_input == DebugInput::Console {
+                    self.ide_debug_console_history(1, cx);
+                }
+            }
+            "space" => self.ide_debug_push(" ", cx),
+            _ => {
+                if let Some(text) = char_input(key, key_char, mods) {
+                    self.ide_debug_push(&text, cx);
+                }
+            }
+        }
+    }
+
+    fn ide_handle_mcp_key(
+        &mut self,
+        key: &str,
+        mods: Modifiers,
+        key_char: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if mods.control || mods.platform {
+            if key == "v" {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let cleaned = if self.ide.mcp.input_focus == Some(McpInput::Env) {
+                        text.replace("\r\n", "\n").replace('\r', "\n")
+                    } else {
+                        text.replace(['\r', '\n', '\t'], " ")
+                    };
+                    if self.ide.mcp.add_open && self.ide.mcp.push_input(&cleaned) {
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            return;
+        }
+        if mods.alt {
+            return;
+        }
+        match key {
+            "escape" => {
+                if self.ide.mcp.add_open {
+                    self.ide.mcp.close_add_form();
+                } else {
+                    self.ide.focus = IdeFocus::Editor;
+                }
+                cx.notify();
+            }
+            "tab" => {
+                if self.ide.mcp.add_open {
+                    if self.ide.mcp.input_focus.is_none() {
+                        self.ide.mcp.focus_input(McpInput::Name);
+                    } else {
+                        let delta = if mods.shift { -1 } else { 1 };
+                        self.ide.mcp.cycle_input(delta);
+                    }
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                if self.ide.mcp.add_open {
+                    self.ide_mcp_submit_add(cx);
+                }
+            }
+            "backspace" => {
+                if self.ide.mcp.backspace_input() {
+                    cx.notify();
+                }
+            }
+            "space" => {
+                if self.ide.mcp.add_open && self.ide.mcp.push_input(" ") {
+                    cx.notify();
+                }
+            }
+            _ => {
+                if self.ide.mcp.add_open && self.ide.mcp.input_focus.is_some() {
+                    if let Some(text) = char_input(key, key_char, mods) {
+                        if self.ide.mcp.push_input(&text) {
+                            cx.notify();
+                        }
+                    }
+                } else if self.ide.mcp.input_focus.is_none() {
+                    match key {
+                        "n" | "a" => self.ide_mcp_open_add(cx),
+                        "r" => self.ide_mcp_reload(cx),
+                        "t" => self.ide_mcp_test_all(cx),
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -3103,33 +6270,61 @@ impl Shell {
         key_char: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if self.ide.lsp_prompt.is_some() {
+            self.ide_handle_lsp_prompt_key(key, mods, key_char, cx);
+            return;
+        }
+        if self.ide.quick_pick.visible {
+            self.ide_handle_quick_pick_key(key, mods, key_char, cx);
+            return;
+        }
+        if self.ide.inline.open {
+            self.ide_handle_inline_key(key, mods, key_char, cx);
+            return;
+        }
+        if self.ide.find.visible {
+            self.ide_handle_find_key(key, mods, key_char, cx);
+            return;
+        }
         if mods.control || mods.platform {
             match key {
                 "c" => {
-                    if let Some(text) = self.ide_selection_text() {
-                        if !text.is_empty() {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                            self.ide.status_flash = Some("Copied selection".to_string());
-                            cx.notify();
-                        }
+                    let selections = self.ide_selection_texts();
+                    if !selections.is_empty() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            selections.join("\n"),
+                        ));
+                        self.ide.status_flash = Some(if selections.len() > 1 {
+                            format!("Copied {} selections", selections.len())
+                        } else {
+                            "Copied selection".to_string()
+                        });
+                        cx.notify();
                     }
                 }
                 "x" => {
-                    if let Some(text) = self.ide_selection_text() {
-                        if !text.is_empty() {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                        }
+                    let selections = self.ide_selection_texts();
+                    if !selections.is_empty() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            selections.join("\n"),
+                        ));
                         if let Some(idx) = self.ide.active_tab {
-                            if let Some(tab) = self.ide.tabs.get_mut(idx) {
-                                if let Some(((sr, sc), (er, ec))) = tab.selection() {
-                                    let (row, col) = tab.doc.replace_range(sr, sc, er, ec, "");
-                                    tab.cursor_row = row;
-                                    tab.cursor_col = col;
-                                    tab.anchor = None;
-                                }
+                            let cut = self.ide_multi_transform(
+                                idx,
+                                false,
+                                |_doc, range| {
+                                    if range.0 == range.1 {
+                                        None
+                                    } else {
+                                        Some((range.0, range.1, String::new()))
+                                    }
+                                },
+                                cx,
+                            );
+                            if cut {
+                                self.ide.status_flash = Some("Cut selection".to_string());
+                                cx.notify();
                             }
-                            self.ide.status_flash = Some("Cut selection".to_string());
-                            self.ide_after_edit(false, cx);
                         }
                     }
                 }
@@ -3151,6 +6346,7 @@ impl Shell {
                             tab.anchor = Some((0, 0));
                             tab.cursor_row = last_row;
                             tab.cursor_col = last_col;
+                            tab.extra_cursors.clear();
                         }
                         self.ide.completions.visible = false;
                         cx.notify();
@@ -3161,6 +6357,11 @@ impl Shell {
             return;
         }
         if mods.alt {
+            return;
+        }
+        if self.ide.signature.visible && key == "escape" {
+            self.ide.signature = SignatureState::default();
+            cx.notify();
             return;
         }
         let Some(idx) = self.ide.active_tab else {
@@ -3217,6 +6418,7 @@ impl Shell {
             "escape" => {
                 if let Some(tab) = self.ide.tabs.get_mut(idx) {
                     tab.anchor = None;
+                    tab.extra_cursors.clear();
                 }
                 self.ide.completions.visible = false;
                 cx.notify();
@@ -3238,6 +6440,7 @@ impl Shell {
                     }
                 } else {
                     tab.anchor = None;
+                    tab.extra_cursors.clear();
                 }
                 if to_end {
                     tab.cursor_col = tab.doc.line(tab.cursor_row).chars().count();
@@ -3262,19 +6465,13 @@ impl Shell {
         }
     }
 
-    fn ide_selection_text(&self) -> Option<String> {
-        let idx = self.ide.active_tab?;
-        let tab = self.ide.tabs.get(idx)?;
-        let ((sr, sc), (er, ec)) = tab.selection()?;
-        Some(doc_slice(&tab.doc, sr, sc, er, ec))
-    }
-
     fn ide_move_horizontal(&mut self, idx: usize, delta: isize, shift: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.ide.tabs.get_mut(idx) else {
             return;
         };
         if !shift {
             tab.anchor = None;
+            tab.extra_cursors.clear();
         } else if tab.anchor.is_none() {
             tab.anchor = Some((tab.cursor_row, tab.cursor_col));
         }
@@ -3296,6 +6493,7 @@ impl Shell {
         }
         let row = tab.cursor_row;
         self.ide.completions.visible = false;
+        self.ide.signature = SignatureState::default();
         self.ide.editor_scroll.scroll_to_item(row);
         cx.notify();
     }
@@ -3313,6 +6511,7 @@ impl Shell {
         };
         if !shift {
             tab.anchor = None;
+            tab.extra_cursors.clear();
         } else if tab.anchor.is_none() {
             tab.anchor = Some((tab.cursor_row, tab.cursor_col));
         }
@@ -3323,110 +6522,82 @@ impl Shell {
         let len = tab.doc.line(target).chars().count();
         tab.cursor_col = tab.cursor_col.min(len);
         self.ide.completions.visible = false;
+        self.ide.signature = SignatureState::default();
         self.ide.editor_scroll.scroll_to_item(target);
         cx.notify();
     }
 
     fn ide_edit_insert(&mut self, idx: usize, text: &str, cx: &mut Context<Self>) {
-        let row_after = {
-            let Some(tab) = self.ide.tabs.get_mut(idx) else {
-                return;
-            };
-            if let Some(((sr, sc), (er, ec))) = tab.selection() {
-                let (row, col) = tab.doc.replace_range(sr, sc, er, ec, text);
-                tab.cursor_row = row;
-                tab.cursor_col = col;
-            } else {
-                let (row, col) = tab.doc.insert_text(tab.cursor_row, tab.cursor_col, text);
-                tab.cursor_row = row;
-                tab.cursor_col = col;
-            }
-            tab.anchor = None;
-            tab.cursor_row
-        };
-        self.ide.editor_scroll.scroll_to_item(row_after);
-        self.ide_after_edit(true, cx);
+        if text.is_empty() {
+            return;
+        }
+        let owned = text.to_string();
+        self.ide_multi_transform(
+            idx,
+            true,
+            |_doc, range| Some((range.0, range.1, owned.clone())),
+            cx,
+        );
     }
 
     fn ide_edit_newline(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let row_after = {
-            let Some(tab) = self.ide.tabs.get_mut(idx) else {
-                return;
-            };
-            let (base_row, base_col) = if let Some(((sr, sc), (er, ec))) = tab.selection() {
-                let _ = tab.doc.replace_range(sr, sc, er, ec, "");
-                (sr, sc)
-            } else {
-                (tab.cursor_row, tab.cursor_col)
-            };
-            let (row, col) = tab.doc.insert_newline(base_row, base_col);
-            tab.cursor_row = row;
-            tab.cursor_col = col;
-            tab.anchor = None;
-            row
-        };
-        self.ide.editor_scroll.scroll_to_item(row_after);
-        self.ide_after_edit(true, cx);
+        self.ide_multi_transform(
+            idx,
+            true,
+            |doc, range| {
+                let (start, end) = range;
+                let prefix: String = doc.line(start.0).chars().take(start.1).collect();
+                let insertion = newline_with_indent(&prefix);
+                Some((start, end, insertion))
+            },
+            cx,
+        );
     }
 
     fn ide_edit_backspace(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let edited = {
-            let Some(tab) = self.ide.tabs.get_mut(idx) else {
-                return;
-            };
-            if let Some(((sr, sc), (er, ec))) = tab.selection() {
-                let (row, col) = tab.doc.replace_range(sr, sc, er, ec, "");
-                tab.cursor_row = row;
-                tab.cursor_col = col;
-                tab.anchor = None;
-                Some(row)
-            } else {
-                let before = (tab.cursor_row, tab.cursor_col, tab.doc.line_count());
-                let (row, col) = tab.doc.backspace(tab.cursor_row, tab.cursor_col);
-                tab.cursor_row = row;
-                tab.cursor_col = col;
-                if (row, col, tab.doc.line_count()) != before {
-                    tab.anchor = None;
-                    Some(row)
+        self.ide_multi_transform(
+            idx,
+            true,
+            |doc, range| {
+                let (start, end) = range;
+                if start != end {
+                    return Some((start, end, String::new()));
+                }
+                let (row, col) = start;
+                if col > 0 {
+                    Some(((row, col - 1), (row, col), String::new()))
+                } else if row > 0 {
+                    let prev_len = doc.line(row - 1).chars().count();
+                    Some(((row - 1, prev_len), (row, 0), String::new()))
                 } else {
                     None
                 }
-            }
-        };
-        if let Some(row) = edited {
-            self.ide.editor_scroll.scroll_to_item(row);
-            self.ide_after_edit(true, cx);
-        }
+            },
+            cx,
+        );
     }
 
     fn ide_edit_delete(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let edited = {
-            let Some(tab) = self.ide.tabs.get_mut(idx) else {
-                return;
-            };
-            if let Some(((sr, sc), (er, ec))) = tab.selection() {
-                let (row, col) = tab.doc.replace_range(sr, sc, er, ec, "");
-                tab.cursor_row = row;
-                tab.cursor_col = col;
-                tab.anchor = None;
-                Some(row)
-            } else {
-                let before = (tab.cursor_row, tab.cursor_col, tab.doc.line_count());
-                let (row, col) = tab.doc.delete_forward(tab.cursor_row, tab.cursor_col);
-                tab.cursor_row = row;
-                tab.cursor_col = col;
-                if (row, col, tab.doc.line_count()) != before {
-                    tab.anchor = None;
-                    Some(row)
+        self.ide_multi_transform(
+            idx,
+            true,
+            |doc, range| {
+                let (start, end) = range;
+                if start != end {
+                    return Some((start, end, String::new()));
+                }
+                let (row, col) = start;
+                let len = doc.line(row).chars().count();
+                if col < len {
+                    Some(((row, col), (row, col + 1), String::new()))
+                } else if row + 1 < doc.line_count() {
+                    Some(((row, col), (row + 1, 0), String::new()))
                 } else {
                     None
                 }
-            }
-        };
-        if let Some(row) = edited {
-            self.ide.editor_scroll.scroll_to_item(row);
-            self.ide_after_edit(true, cx);
-        }
+            },
+            cx,
+        );
     }
 
     pub(crate) fn ide_toggle_breakpoint(&mut self, rel_path: &str, line: u32, cx: &mut Context<Self>) {
@@ -3601,6 +6772,7 @@ impl Shell {
         }
         self.ide.dap_state = client.snapshot();
         self.ide.dap_version = client.state_version();
+        self.ide_debug_refresh_watches_silent();
         let summary = format!(
             "{} thread(s), {} frame(s), {} variable(s)",
             self.ide.dap_state.threads.len(),
@@ -3784,6 +6956,7 @@ impl Shell {
                 self.ide.dap_state = client.snapshot();
                 self.ide.dap_state.active_thread_id = Some(thread_id);
                 self.ide.dap_version = client.state_version();
+                self.ide_debug_refresh_watches_silent();
                 self.ide.dap_status = Some(format!("Thread #{thread_id}: {} frame(s)", frames.len()));
                 self.ide_publish_debug_state();
             }
@@ -3827,6 +7000,7 @@ impl Shell {
                 if action == "continue" {
                     self.ide.dap_state = client.snapshot();
                     self.ide.dap_version = client.state_version();
+                    self.ide_debug_refresh_watches_silent();
                     self.ide.dap_status = Some(format!("Sent continue (thread #{tid})"));
                     self.ide_publish_debug_state();
                 } else {
@@ -3838,6 +7012,293 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Debug console + watch expressions (DAP evaluate)
+    // -----------------------------------------------------------------------
+
+    /// Frame the debugger is stopped on, if any — the evaluation context for
+    /// console input and watch expressions.
+    fn ide_debug_eval_frame(&self) -> Option<i64> {
+        self.ide.dap_state.stack_frames.first().map(|frame| frame.id)
+    }
+
+    /// Evaluate `expression` through the live DAP session. Watches require a
+    /// paused frame; console input is sent even while running so REPL-capable
+    /// adapters (debugpy, dlv) can answer.
+    fn ide_debug_evaluate(
+        &self,
+        expression: &str,
+        context: &str,
+    ) -> Result<anuket_ide::DapEvaluation, String> {
+        let Some(client) = self.ide.dap.as_ref() else {
+            return Err("No active DAP session".to_string());
+        };
+        if !client.is_alive() {
+            return Err("The debug adapter is not running".to_string());
+        }
+        let frame = self.ide_debug_eval_frame();
+        if context == "watch" && frame.is_none() {
+            return Err("Not paused on a frame".to_string());
+        }
+        client
+            .evaluate(
+                expression,
+                frame,
+                Some(context),
+                std::time::Duration::from_secs(3),
+            )
+            .map_err(|err| err.to_string())
+    }
+
+    fn ide_debug_push(&mut self, text: &str, cx: &mut Context<Self>) {
+        let input = self.ide.debug_input;
+        let field = match input {
+            DebugInput::Console => &mut self.ide.debug_console_input,
+            DebugInput::Watch => &mut self.ide.debug_watch_input,
+            DebugInput::None => return,
+        };
+        if field.chars().count() + text.chars().count() > DEBUG_INPUT_MAX_CHARS {
+            return;
+        }
+        field.push_str(text);
+        if input == DebugInput::Console {
+            self.ide.debug_console_history_pos = None;
+        }
+        cx.notify();
+    }
+
+    fn ide_debug_backspace(&mut self, cx: &mut Context<Self>) {
+        let input = self.ide.debug_input;
+        let field = match input {
+            DebugInput::Console => &mut self.ide.debug_console_input,
+            DebugInput::Watch => &mut self.ide.debug_watch_input,
+            DebugInput::None => return,
+        };
+        if field.pop().is_some() {
+            if input == DebugInput::Console {
+                self.ide.debug_console_history_pos = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Recall a previous console submission: `delta = -1` walks back toward
+    /// older entries, `delta = 1` walks forward and clears past the newest.
+    pub(crate) fn ide_debug_console_history(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.ide.debug_console_history.len();
+        if len == 0 {
+            return;
+        }
+        let next = debug_history_index(self.ide.debug_console_history_pos, delta, len);
+        self.ide.debug_console_history_pos = next;
+        self.ide.debug_console_input = next
+            .and_then(|pos| self.ide.debug_console_history.get(len - 1 - pos).cloned())
+            .unwrap_or_default();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_debug_console_submit(&mut self, cx: &mut Context<Self>) {
+        let expression = self.ide.debug_console_input.trim().to_string();
+        if expression.is_empty() {
+            return;
+        }
+        if self.ide.debug_console_history.last().map(String::as_str) != Some(expression.as_str()) {
+            self.ide.debug_console_history.push(expression.clone());
+            if self.ide.debug_console_history.len() > DEBUG_HISTORY_LIMIT {
+                let overflow = self.ide.debug_console_history.len() - DEBUG_HISTORY_LIMIT;
+                self.ide.debug_console_history.drain(0..overflow);
+            }
+        }
+        self.ide.debug_console_history_pos = None;
+        self.ide.debug_console_input.clear();
+        let entry = match self.ide_debug_evaluate(&expression, "repl") {
+            Ok(eval) => DebugConsoleEntry {
+                expression,
+                result: Some(eval.result),
+                kind: eval.kind,
+                error: None,
+            },
+            Err(err) => DebugConsoleEntry {
+                expression,
+                result: None,
+                kind: None,
+                error: Some(err),
+            },
+        };
+        self.ide.debug_console.push(entry);
+        if self.ide.debug_console.len() > DEBUG_CONSOLE_LIMIT {
+            let overflow = self.ide.debug_console.len() - DEBUG_CONSOLE_LIMIT;
+            self.ide.debug_console.drain(0..overflow);
+        }
+        self.ide.debug_console_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_debug_console_clear(&mut self, cx: &mut Context<Self>) {
+        self.ide.debug_console.clear();
+        cx.notify();
+    }
+
+    fn ide_debug_watch_refresh_entry(&self, entry: &mut WatchEntry) {
+        if !self.ide.dap_state.paused {
+            entry.value = None;
+            entry.kind = None;
+            entry.error = None;
+            return;
+        }
+        match self.ide_debug_evaluate(&entry.expression, "watch") {
+            Ok(eval) => {
+                entry.value = Some(eval.result);
+                entry.kind = eval.kind;
+                entry.error = None;
+            }
+            Err(err) => {
+                entry.value = None;
+                entry.kind = None;
+                entry.error = Some(err);
+            }
+        }
+    }
+
+    /// Re-evaluate every watch expression against the paused frame without
+    /// touching UI state (called after debugger state changes).
+    fn ide_debug_refresh_watches_silent(&mut self) {
+        if self.ide.debug_watches.is_empty() {
+            return;
+        }
+        for idx in 0..self.ide.debug_watches.len() {
+            let mut entry = self.ide.debug_watches[idx].clone();
+            self.ide_debug_watch_refresh_entry(&mut entry);
+            self.ide.debug_watches[idx] = entry;
+        }
+    }
+
+    /// Re-evaluate every watch expression and repaint.
+    pub(crate) fn ide_debug_refresh_watches(&mut self, cx: &mut Context<Self>) {
+        if self.ide.debug_watches.is_empty() {
+            return;
+        }
+        self.ide_debug_refresh_watches_silent();
+        cx.notify();
+    }
+
+    /// Add the current watch input as a watch expression (or refresh it when
+    /// it already exists).
+    pub(crate) fn ide_debug_watch_add(&mut self, cx: &mut Context<Self>) {
+        let expression = self.ide.debug_watch_input.trim().to_string();
+        if expression.is_empty() {
+            return;
+        }
+        self.ide.debug_watch_input.clear();
+        self.ide_debug_watch_add_expression(expression, cx);
+    }
+
+    pub(crate) fn ide_debug_watch_add_expression(
+        &mut self,
+        expression: String,
+        cx: &mut Context<Self>,
+    ) {
+        let expression = expression.trim().to_string();
+        if expression.is_empty() {
+            return;
+        }
+        let mut entry = WatchEntry {
+            expression: expression.clone(),
+            ..WatchEntry::default()
+        };
+        self.ide_debug_watch_refresh_entry(&mut entry);
+        if let Some(existing) = self
+            .ide
+            .debug_watches
+            .iter_mut()
+            .find(|watch| watch.expression == expression)
+        {
+            *existing = entry;
+        } else if self.ide.debug_watches.len() >= DEBUG_WATCH_LIMIT {
+            self.ide.status_flash = Some(format!("Watch limit reached ({DEBUG_WATCH_LIMIT})"));
+        } else {
+            self.ide.debug_watches.push(entry);
+        }
+        self.ide_persist_session();
+        cx.notify();
+    }
+
+    pub(crate) fn ide_debug_watch_refresh_one(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(mut entry) = self.ide.debug_watches.get(index).cloned() else {
+            return;
+        };
+        self.ide_debug_watch_refresh_entry(&mut entry);
+        self.ide.debug_watches[index] = entry;
+        cx.notify();
+    }
+
+    pub(crate) fn ide_debug_watch_remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.ide.debug_watches.len() {
+            self.ide.debug_watches.remove(index);
+            self.ide_persist_session();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn ide_debug_watch_clear(&mut self, cx: &mut Context<Self>) {
+        if self.ide.debug_watches.is_empty() {
+            return;
+        }
+        self.ide.debug_watches.clear();
+        self.ide_persist_session();
+        cx.notify();
+    }
+
+    /// Expression to evaluate from the active editor: the primary selection
+    /// when non-empty, otherwise the identifier under the cursor.
+    fn ide_debug_current_expression(&self) -> Option<String> {
+        let idx = self.ide.active_tab?;
+        let tab = self.ide.tabs.get(idx)?;
+        if let Some(((sr, sc), (er, ec))) = tab.selection() {
+            let text = doc_slice(&tab.doc, sr, sc, er, ec);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let line = tab.doc.line(tab.cursor_row);
+        let word = identifier_at(line, tab.cursor_col);
+        if word.is_empty() {
+            None
+        } else {
+            Some(word)
+        }
+    }
+
+    /// Add the editor selection (or identifier under the cursor) as a watch.
+    pub(crate) fn ide_debug_watch_from_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(expression) = self.ide_debug_current_expression() else {
+            self.ide.status_flash = Some(
+                "Select an expression or place the cursor on an identifier to watch".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.ide.panel = IdePanel::Debug;
+        self.ide.status_flash = Some(format!("Watching {}", truncate(&expression, 48)));
+        self.ide_debug_watch_add_expression(expression, cx);
+    }
+
+    /// Evaluate the editor selection (or identifier under the cursor) in the
+    /// debug console.
+    pub(crate) fn ide_debug_console_from_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(expression) = self.ide_debug_current_expression() else {
+            self.ide.status_flash = Some(
+                "Select an expression or place the cursor on an identifier to evaluate".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.ide.panel = IdePanel::Debug;
+        self.ide.debug_console_input = expression;
+        self.ide_debug_console_submit(cx);
     }
 
     pub(crate) fn ide_blame_active_line(&mut self, cx: &mut Context<Self>) {
@@ -4003,6 +7464,154 @@ mod tests {
         let modified = diff_gutter_for(Some("a\nb\nc\n"), "a\nB\nc\n");
         assert_eq!(modified.len(), 1);
         assert_eq!(modified.get(&1), Some(&DiffGutterKind::Modified));
+    }
+
+    #[test]
+    fn search_engine_handles_case_whole_word_and_regex() {
+        let text = "let cat = Cat::new();\nconcat!();\n";
+
+        // Case-insensitive literal matches "cat" inside "concat" too.
+        let hits = find_text_matches(text, "cat", false, false, false, 50).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!((hits[0].start_row, hits[0].start_col), (0, 4));
+        assert_eq!((hits[0].end_row, hits[0].end_col), (0, 7));
+        assert_eq!((hits[2].start_row, hits[2].start_col), (1, 3));
+
+        // Whole-word filters out "concat".
+        let whole = find_text_matches(text, "cat", false, true, false, 50).unwrap();
+        assert_eq!(whole.len(), 2);
+        assert_eq!((whole[0].start_row, whole[0].start_col), (0, 4));
+        assert_eq!((whole[1].start_row, whole[1].start_col), (0, 10));
+
+        // Case-sensitive matches only the lowercase literal.
+        let sensitive = find_text_matches(text, "cat", true, false, false, 50).unwrap();
+        assert_eq!(sensitive.len(), 2);
+
+        // Regex with capture group spans a full identifier.
+        let regex = find_text_matches(text, "[A-Z][a-z]+::new", false, false, true, 50).unwrap();
+        assert_eq!(regex.len(), 1);
+        assert_eq!((regex[0].start_row, regex[0].start_col), (0, 10));
+        assert_eq!((regex[0].end_row, regex[0].end_col), (0, 18));
+
+        // Invalid regex is surfaced as an error.
+        assert!(find_text_matches(text, "(", false, false, true, 50).is_err());
+    }
+
+    #[test]
+    fn replace_text_matches_expands_regex_captures_and_respects_whole_word() {
+        let (out, count) =
+            replace_text_matches("foo(1) foo(22)", r"foo\((\d+)\)", "bar[$1]", true, false, true)
+                .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out, "bar[1] bar[22]");
+
+        // Literal mode inserts the replacement verbatim (no capture expansion).
+        let (out, count) =
+            replace_text_matches("a$1b", "a$1b", "X$1Y", true, false, false).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(out, "X$1Y");
+
+        let (out, count) = replace_text_matches("cat scatter cat", "cat", "dog", false, true, false)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out, "dog scatter dog");
+    }
+
+    #[test]
+    fn literal_occurrences_finds_all_matches_in_order() {
+        let doc = Document::from_text(PathBuf::from("mem.rs"), "let alpha = 1;\nlet beta = alpha;\n");
+        let occ = literal_occurrences(&doc, "alpha");
+        assert_eq!(
+            occ,
+            vec![((0, 4), (0, 9)), ((1, 11), (1, 16))]
+        );
+        assert!(literal_occurrences(&doc, "").is_empty());
+        assert!(literal_occurrences(&doc, "a\nb").is_empty());
+        assert!(literal_occurrences(&doc, "gamma").is_empty());
+    }
+
+    #[test]
+    fn moved_tab_index_tracks_reorder() {
+        assert_eq!(moved_tab_index(0, 0, 2), 2);
+        assert_eq!(moved_tab_index(1, 0, 2), 0);
+        assert_eq!(moved_tab_index(2, 0, 2), 1);
+        assert_eq!(moved_tab_index(3, 0, 2), 3);
+
+        assert_eq!(moved_tab_index(2, 2, 0), 0);
+        assert_eq!(moved_tab_index(1, 2, 0), 2);
+        assert_eq!(moved_tab_index(0, 2, 0), 1);
+        assert_eq!(moved_tab_index(5, 2, 0), 5);
+    }
+
+    #[test]
+    fn session_prefs_round_trip_through_disk() {
+        let dir = std::env::temp_dir().join(format!("anuket-session-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        let prefs = SessionPrefs {
+            tabs: vec![SessionTab {
+                path: "src/main.rs".into(),
+                cursor_row: 12,
+                cursor_col: 4,
+            }],
+            active_path: Some("src/main.rs".into()),
+            split_path: Some("README.md".into()),
+            panel: Some("search".into()),
+            show_terminal: Some(false),
+            recent_files: vec!["src/main.rs".into(), "README.md".into()],
+            watches: vec!["count + 1".into(), "user.name".into()],
+        };
+        prefs.save(&root);
+        let loaded = SessionPrefs::load(&root);
+        assert_eq!(loaded.tabs.len(), 1);
+        assert_eq!(loaded.tabs[0].path, "src/main.rs");
+        assert_eq!((loaded.tabs[0].cursor_row, loaded.tabs[0].cursor_col), (12, 4));
+        assert_eq!(loaded.active_path.as_deref(), Some("src/main.rs"));
+        assert_eq!(loaded.split_path.as_deref(), Some("README.md"));
+        assert_eq!(loaded.panel.as_deref(), Some("search"));
+        assert_eq!(loaded.show_terminal, Some(false));
+        assert_eq!(loaded.recent_files.len(), 2);
+        assert_eq!(loaded.watches, vec!["count + 1".to_string(), "user.name".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_history_index_clamps_and_exits_past_newest() {
+        // Three entries recalled from newest (0) to oldest (2).
+        assert_eq!(debug_history_index(None, -1, 3), Some(0));
+        assert_eq!(debug_history_index(Some(0), -1, 3), Some(1));
+        assert_eq!(debug_history_index(Some(1), -1, 3), Some(2));
+        assert_eq!(debug_history_index(Some(2), -1, 3), Some(2));
+        assert_eq!(debug_history_index(Some(2), 1, 3), Some(1));
+        assert_eq!(debug_history_index(Some(0), 1, 3), None);
+        assert_eq!(debug_history_index(None, 1, 3), None);
+        assert_eq!(debug_history_index(None, -1, 0), None);
+    }
+
+    #[test]
+    fn inline_prompt_includes_scope_instruction_and_context() {
+        let mut inline = InlineComposerState {
+            open: true,
+            draft: "rename the variable to total".to_string(),
+            path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            line: 12,
+            excerpt: "let x = compute();".to_string(),
+            ..InlineComposerState::default()
+        };
+        let prompt = build_inline_prompt(&inline);
+        assert!(prompt.contains("`src/lib.rs` (line 12)"));
+        assert!(prompt.contains("rename the variable to total"));
+        assert!(prompt.contains("Current line:\n```rust\nlet x = compute();\n```"));
+        assert_eq!(inline.scope_label(), "src/lib.rs · line 12");
+
+        inline.selection = Some((4, 9));
+        inline.excerpt = "alpha\nbeta\ngamma".to_string();
+        let selected_prompt = build_inline_prompt(&inline);
+        assert!(selected_prompt.contains("`src/lib.rs` (lines 4-9)"));
+        assert!(selected_prompt.contains("Selected text:\n```rust\nalpha\nbeta\ngamma\n```"));
+        assert_eq!(inline.scope_label(), "src/lib.rs · lines 4-9");
     }
 }
 

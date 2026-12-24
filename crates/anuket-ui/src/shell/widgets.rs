@@ -1,6 +1,6 @@
 //! Small shared GPUI building blocks: pills, progress bars, code lines.
 
-use gpui::{Div, ParentElement, Styled, div, px, rgb};
+use gpui::{BoxShadow, Div, ParentElement, Styled, div, px, rgb};
 
 use crate::theme;
 
@@ -69,14 +69,14 @@ pub fn code_line(text: impl Into<String>, color: u32) -> Div {
 pub fn code_color_for_line(line: &str) -> u32 {
     let trimmed = line.trim_start();
     if trimmed.is_empty() {
-        return theme::TEXT;
+        return theme::text();
     }
     if trimmed.starts_with("//")
         || trimmed.starts_with('#')
         || trimmed.starts_with("/*")
         || trimmed.starts_with("* ")
     {
-        return 0x5f7a6c;
+        return theme::syntax_comment();
     }
     if trimmed.starts_with("use ")
         || trimmed.starts_with("pub use ")
@@ -85,7 +85,7 @@ pub fn code_color_for_line(line: &str) -> u32 {
         || trimmed.starts_with("mod ")
         || trimmed.starts_with("pub mod ")
     {
-        return 0xb7a6ff;
+        return theme::syntax_keyword();
     }
     if trimmed.starts_with("fn ")
         || trimmed.starts_with("pub fn ")
@@ -103,33 +103,33 @@ pub fn code_color_for_line(line: &str) -> u32 {
         || trimmed.starts_with("def ")
         || trimmed.starts_with("function ")
     {
-        return 0x79c9ff;
+        return theme::syntax_function();
     }
     if trimmed.starts_with("let ")
         || trimmed.starts_with("pub const ")
         || trimmed.starts_with("const ")
         || trimmed.starts_with("static ")
     {
-        return 0xd5c8ff;
+        return theme::syntax_variable();
     }
     if trimmed.starts_with("\"") || trimmed.starts_with("'") {
-        return 0xd8b77a;
+        return theme::syntax_string();
     }
     if trimmed.starts_with("return ") || trimmed.starts_with("if ") || trimmed.starts_with("match ")
     {
-        return 0xe9c88b;
+        return theme::syntax_control();
     }
-    theme::TEXT
+    theme::text()
 }
 
 pub fn tone_colors(tone: crate::Tone) -> (u32, u32, u32) {
     match tone {
-        crate::Tone::Neutral => (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER),
-        crate::Tone::Accent => (theme::PURPLE, theme::PURPLE_SOFT, theme::PURPLE_BORDER),
-        crate::Tone::Success => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-        crate::Tone::Warning => (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER),
-        crate::Tone::Danger => (theme::RED, theme::RED_SOFT, theme::RED_BORDER),
-        crate::Tone::Info => (theme::BLUE, theme::BLUE_SOFT, theme::BORDER),
+        crate::Tone::Neutral => (theme::text_muted(), theme::bg_card(), theme::border()),
+        crate::Tone::Accent => (theme::purple(), theme::purple_soft(), theme::purple_border()),
+        crate::Tone::Success => (theme::green(), theme::green_soft(), theme::green_border()),
+        crate::Tone::Warning => (theme::amber(), theme::amber_soft(), theme::amber_border()),
+        crate::Tone::Danger => (theme::red(), theme::red_soft(), theme::red_border()),
+        crate::Tone::Info => (theme::blue(), theme::blue_soft(), theme::border()),
     }
 }
 
@@ -137,28 +137,28 @@ pub fn tone_colors(tone: crate::Tone) -> (u32, u32, u32) {
 pub fn status_colors(status: &str) -> (u32, u32, u32) {
     let upper = status.to_uppercase();
     if upper.contains("COMPLETE") || upper.contains("DONE") {
-        (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER)
+        (theme::green(), theme::green_soft(), theme::green_border())
     } else if upper.contains("RUNNING") || upper.contains("PROGRESS") || upper.contains("ACTIVE") {
-        (0x7df5c2, theme::GREEN_SOFT, theme::GREEN_BORDER)
+        (theme::green(), theme::green_soft(), theme::green_border())
     } else if upper.contains("WAIT") || upper.contains("APPROV") || upper.contains("PENDING") {
-        (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+        (theme::amber(), theme::amber_soft(), theme::amber_border())
     } else if upper.contains("FAIL") || upper.contains("DENIED") || upper.contains("ERROR") {
-        (theme::RED, theme::RED_SOFT, theme::RED_BORDER)
+        (theme::red(), theme::red_soft(), theme::red_border())
     } else if upper.contains("QUEUED") {
-        (theme::BLUE, theme::BLUE_SOFT, 0x274a6c)
+        (theme::blue(), theme::blue_soft(), theme::border_strong())
     } else {
-        (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER)
+        (theme::text_muted(), theme::bg_card(), theme::border())
     }
 }
 
 pub fn accent_for_index(index: usize) -> (u32, u32, u32) {
     match index % 6 {
-        0 => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-        1 => (theme::BLUE, theme::BLUE_SOFT, 0x24486a),
-        2 => (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER),
-        3 => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-        4 => (theme::BLUE, theme::BLUE_SOFT, 0x24486a),
-        _ => (0x9fb0c0, theme::BG_CARD, theme::BORDER),
+        0 => (theme::green(), theme::green_soft(), theme::green_border()),
+        1 => (theme::blue(), theme::blue_soft(), theme::border_strong()),
+        2 => (theme::amber(), theme::amber_soft(), theme::amber_border()),
+        3 => (theme::green(), theme::green_soft(), theme::green_border()),
+        4 => (theme::blue(), theme::blue_soft(), theme::border_strong()),
+        _ => (theme::text_muted(), theme::bg_card(), theme::border()),
     }
 }
 
@@ -191,6 +191,57 @@ pub fn surface_dot(color: u32) -> Div {
         .rounded_full()
         .flex_none()
         .bg(rgb(color))
+}
+
+/// Border colour for a focusable input: the high-visibility focus ring when
+/// focused (if focus rings are enabled), the theme accent when they are
+/// disabled, and the neutral border otherwise.
+pub fn focus_border(focused: bool) -> u32 {
+    if !focused {
+        theme::border()
+    } else if crate::prefs::focus_rings_enabled() {
+        theme::focus_ring()
+    } else {
+        theme::purple()
+    }
+}
+
+/// Accent colour for focused pane labels and indicators, matching
+/// [`focus_border`].
+pub fn focus_accent(focused: bool) -> u32 {
+    if focused && crate::prefs::focus_rings_enabled() {
+        theme::focus_ring()
+    } else {
+        theme::purple()
+    }
+}
+
+/// Soft outer focus glow painted around focused controls when focus rings are
+/// enabled. Returns `None` when the control is not focused or rings are off.
+pub fn focus_shadow(focused: bool) -> Option<Vec<BoxShadow>> {
+    if !focused || !crate::prefs::focus_rings_enabled() {
+        return None;
+    }
+    let ring: gpui::Hsla = rgb(theme::focus_ring()).into();
+    Some(vec![
+        BoxShadow::new(px(0.), px(0.), ring)
+            .blur_radius(px(1.))
+            .spread_radius(px(1.5)),
+    ])
+}
+
+/// Consistent keyboard focus ring shared by every surface: recolours the
+/// border and paints a soft glow around a focused container. A no-op when
+/// `focused` is false or focus rings are disabled in preferences.
+pub fn with_focus_ring<E: Styled>(el: E, focused: bool) -> E {
+    if !focused || !crate::prefs::focus_rings_enabled() {
+        return el;
+    }
+    let mut ringed = el.border_color(rgb(theme::focus_ring()));
+    if let Some(shadow) = focus_shadow(true) {
+        ringed = ringed.shadow(shadow);
+    }
+    ringed
 }
 
 /// Glowing status beacon: an illuminated inner core wrapped in a soft halo ring.
@@ -287,7 +338,7 @@ pub fn stacked_ratio_bar(segments: &[(f32, u32)], height: f32) -> Div {
         .gap(px(1.5))
         .rounded_full()
         .overflow_hidden()
-        .bg(rgb(0x141b22));
+        .bg(rgb(theme::bg_card_hover()));
     if total <= 0.0 {
         return row;
     }
@@ -317,9 +368,9 @@ pub fn hud_stat_chip(label: impl Into<String>, value: impl Into<String>, accent:
         .py(px(3.))
         .flex_none()
         .rounded_sm()
-        .bg(rgb(theme::BG_CARD))
+        .bg(rgb(theme::bg_card()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .w(px(2.))
@@ -330,7 +381,7 @@ pub fn hud_stat_chip(label: impl Into<String>, value: impl Into<String>, accent:
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .whitespace_nowrap()
                 .child(label.into()),
         )

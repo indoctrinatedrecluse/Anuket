@@ -28,7 +28,7 @@ Private keys never leave the build machine's certificate store
 ## Verify a signature
 
 ```powershell
-Get-AuthenticodeSignature .\anuket.exe, .\anuket-v1.5.1-windows-x64-setup.exe |
+Get-AuthenticodeSignature .\anuket.exe, .\anuket-v1.6.0-windows-x64-setup.exe |
     Format-List Status, StatusMessage, @{n='Subject';e={$_.SignerCertificate.Subject}},
                        @{n='Issuer';e={$_.SignerCertificate.Issuer}},
                        @{n='Thumbprint';e={$_.SignerCertificate.Thumbprint}}

@@ -161,13 +161,13 @@ impl ApiState {
 /// Method badge colors `(fg, bg, border)`.
 pub(crate) fn method_colors(method: HttpMethod) -> (u32, u32, u32) {
     match method {
-        HttpMethod::Get => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-        HttpMethod::Post => (theme::ORANGE, theme::ORANGE_SOFT, 0x7a4d1a),
-        HttpMethod::Put => (theme::BLUE, theme::BLUE_SOFT, theme::BORDER_STRONG),
-        HttpMethod::Patch => (theme::PURPLE, theme::PURPLE_SOFT, theme::PURPLE_BORDER),
-        HttpMethod::Delete => (theme::RED, theme::RED_SOFT, theme::RED_BORDER),
+        HttpMethod::Get => (theme::green(), theme::green_soft(), theme::green_border()),
+        HttpMethod::Post => (theme::orange(), theme::orange_soft(), theme::amber_border()),
+        HttpMethod::Put => (theme::blue(), theme::blue_soft(), theme::border_strong()),
+        HttpMethod::Patch => (theme::purple(), theme::purple_soft(), theme::purple_border()),
+        HttpMethod::Delete => (theme::red(), theme::red_soft(), theme::red_border()),
         HttpMethod::Head | HttpMethod::Options => {
-            (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER)
+            (theme::text_muted(), theme::bg_card(), theme::border())
         }
     }
 }
@@ -175,26 +175,26 @@ pub(crate) fn method_colors(method: HttpMethod) -> (u32, u32, u32) {
 /// Response status colors `(fg, bg, border)` derived from `status_class()`.
 pub(crate) fn status_class_colors(response: &ApiResponse) -> (u32, u32, u32) {
     match response.status_class() {
-        "success" => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-        "redirect" => (theme::CYAN, theme::BG_CARD, theme::BORDER_STRONG),
-        "client-error" => (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER),
-        "server-error" | "error" => (theme::RED, theme::RED_SOFT, theme::RED_BORDER),
-        "info" => (theme::BLUE, theme::BLUE_SOFT, theme::BORDER_STRONG),
-        _ => (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER),
+        "success" => (theme::green(), theme::green_soft(), theme::green_border()),
+        "redirect" => (theme::cyan(), theme::bg_card(), theme::border_strong()),
+        "client-error" => (theme::amber(), theme::amber_soft(), theme::amber_border()),
+        "server-error" | "error" => (theme::red(), theme::red_soft(), theme::red_border()),
+        "info" => (theme::blue(), theme::blue_soft(), theme::border_strong()),
+        _ => (theme::text_muted(), theme::bg_card(), theme::border()),
     }
 }
 
 pub(crate) fn history_status_colors(entry: &ApiHistoryEntry) -> (u32, u32, u32) {
     if entry.error.is_some() {
-        return (theme::RED, theme::RED_SOFT, theme::RED_BORDER);
+        return (theme::red(), theme::red_soft(), theme::red_border());
     }
     match entry.status {
-        100..=199 => (theme::BLUE, theme::BLUE_SOFT, theme::BORDER_STRONG),
-        200..=299 => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
-        300..=399 => (theme::CYAN, theme::BG_CARD, theme::BORDER_STRONG),
-        400..=499 => (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER),
-        500..=599 => (theme::RED, theme::RED_SOFT, theme::RED_BORDER),
-        _ => (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER),
+        100..=199 => (theme::blue(), theme::blue_soft(), theme::border_strong()),
+        200..=299 => (theme::green(), theme::green_soft(), theme::green_border()),
+        300..=399 => (theme::cyan(), theme::bg_card(), theme::border_strong()),
+        400..=499 => (theme::amber(), theme::amber_soft(), theme::amber_border()),
+        500..=599 => (theme::red(), theme::red_soft(), theme::red_border()),
+        _ => (theme::text_muted(), theme::bg_card(), theme::border()),
     }
 }
 

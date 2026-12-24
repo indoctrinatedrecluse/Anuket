@@ -12,8 +12,9 @@ pub mod graph;
 pub mod scip;
 pub mod search;
 pub mod symbols;
+pub mod watch;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -23,6 +24,7 @@ pub use context::{ContextItem, ContextPackage, ContextRequest, RecentChange};
 pub use graph::{GraphRelation, SymbolGraphReport};
 pub use scip::ScipIngestSummary;
 pub use search::{Posting, SearchHit};
+pub use watch::{FileStamp, WatchDelta, WatchSnapshot, WorkspaceWatcher};
 
 /// Stable symbol category across all supported languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -265,7 +267,41 @@ impl IndexSummary {
     }
 }
 
+/// Summary of one incremental index refresh applied from a watch delta.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexUpdate {
+    pub added: usize,
+    pub modified: usize,
+    pub removed: usize,
+    pub files_indexed: usize,
+    pub symbols: usize,
+    pub edges: usize,
+}
+
+impl IndexUpdate {
+    pub fn changed_files(&self) -> usize {
+        self.added + self.modified + self.removed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.changed_files() == 0
+    }
+
+    pub fn render(&self) -> String {
+        format!(
+            "{} added · {} modified · {} removed · {} file(s) · {} symbol(s) · {} edge(s)",
+            self.added,
+            self.modified,
+            self.removed,
+            self.files_indexed,
+            self.symbols,
+            self.edges
+        )
+    }
+}
+
 /// The in-memory project index for one generation.
+#[derive(Clone)]
 pub struct ProjectIndex {
     pub root: PathBuf,
     pub generation: u64,
@@ -301,6 +337,85 @@ impl ProjectIndex {
             edges,
             documents,
             token_index,
+        })
+    }
+
+    /// Apply a watch delta in place: drop documents and symbols for removed or
+    /// modified files, re-read and re-extract only added/modified files, then
+    /// rebuild the derived edges and token index. Untouched files keep their
+    /// existing documents, symbols and extraction results.
+    pub fn apply_delta(&mut self, delta: &WatchDelta) -> Result<IndexUpdate> {
+        let mut touched: HashSet<&str> = HashSet::new();
+        for path in delta
+            .added
+            .iter()
+            .chain(delta.modified.iter())
+            .chain(delta.removed.iter())
+        {
+            touched.insert(path.as_str());
+        }
+        if touched.is_empty() {
+            return Ok(IndexUpdate {
+                added: 0,
+                modified: 0,
+                removed: 0,
+                files_indexed: self.files_indexed,
+                symbols: self.symbols.len(),
+                edges: self.edges.len(),
+            });
+        }
+        self.documents
+            .retain(|doc| !touched.contains(doc.relative.as_str()));
+        self.symbols
+            .retain(|symbol| !touched.contains(symbol.file.as_str()));
+
+        let mut added_applied = 0usize;
+        let mut modified_applied = 0usize;
+        let mut removed_applied = delta.removed.len();
+        let mut sources: Vec<(&str, bool)> = Vec::new();
+        for path in &delta.added {
+            sources.push((path.as_str(), true));
+        }
+        for path in &delta.modified {
+            if !delta.added.contains(path) {
+                sources.push((path.as_str(), false));
+            }
+        }
+        for (relative, is_added) in sources {
+            let Some(file) = symbols::read_source_file(&self.root, relative) else {
+                // Missing, hidden, skipped or oversized: behaves like a removal.
+                if !is_added {
+                    removed_applied += 1;
+                }
+                continue;
+            };
+            let extracted = symbols::extract_symbols(&file);
+            self.symbols.extend(extracted);
+            self.documents.push(file.into_document());
+            if is_added {
+                added_applied += 1;
+            } else {
+                modified_applied += 1;
+            }
+        }
+        self.documents.sort_by(|a, b| a.relative.cmp(&b.relative));
+        self.symbols.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.col.cmp(&b.col))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.files_indexed = self.documents.len();
+        self.edges = graph::build_edges(&self.documents, &self.symbols);
+        self.token_index = search::build_token_index(&self.documents);
+        Ok(IndexUpdate {
+            added: added_applied,
+            modified: modified_applied,
+            removed: removed_applied,
+            files_indexed: self.files_indexed,
+            symbols: self.symbols.len(),
+            edges: self.edges.len(),
         })
     }
 
@@ -420,6 +535,11 @@ impl ProjectIndex {
     /// Symbol-centric graph view (callers, callees, tests, dependencies).
     pub fn symbol_graph(&self, query: &str) -> Option<SymbolGraphReport> {
         graph::symbol_graph(self, query)
+    }
+
+    /// Symbol graph for one exact indexed symbol id (deterministic hit picking).
+    pub fn symbol_graph_by_id(&self, symbol_id: &str) -> Option<SymbolGraphReport> {
+        graph::symbol_graph_by_id(self, symbol_id)
     }
 
     /// Assemble a bounded context package with per-item provenance.

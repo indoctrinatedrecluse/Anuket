@@ -5,13 +5,14 @@
 //! run inspection). Slow `gh` calls run on worker threads and feed results
 //! back through a channel drained by the shell poller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use anuket_git::{
-    BranchInfo, CommitDetail, CommitInfo, GitService, GraphRow, RemoteInfo, RepoStatus, StashInfo,
-    TagInfo, TreeEntry, WorkflowFile, WorkflowRun, WorkflowRunJob,
+    BranchInfo, CommitDetail, CommitInfo, ConflictChoice, GitService, GraphRow, PullRequestInfo,
+    RemoteInfo, RepoStatus, StashInfo, TagInfo, TreeEntry, WorkflowFile, WorkflowRun,
+    WorkflowRunJob, filter_commits,
 };
 use anuket_ide::{ActionKind, NotificationCategory, NotificationDraft, NotificationLevel};
 use gpui::{Context, KeyDownEvent, ScrollHandle, point, px};
@@ -29,10 +30,11 @@ pub(crate) enum GitTab {
     Tags,
     Tree,
     Workflows,
+    Pulls,
 }
 
 impl GitTab {
-    pub(crate) const ALL: [GitTab; 7] = [
+    pub(crate) const ALL: [GitTab; 8] = [
         GitTab::Changes,
         GitTab::History,
         GitTab::Branches,
@@ -40,6 +42,7 @@ impl GitTab {
         GitTab::Tags,
         GitTab::Tree,
         GitTab::Workflows,
+        GitTab::Pulls,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -51,6 +54,7 @@ impl GitTab {
             GitTab::Tags => "Tags",
             GitTab::Tree => "Tree",
             GitTab::Workflows => "Workflows",
+            GitTab::Pulls => "Pull Requests",
         }
     }
 
@@ -63,6 +67,7 @@ impl GitTab {
             GitTab::Tags => "tags",
             GitTab::Tree => "tree",
             GitTab::Workflows => "workflows",
+            GitTab::Pulls => "pulls",
         }
     }
 
@@ -75,6 +80,7 @@ impl GitTab {
             GitTab::Tags => "◆",
             GitTab::Tree => "▤",
             GitTab::Workflows => "▶",
+            GitTab::Pulls => "⇄",
         }
     }
 }
@@ -89,6 +95,11 @@ pub(crate) enum GitFocus {
     TreeRev,
     TreeFilter,
     TriggerBranch,
+    PrTitle,
+    PrBody,
+    PrBase,
+    PrHead,
+    HistorySearch,
 }
 
 pub(crate) enum GitJobResult {
@@ -96,6 +107,10 @@ pub(crate) enum GitJobResult {
     Jobs(u64, Result<Vec<WorkflowRunJob>, String>),
     Log(u64, bool, Result<String, String>),
     Trigger(String, Result<String, String>),
+    Pulls(Result<Vec<PullRequestInfo>, String>),
+    PrCreate(Result<String, String>),
+    PrCheckout(u64, Result<String, String>),
+    Sync(String, Result<String, String>),
 }
 
 pub(crate) struct GitState {
@@ -117,15 +132,23 @@ pub(crate) struct GitState {
     pub(crate) detail_scroll: ScrollHandle,
     pub(crate) message: String,
     pub(crate) stage_all: bool,
+    pub(crate) amend: bool,
+    pub(crate) line_selection: HashSet<(usize, usize)>,
     pub(crate) focus: GitFocus,
     pub(crate) branch_name: String,
     pub(crate) selected_branch: Option<String>,
     pub(crate) tag_name: String,
     pub(crate) stash_message: String,
     pub(crate) stash_include_untracked: bool,
+    pub(crate) stash_selected: Option<usize>,
+    pub(crate) stash_diff: String,
+    pub(crate) stash_diff_title: String,
+    pub(crate) stash_scroll: ScrollHandle,
     pub(crate) commits: Vec<CommitInfo>,
     pub(crate) graph: Vec<GraphRow>,
     pub(crate) history_limit: usize,
+    pub(crate) history_query: String,
+    pub(crate) history_merges_only: bool,
     pub(crate) history_error: Option<String>,
     pub(crate) selected_commit: Option<String>,
     pub(crate) selected_commit_file: Option<String>,
@@ -152,6 +175,14 @@ pub(crate) struct GitState {
     pub(crate) trigger_branch: String,
     pub(crate) job_status: Option<String>,
     pub(crate) run_states: HashMap<u64, String>,
+    pub(crate) prs: Vec<PullRequestInfo>,
+    pub(crate) prs_loaded: bool,
+    pub(crate) prs_error: Option<String>,
+    pub(crate) pr_title: String,
+    pub(crate) pr_body: String,
+    pub(crate) pr_base: String,
+    pub(crate) pr_head: String,
+    pub(crate) pr_draft: bool,
     pub(crate) job_tx: Sender<GitJobResult>,
     pub(crate) job_rx: Receiver<GitJobResult>,
 }
@@ -178,15 +209,23 @@ impl GitState {
             detail_scroll: ScrollHandle::new(),
             message: String::new(),
             stage_all: false,
+            amend: false,
+            line_selection: HashSet::new(),
             focus: GitFocus::None,
             branch_name: String::new(),
             selected_branch: None,
             tag_name: String::new(),
             stash_message: String::new(),
             stash_include_untracked: true,
+            stash_selected: None,
+            stash_diff: String::new(),
+            stash_diff_title: String::new(),
+            stash_scroll: ScrollHandle::new(),
             commits: Vec::new(),
             graph: Vec::new(),
             history_limit: 60,
+            history_query: String::new(),
+            history_merges_only: false,
             history_error: None,
             selected_commit: None,
             selected_commit_file: None,
@@ -213,6 +252,14 @@ impl GitState {
             trigger_branch: String::new(),
             job_status: None,
             run_states: HashMap::new(),
+            prs: Vec::new(),
+            prs_loaded: false,
+            prs_error: None,
+            pr_title: String::new(),
+            pr_body: String::new(),
+            pr_base: String::new(),
+            pr_head: String::new(),
+            pr_draft: false,
             job_tx,
             job_rx,
         }
@@ -340,6 +387,13 @@ fn refresh_branches(state: &mut GitState, service: &GitService) {
             state.selected_branch = None;
         }
     }
+    if let Some(index) = state.stash_selected {
+        if !state.stashes.iter().any(|stash| stash.index == index) {
+            state.stash_selected = None;
+            state.stash_diff.clear();
+            state.stash_diff_title.clear();
+        }
+    }
 }
 
 fn refresh_tree(state: &mut GitState, service: &GitService) {
@@ -364,6 +418,33 @@ fn refresh_tree(state: &mut GitState, service: &GitService) {
 impl Shell {
     fn git_service(&self) -> GitService {
         GitService::open(&self.model.project_root)
+    }
+
+    /// Recompute the diff for the selected Changes entry or stash after a
+    /// repository mutation, dropping any stale line selection.
+    fn git_refresh_selected_diff(&mut self, service: &GitService) {
+        self.git.line_selection.clear();
+        if let Some((path, staged)) = self.git.selected_entry.clone() {
+            self.git.diff_title = format!(
+                "{} · {}",
+                path,
+                if staged { "staged" } else { "working tree" }
+            );
+            self.git.diff_text = match service.diff_for(&path, staged) {
+                Ok(text) => text,
+                Err(err) => format!("Could not compute diff: {err}"),
+            };
+        }
+        if let Some(index) = self.git.stash_selected {
+            match service.stash_diff(index) {
+                Ok(text) => self.git.stash_diff = text,
+                Err(_) => {
+                    self.git.stash_selected = None;
+                    self.git.stash_diff.clear();
+                    self.git.stash_diff_title.clear();
+                }
+            }
+        }
     }
 
     fn git_flash_ok(&mut self, message: &str) {
@@ -425,12 +506,19 @@ impl Shell {
             self.git.branches.clear();
             self.git.tags.clear();
             self.git.stashes.clear();
+            self.git.stash_selected = None;
+            self.git.stash_diff.clear();
+            self.git.stash_diff_title.clear();
+            self.git.line_selection.clear();
             self.git.remotes.clear();
             self.git.tree_files.clear();
             self.git.workflows.clear();
             self.git.runs.clear();
             self.git.runs_loaded = false;
             self.git.gh_available = None;
+            self.git.prs.clear();
+            self.git.prs_loaded = false;
+            self.git.prs_error = None;
             cx.notify();
             return;
         }
@@ -460,6 +548,7 @@ impl Shell {
             if self.git.workflow_index >= self.git.workflows.len() {
                 self.git.workflow_index = 0;
             }
+            self.git_refresh_selected_diff(&service);
             self.refresh_ide_diff_baselines();
         }
         cx.notify();
@@ -468,6 +557,13 @@ impl Shell {
     pub(crate) fn git_set_tab(&mut self, tab: GitTab, cx: &mut Context<Self>) {
         self.git.tab = tab;
         self.git.focus = GitFocus::None;
+        if tab == GitTab::Pulls
+            && self.git.gh_available == Some(true)
+            && !self.git.prs_loaded
+            && self.git.job_status.is_none()
+        {
+            self.git_spawn_pr_refresh();
+        }
         cx.notify();
     }
 
@@ -505,6 +601,7 @@ impl Shell {
             Ok(text) => text,
             Err(err) => format!("Could not compute diff: {err}"),
         };
+        self.git.line_selection.clear();
         self.git.diff_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
@@ -562,7 +659,8 @@ impl Shell {
 
     pub(crate) fn git_commit(&mut self, cx: &mut Context<Self>) {
         let message = self.git.message.trim().to_string();
-        if message.is_empty() {
+        let amend = self.git.amend;
+        if message.is_empty() && !amend {
             self.git.flash = Some("Write a commit message first".to_string());
             self.git.focus = GitFocus::Message;
             cx.notify();
@@ -570,30 +668,138 @@ impl Shell {
         }
         let service = self.git_service();
         self.git.focus = GitFocus::None;
-        match service.commit(&message, self.git.stage_all) {
+        let result = if amend {
+            let message_arg = if message.is_empty() {
+                None
+            } else {
+                Some(message.as_str())
+            };
+            service.amend_commit(message_arg, self.git.stage_all)
+        } else {
+            service.commit(&message, self.git.stage_all)
+        };
+        match result {
             Ok(commit) => {
                 self.git.message.clear();
+                self.git.amend = false;
                 self.git.selected_entry = None;
                 self.git.diff_text.clear();
                 self.git.diff_title.clear();
+                let verb = if amend { "Amended" } else { "Committed" };
                 self.git_flash_ok(&format!(
-                    "Committed {} · {}",
+                    "{verb} {} · {}",
                     commit.short_sha,
                     truncate(&commit.subject, 40)
                 ));
+                let body = if message.is_empty() {
+                    commit.subject.clone()
+                } else {
+                    message.clone()
+                };
                 self.model.push_notification(
                     NotificationDraft::new(
                         NotificationLevel::Success,
                         NotificationCategory::Git,
-                        &format!("Committed {}", commit.short_sha),
+                        &format!("{verb} {}", commit.short_sha),
                     )
-                    .body(message.clone())
+                    .body(body)
                     .source("git")
                     .dedupe(&format!("git-commit-{}", commit.sha))
                     .action(ActionKind::OpenSurface, "Open Git Studio", "git"),
                 );
             }
-            Err(err) => self.git_fail("commit", &err.to_string()),
+            Err(err) => self.git_fail(if amend { "amend" } else { "commit" }, &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_amend_toggle(&mut self, cx: &mut Context<Self>) {
+        self.git.amend = !self.git.amend;
+        if self.git.amend && self.git.message.trim().is_empty() {
+            if let Some(subject) = &self.git.status.head_subject {
+                self.git.message = subject.clone();
+            }
+        }
+        cx.notify();
+    }
+
+    // --------------------------------------------------------- hunk staging
+
+    pub(crate) fn git_toggle_line(
+        &mut self,
+        hunk_index: usize,
+        line_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (hunk_index, line_index);
+        if !self.git.line_selection.remove(&key) {
+            self.git.line_selection.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn git_stage_hunk(
+        &mut self,
+        path: String,
+        hunk_index: usize,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.git_service();
+        let result = if staged {
+            service.unstage_hunk(&path, hunk_index)
+        } else {
+            service.stage_hunk(&path, hunk_index)
+        };
+        match result {
+            Ok(()) => self.git_flash_ok(&format!(
+                "{} hunk {} of {path}",
+                if staged { "Unstaged" } else { "Staged" },
+                hunk_index + 1
+            )),
+            Err(err) => self.git_fail(
+                if staged { "unstage hunk" } else { "stage hunk" },
+                &err.to_string(),
+            ),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_stage_selected_lines(
+        &mut self,
+        path: String,
+        hunk_index: usize,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut lines: Vec<usize> = self
+            .git
+            .line_selection
+            .iter()
+            .filter(|(hunk, _)| *hunk == hunk_index)
+            .map(|(_, line)| *line)
+            .collect();
+        lines.sort_unstable();
+        if lines.is_empty() {
+            return;
+        }
+        let count = lines.len();
+        let service = self.git_service();
+        let result = if staged {
+            service.unstage_lines(&path, hunk_index, &lines)
+        } else {
+            service.stage_lines(&path, hunk_index, &lines)
+        };
+        match result {
+            Ok(()) => self.git_flash_ok(&format!(
+                "{} {count} line{} in {path}",
+                if staged { "Unstaged" } else { "Staged" },
+                if count == 1 { "" } else { "s" }
+            )),
+            Err(err) => self.git_fail(
+                if staged { "unstage lines" } else { "stage lines" },
+                &err.to_string(),
+            ),
         }
         self.git_reload(cx);
     }
@@ -652,6 +858,41 @@ impl Shell {
         let service = self.git_service();
         refresh_history(&mut self.git, &service);
         cx.notify();
+    }
+
+    /// Toggle the merges-only history filter and rewind the list scroll.
+    pub(crate) fn git_toggle_history_merges(&mut self, cx: &mut Context<Self>) {
+        self.git.history_merges_only = !self.git.history_merges_only;
+        self.git.list_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// Clear the history text query and merges-only filter.
+    pub(crate) fn git_clear_history_filter(&mut self, cx: &mut Context<Self>) {
+        self.git.history_query.clear();
+        self.git.history_merges_only = false;
+        self.git.list_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// Follow a parent link from the commit detail panel. Clears the history
+    /// filter when the parent is hidden by it so the selection stays visible.
+    pub(crate) fn git_follow_parent(&mut self, sha: String, cx: &mut Context<Self>) {
+        let filtering =
+            !self.git.history_query.trim().is_empty() || self.git.history_merges_only;
+        if filtering {
+            let visible = filter_commits(
+                &self.git.commits,
+                &self.git.history_query,
+                self.git.history_merges_only,
+            );
+            if !visible.iter().any(|commit| commit.sha == sha) {
+                self.git.history_query.clear();
+                self.git.history_merges_only = false;
+                self.git.list_scroll.set_offset(point(px(0.), px(0.)));
+            }
+        }
+        self.git_select_commit(sha, cx);
     }
 
     pub(crate) fn git_browse_commit_tree(&mut self, sha: String, cx: &mut Context<Self>) {
@@ -740,6 +981,87 @@ impl Shell {
         self.git_reload(cx);
     }
 
+    pub(crate) fn git_rebase_onto(&mut self, onto: String, cx: &mut Context<Self>) {
+        let service = self.git_service();
+        match service.rebase_branch(&onto) {
+            Ok(out) => self.git_flash_ok(&format!("Rebased onto {onto} · {}", truncate(&out, 50))),
+            Err(err) => self.git_fail("rebase", &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_abort_operation(&mut self, cx: &mut Context<Self>) {
+        let service = self.git_service();
+        match service.abort_operation() {
+            Ok(()) => self.git_flash_ok("Aborted the in-progress Git operation"),
+            Err(err) => self.git_fail("abort", &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_continue_operation(&mut self, cx: &mut Context<Self>) {
+        let service = self.git_service();
+        match service.continue_operation() {
+            Ok(out) => self.git_flash_ok(&format!("Continued · {}", truncate(&out, 60))),
+            Err(err) => self.git_fail("continue", &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_resolve_conflict(
+        &mut self,
+        path: String,
+        choice: ConflictChoice,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.git_service();
+        match service.resolve_conflict(&path, choice) {
+            Ok(()) => {
+                let side = match choice {
+                    ConflictChoice::Ours => "ours",
+                    ConflictChoice::Theirs => "theirs",
+                };
+                self.git_flash_ok(&format!("Resolved {path} using {side}"));
+            }
+            Err(err) => self.git_fail("resolve conflict", &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_cherry_pick(&mut self, rev: String, cx: &mut Context<Self>) {
+        let service = self.git_service();
+        match service.cherry_pick(&rev) {
+            Ok(out) => self.git_flash_ok(&format!("Cherry-picked {rev} · {}", truncate(&out, 50))),
+            Err(err) => self.git_fail("cherry-pick", &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_revert_commit(&mut self, rev: String, cx: &mut Context<Self>) {
+        let service = self.git_service();
+        match service.revert_commit(&rev) {
+            Ok(out) => self.git_flash_ok(&format!("Reverted {rev} · {}", truncate(&out, 50))),
+            Err(err) => self.git_fail("revert", &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
+    pub(crate) fn git_squash_last(&mut self, count: usize, cx: &mut Context<Self>) {
+        let service = self.git_service();
+        match service.squash_last(count, None) {
+            Ok(commit) => {
+                self.git.selected_commit = Some(commit.sha.clone());
+                self.git_flash_ok(&format!(
+                    "Squashed last {count} commits into {} · {}",
+                    commit.short_sha,
+                    truncate(&commit.subject, 36)
+                ));
+            }
+            Err(err) => self.git_fail("squash", &err.to_string()),
+        }
+        self.git_reload(cx);
+    }
+
     // --------------------------------------------------------------- tags
 
     pub(crate) fn git_create_tag(&mut self, cx: &mut Context<Self>) {
@@ -790,6 +1112,25 @@ impl Shell {
             Err(err) => self.git_fail("stash", &err.to_string()),
         }
         self.git_reload(cx);
+    }
+
+    pub(crate) fn git_select_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        let service = self.git_service();
+        self.git.stash_selected = Some(index);
+        let message = self
+            .git
+            .stashes
+            .iter()
+            .find(|stash| stash.index == index)
+            .map(|stash| stash.message.clone())
+            .unwrap_or_default();
+        self.git.stash_diff_title = format!("stash@{{{index}}} · {}", truncate(&message, 60));
+        self.git.stash_diff = match service.stash_diff(index) {
+            Ok(text) => text,
+            Err(err) => format!("Could not load stash diff: {err}"),
+        };
+        self.git.stash_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
     }
 
     pub(crate) fn git_stash_pop(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -931,8 +1272,106 @@ impl Shell {
         cx.notify();
     }
 
+    // ------------------------------------------------------------- sync / PRs
+
+    pub(crate) fn git_sync(&mut self, action: &str, cx: &mut Context<Self>) {
+        let action = action.to_string();
+        let label = match action.as_str() {
+            "fetch" => "Fetching from remote…",
+            "pull" => "Pulling from remote…",
+            "push" => "Pushing to remote…",
+            _ => "Syncing with remote…",
+        };
+        let root = self.model.project_root.clone();
+        let tx = self.git.job_tx.clone();
+        self.git.job_status = Some(label.to_string());
+        thread::spawn(move || {
+            let service = GitService::open(root);
+            let result: Result<String, String> = match action.as_str() {
+                "fetch" => service.fetch(None).map_err(|err| err.to_string()),
+                "pull" => service.pull().map_err(|err| err.to_string()),
+                "push" => service.push().map_err(|err| err.to_string()),
+                other => Err(format!("unknown sync action {other}")),
+            };
+            let _ = tx.send(GitJobResult::Sync(action, result));
+        });
+        cx.notify();
+    }
+
+    fn git_spawn_pr_refresh(&mut self) {
+        let root = self.model.project_root.clone();
+        let tx = self.git.job_tx.clone();
+        self.git.prs_error = None;
+        self.git.job_status = Some("Loading pull requests…".to_string());
+        thread::spawn(move || {
+            let service = GitService::open(root);
+            let result = service.pr_list(30).map_err(|err| err.to_string());
+            let _ = tx.send(GitJobResult::Pulls(result));
+        });
+    }
+
+    pub(crate) fn git_refresh_prs(&mut self, cx: &mut Context<Self>) {
+        if self.git.gh_available != Some(true) {
+            self.git.prs_loaded = true;
+            self.git.prs_error =
+                Some("GitHub CLI (gh) is not installed or not on PATH".to_string());
+            cx.notify();
+            return;
+        }
+        self.git_spawn_pr_refresh();
+        cx.notify();
+    }
+
+    pub(crate) fn git_create_pr(&mut self, cx: &mut Context<Self>) {
+        let title = self.git.pr_title.trim().to_string();
+        if title.is_empty() {
+            self.git.flash = Some("Write a pull request title first".to_string());
+            self.git.focus = GitFocus::PrTitle;
+            cx.notify();
+            return;
+        }
+        let body = self.git.pr_body.trim().to_string();
+        let base = self.git.pr_base.trim().to_string();
+        let head = self.git.pr_head.trim().to_string();
+        let draft = self.git.pr_draft;
+        let root = self.model.project_root.clone();
+        let tx = self.git.job_tx.clone();
+        self.git.focus = GitFocus::None;
+        self.git.job_status = Some("Creating pull request…".to_string());
+        thread::spawn(move || {
+            let service = GitService::open(root);
+            let base_arg = if base.is_empty() {
+                None
+            } else {
+                Some(base.as_str())
+            };
+            let head_arg = if head.is_empty() {
+                None
+            } else {
+                Some(head.as_str())
+            };
+            let result = service
+                .pr_create(&title, &body, base_arg, head_arg, draft)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(GitJobResult::PrCreate(result));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn git_checkout_pr(&mut self, number: u64, cx: &mut Context<Self>) {
+        let root = self.model.project_root.clone();
+        let tx = self.git.job_tx.clone();
+        self.git.job_status = Some(format!("Checking out pull request #{number}…"));
+        thread::spawn(move || {
+            let service = GitService::open(root);
+            let result = service.pr_checkout(number).map_err(|err| err.to_string());
+            let _ = tx.send(GitJobResult::PrCheckout(number, result));
+        });
+        cx.notify();
+    }
+
     /// Drain asynchronous `gh` job results. Returns true when anything changed.
-    pub(crate) fn drain_git_jobs(&mut self) -> bool {
+    pub(crate) fn drain_git_jobs(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         loop {
             let result = match self.git.job_rx.try_recv() {
@@ -1030,6 +1469,71 @@ impl Shell {
                     self.git.job_status = None;
                     self.git_fail("workflow run", &format!("{file}: {err}"));
                 }
+                GitJobResult::Pulls(Ok(prs)) => {
+                    self.git.prs = prs;
+                    self.git.prs_loaded = true;
+                    self.git.prs_error = None;
+                    self.git.job_status = None;
+                }
+                GitJobResult::Pulls(Err(err)) => {
+                    self.git.prs_loaded = true;
+                    self.git.prs_error = Some(err);
+                    self.git.job_status = None;
+                }
+                GitJobResult::PrCreate(Ok(url)) => {
+                    self.git.job_status = None;
+                    self.git.pr_title.clear();
+                    self.git.pr_body.clear();
+                    self.git.pr_draft = false;
+                    self.git_flash_ok(&format!("Created pull request · {}", truncate(&url, 60)));
+                    self.model.push_notification(
+                        NotificationDraft::new(
+                            NotificationLevel::Success,
+                            NotificationCategory::Git,
+                            "Pull request created",
+                        )
+                        .body(url.clone())
+                        .source("git")
+                        .dedupe("git-pr-create"),
+                    );
+                    self.git_spawn_pr_refresh();
+                }
+                GitJobResult::PrCreate(Err(err)) => {
+                    self.git.job_status = None;
+                    self.git_fail("create pull request", &err);
+                }
+                GitJobResult::PrCheckout(number, Ok(out)) => {
+                    self.git.job_status = None;
+                    self.git_flash_ok(&format!(
+                        "Checked out PR #{number} · {}",
+                        truncate(&out, 40)
+                    ));
+                    self.git_reload(cx);
+                }
+                GitJobResult::PrCheckout(number, Err(err)) => {
+                    self.git.job_status = None;
+                    self.git_fail("checkout pull request", &format!("#{number}: {err}"));
+                }
+                GitJobResult::Sync(action, Ok(out)) => {
+                    self.git.job_status = None;
+                    let label = match action.as_str() {
+                        "fetch" => "Fetched",
+                        "pull" => "Pulled",
+                        "push" => "Pushed",
+                        _ => "Synced",
+                    };
+                    let detail = truncate(&out, 50);
+                    self.git_flash_ok(&if detail.is_empty() {
+                        label.to_string()
+                    } else {
+                        format!("{label} · {detail}")
+                    });
+                    self.git_reload(cx);
+                }
+                GitJobResult::Sync(action, Err(err)) => {
+                    self.git.job_status = None;
+                    self.git_fail(&action, &err);
+                }
             }
         }
         changed
@@ -1046,6 +1550,11 @@ impl Shell {
             GitFocus::TreeRev => &mut self.git.tree_rev,
             GitFocus::TreeFilter => &mut self.git.tree_filter,
             GitFocus::TriggerBranch => &mut self.git.trigger_branch,
+            GitFocus::PrTitle => &mut self.git.pr_title,
+            GitFocus::PrBody => &mut self.git.pr_body,
+            GitFocus::PrBase => &mut self.git.pr_base,
+            GitFocus::PrHead => &mut self.git.pr_head,
+            GitFocus::HistorySearch => &mut self.git.history_query,
             GitFocus::None => return,
         };
         target.push_str(text);
@@ -1060,6 +1569,11 @@ impl Shell {
             GitFocus::TreeRev => &mut self.git.tree_rev,
             GitFocus::TreeFilter => &mut self.git.tree_filter,
             GitFocus::TriggerBranch => &mut self.git.trigger_branch,
+            GitFocus::PrTitle => &mut self.git.pr_title,
+            GitFocus::PrBody => &mut self.git.pr_body,
+            GitFocus::PrBase => &mut self.git.pr_base,
+            GitFocus::PrHead => &mut self.git.pr_head,
+            GitFocus::HistorySearch => &mut self.git.history_query,
             GitFocus::None => return false,
         };
         target.pop().is_some()
@@ -1105,20 +1619,46 @@ impl Shell {
                     self.git.focus = GitFocus::None;
                     cx.notify();
                 }
+                GitFocus::HistorySearch => {
+                    let first = filter_commits(
+                        &self.git.commits,
+                        &self.git.history_query,
+                        self.git.history_merges_only,
+                    )
+                    .first()
+                    .map(|commit| commit.sha.clone());
+                    self.git.focus = GitFocus::None;
+                    match first {
+                        Some(sha) => self.git_select_commit(sha, cx),
+                        None => cx.notify(),
+                    }
+                }
+                GitFocus::PrTitle | GitFocus::PrBody | GitFocus::PrBase | GitFocus::PrHead => {
+                    self.git_create_pr(cx)
+                }
                 GitFocus::None => {}
             },
             "backspace" => {
                 if self.git_backspace() {
+                    if self.git.focus == GitFocus::HistorySearch {
+                        self.git.list_scroll.set_offset(point(px(0.), px(0.)));
+                    }
                     cx.notify();
                 }
             }
             "space" => {
                 self.git_append_text(" ");
+                if self.git.focus == GitFocus::HistorySearch {
+                    self.git.list_scroll.set_offset(point(px(0.), px(0.)));
+                }
                 cx.notify();
             }
             _ => {
                 if let Some(text) = char_input(key, event.keystroke.key_char.as_deref(), mods) {
                     self.git_append_text(&text);
+                    if self.git.focus == GitFocus::HistorySearch {
+                        self.git.list_scroll.set_offset(point(px(0.), px(0.)));
+                    }
                     cx.notify();
                 }
             }

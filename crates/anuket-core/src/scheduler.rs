@@ -8,9 +8,12 @@
 //! project root.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
 
 use anuket_agent::{Agent, AgentRun};
 use anuket_editor::DocumentService;
@@ -33,6 +36,122 @@ pub const DEFAULT_WORKTREE_DIR: &str = ".anuket/worktrees";
 pub const EXCLUDE_PATTERN: &str = ".anuket/";
 /// Default branch prefix for task worktrees.
 pub const DEFAULT_BRANCH_PREFIX: &str = "anuket/task-";
+/// Default path (relative to the project root) for the task board file.
+pub const DEFAULT_TASKS_FILE: &str = ".anuket/tasks.toml";
+
+/// On-disk task graph format shared by `anuket run --tasks <file>` and the
+/// desktop Orchestrator surface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TasksFile {
+    #[serde(default)]
+    pub tasks: Vec<TaskFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskFileEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+impl TaskFileEntry {
+    /// Convert the on-disk entry into a runnable task spec. A missing or blank
+    /// title falls back to the task id.
+    pub fn into_spec(self) -> TaskSpec {
+        let mut spec = TaskSpec::new(self.id, self.prompt);
+        if let Some(title) = self.title {
+            if !title.trim().is_empty() {
+                spec.title = title;
+            }
+        }
+        spec.depends_on = self.depends_on;
+        spec.priority = self.priority;
+        spec.max_steps = self.max_steps;
+        spec
+    }
+}
+
+impl From<&TaskSpec> for TaskFileEntry {
+    fn from(spec: &TaskSpec) -> Self {
+        let title = if spec.title.trim().is_empty() || spec.title == spec.id {
+            None
+        } else {
+            Some(spec.title.clone())
+        };
+        Self {
+            id: spec.id.clone(),
+            title,
+            prompt: spec.prompt.clone(),
+            depends_on: spec.depends_on.clone(),
+            priority: spec.priority,
+            max_steps: spec.max_steps,
+        }
+    }
+}
+
+/// Parse a TOML task graph into task specs.
+pub fn parse_tasks_toml(text: &str) -> anyhow::Result<Vec<TaskSpec>> {
+    let file: TasksFile = toml::from_str(text).context("parse tasks TOML")?;
+    specs_from_file(file, "tasks file")
+}
+
+fn specs_from_file(file: TasksFile, label: &str) -> anyhow::Result<Vec<TaskSpec>> {
+    if file.tasks.is_empty() {
+        anyhow::bail!("{label} defines no [[tasks]] entries");
+    }
+    Ok(file.tasks.into_iter().map(TaskFileEntry::into_spec).collect())
+}
+
+/// Load and parse a task graph file from disk.
+pub fn load_tasks_file(path: &Path) -> anyhow::Result<Vec<TaskSpec>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read tasks file {}", path.display()))?;
+    let file: TasksFile = toml::from_str(&text)
+        .with_context(|| format!("parse tasks file {}", path.display()))?;
+    specs_from_file(file, &format!("tasks file {}", path.display()))
+}
+
+/// Render task specs as canonical TOML (default fields omitted).
+pub fn render_tasks_toml(tasks: &[TaskSpec]) -> anyhow::Result<String> {
+    let file = TasksFile {
+        tasks: tasks.iter().map(TaskFileEntry::from).collect(),
+    };
+    let mut text = toml::to_string_pretty(&file).context("render tasks TOML")?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// Write task specs to disk, creating parent directories as needed.
+pub fn save_tasks_file(path: &Path, tasks: &[TaskSpec]) -> anyhow::Result<()> {
+    let text = render_tasks_toml(tasks)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create tasks directory {}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, text)
+        .with_context(|| format!("write tasks file {}", path.display()))?;
+    Ok(())
+}
+
+/// Default task board path for a project root.
+pub fn default_tasks_path(project_root: &Path) -> PathBuf {
+    project_root.join(DEFAULT_TASKS_FILE)
+}
 
 /// One unit of parallel work: an agent task scheduled into its own worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,6 +610,8 @@ pub struct ParallelRunRequest {
     pub branch_prefix: String,
     /// Remove each task's worktree and branch after collecting its changes.
     pub cleanup_worktrees: bool,
+    /// Optional progress sink invoked whenever the run state changes.
+    pub on_update: Option<ParallelUpdateSink>,
 }
 
 impl ParallelRunRequest {
@@ -521,6 +642,7 @@ impl ParallelRunRequest {
             worktree_root: None,
             branch_prefix: DEFAULT_BRANCH_PREFIX.to_string(),
             cleanup_worktrees: false,
+            on_update: None,
         }
     }
 
@@ -558,7 +680,30 @@ impl ParallelRunRequest {
         self.cleanup_worktrees = cleanup;
         self
     }
+
+    pub fn with_update_sink(mut self, sink: ParallelUpdateSink) -> Self {
+        self.on_update = Some(sink);
+        self
+    }
 }
+
+/// Live progress snapshot emitted by [`run_parallel`] through a
+/// [`ParallelUpdateSink`].
+#[derive(Debug, Clone)]
+pub struct ParallelRunSnapshot {
+    pub run_id: Uuid,
+    /// Scheduler state per task, in declaration order.
+    pub tasks: Vec<ScheduledTask>,
+    /// Outcomes collected so far (one per task, in declaration order; tasks
+    /// that have not finished yet carry a best-effort placeholder).
+    pub outcomes: Vec<TaskOutcome>,
+    pub progress: SchedulerProgress,
+    /// True while the scheduler loop is still running.
+    pub running: bool,
+}
+
+/// Callback invoked by [`run_parallel`] whenever the scheduler state changes.
+pub type ParallelUpdateSink = Arc<dyn Fn(ParallelRunSnapshot) + Send + Sync>;
 
 /// Result of one scheduled task.
 #[derive(Debug, Clone)]
@@ -662,6 +807,29 @@ pub async fn run_parallel(request: ParallelRunRequest) -> anyhow::Result<Paralle
     let started = Instant::now();
     let mut scheduler = Scheduler::new(request.tasks.clone(), request.config)?;
     let slugs = unique_task_slugs(&request.tasks);
+    let run_id = Uuid::new_v4();
+    let sink = request.on_update.clone();
+    let emit = |scheduler: &Scheduler, outcomes: &HashMap<String, TaskOutcome>, running: bool| {
+        if let Some(sink) = sink.as_ref() {
+            let snapshot = ParallelRunSnapshot {
+                run_id,
+                tasks: scheduler.tasks().to_vec(),
+                outcomes: scheduler
+                    .tasks()
+                    .iter()
+                    .map(|task| {
+                        outcomes
+                            .get(&task.spec.id)
+                            .cloned()
+                            .unwrap_or_else(|| TaskOutcome::from_scheduled(task))
+                    })
+                    .collect(),
+                progress: scheduler.progress(),
+                running,
+            };
+            sink(snapshot);
+        }
+    };
 
     let git = GitService::open(&request.project_root);
     let use_worktrees = git.is_repo() && git.head_exists();
@@ -698,10 +866,15 @@ pub async fn run_parallel(request: ParallelRunRequest) -> anyhow::Result<Paralle
 
     let mut join_set: JoinSet<(String, TaskOutcome)> = JoinSet::new();
     let mut outcomes: HashMap<String, TaskOutcome> = HashMap::new();
+    emit(&scheduler, &outcomes, true);
 
     loop {
         if request.cancel.is_cancelled() {
+            let before = scheduler.progress();
             scheduler.cancel_pending();
+            if scheduler.progress() != before {
+                emit(&scheduler, &outcomes, true);
+            }
         }
         for spec in scheduler.take_runnable() {
             let provider = match (request.provider)(&spec) {
@@ -739,6 +912,7 @@ pub async fn run_parallel(request: ParallelRunRequest) -> anyhow::Result<Paralle
                 (task_id, outcome)
             });
         }
+        emit(&scheduler, &outcomes, true);
 
         if join_set.is_empty() {
             // Workers that panicked never reported back; fail anything the
@@ -784,7 +958,9 @@ pub async fn run_parallel(request: ParallelRunRequest) -> anyhow::Result<Paralle
             }
             None => {}
         }
+        emit(&scheduler, &outcomes, true);
     }
+    emit(&scheduler, &outcomes, false);
 
     let outcomes = scheduler
         .tasks()
@@ -1390,6 +1566,112 @@ mod tests {
         assert!(!root.join("out/bad.txt").exists());
         assert!(root.join("out/other.txt").is_file());
         assert!(!report.is_success());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_file_round_trips_through_toml() {
+        let tasks = vec![
+            spec("base").with_title("Base task"),
+            TaskSpec::new("child", "build on base")
+                .with_title("Child task")
+                .with_depends_on(["base"])
+                .with_priority(7)
+                .with_max_steps(12),
+        ];
+        let text = render_tasks_toml(&tasks).unwrap();
+        assert!(text.contains("[[tasks]]"), "{text}");
+        assert!(text.contains("depends_on"), "{text}");
+        assert!(text.contains("max_steps = 12"), "{text}");
+        // Defaults must be omitted from the rendered file.
+        assert!(!text.contains("priority = 0"), "{text}");
+        assert!(!text.contains("max_steps = 0"), "{text}");
+        // A task whose title equals its id does not repeat the title.
+        assert_eq!(text.matches("title =").count(), 2, "{text}");
+
+        let parsed = parse_tasks_toml(&text).unwrap();
+        assert_eq!(parsed, tasks);
+
+        let minimal = TaskSpec::new("solo", "do it");
+        let solo = render_tasks_toml(&[minimal.clone()]).unwrap();
+        assert!(!solo.contains("title"), "{solo}");
+        assert!(!solo.contains("depends_on"), "{solo}");
+        assert!(!solo.contains("priority"), "{solo}");
+        assert_eq!(parse_tasks_toml(&solo).unwrap(), vec![minimal]);
+    }
+
+    #[test]
+    fn task_file_rejects_empty_and_invalid_documents() {
+        let err = parse_tasks_toml("").unwrap_err().to_string();
+        assert!(err.contains("no [[tasks]] entries"), "{err}");
+        let err = parse_tasks_toml("tasks = []").unwrap_err().to_string();
+        assert!(err.contains("no [[tasks]] entries"), "{err}");
+        assert!(parse_tasks_toml("[[tasks]]\nid = \"a\"").is_err());
+        assert!(parse_tasks_toml("not toml = [").is_err());
+    }
+
+    #[test]
+    fn task_file_saves_and_loads_from_disk() {
+        let dir = std::env::temp_dir().join(format!("anuket-tasks-{}", Uuid::new_v4()));
+        let path = default_tasks_path(&dir);
+        assert_eq!(path, dir.join(".anuket").join("tasks.toml"));
+        assert!(load_tasks_file(&path).is_err());
+
+        let tasks = vec![
+            TaskSpec::new("a", "first").with_title("First"),
+            spec("b").with_depends_on(["a"]),
+        ];
+        save_tasks_file(&path, &tasks).unwrap();
+        assert!(path.is_file());
+        let loaded = load_tasks_file(&path).unwrap();
+        assert_eq!(loaded, tasks);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_run_emits_progress_snapshots() {
+        let root = std::env::temp_dir().join(format!("anuket-sched-snap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let snapshots: Arc<std::sync::Mutex<Vec<ParallelRunSnapshot>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = snapshots.clone();
+        let request = test_request(
+            &root,
+            vec![spec("one"), spec("two")],
+        )
+        .with_config(SchedulerConfig { max_parallel: 2 })
+        .with_update_sink(Arc::new(move |snapshot| {
+            collected.lock().unwrap().push(snapshot);
+        }));
+        let report = run_parallel(request).await.unwrap();
+        assert!(report.is_success(), "{:?}", report.outcomes);
+
+        let snapshots = snapshots.lock().unwrap();
+        assert!(snapshots.len() >= 4, "expected several snapshots, got {}", snapshots.len());
+        let first = &snapshots[0];
+        assert!(first.running);
+        assert_eq!((first.progress.total, first.progress.pending), (2, 2));
+        assert_eq!(first.outcomes.len(), 2);
+        assert!(snapshots.iter().all(|snap| snap.run_id == first.run_id));
+        let last = snapshots.last().unwrap();
+        assert!(!last.running);
+        assert_eq!(last.progress.succeeded, 2);
+        assert_eq!(last.progress.pending, 0);
+        assert_eq!(last.tasks.len(), 2);
+        assert!(last.outcomes.iter().all(|outcome| outcome.state == TaskState::Succeeded));
+        // States must move forward across snapshots (never regress from a
+        // terminal state back to pending/running).
+        let rank = |state: TaskState| match state {
+            TaskState::Pending => 0,
+            TaskState::Running => 1,
+            _ => 2,
+        };
+        for pair in snapshots.windows(2) {
+            for (a, b) in pair[0].outcomes.iter().zip(pair[1].outcomes.iter()) {
+                assert!(rank(b.state) >= rank(a.state), "{} -> {}", a.state.as_str(), b.state.as_str());
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

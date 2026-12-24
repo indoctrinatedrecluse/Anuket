@@ -18,25 +18,25 @@ const GRAPH_H: f32 = 520.0;
 
 fn cluster_color(index: usize) -> u32 {
     match index % 6 {
-        0 => theme::GREEN,
-        1 => theme::CYAN,
-        2 => 0xb7a6ff,
-        3 => theme::BLUE,
-        4 => theme::ORANGE,
-        _ => theme::RED,
+        0 => theme::green(),
+        1 => theme::cyan(),
+        2 => theme::syntax_keyword(),
+        3 => theme::blue(),
+        4 => theme::orange(),
+        _ => theme::red(),
     }
 }
 
 fn language_color(language: &str) -> u32 {
     match language {
-        "rust" => theme::ORANGE,
-        "typescript" | "javascript" => theme::BLUE,
-        "python" => theme::GREEN,
-        "markdown" => theme::CYAN,
-        "toml" | "json" => 0xb7a6ff,
-        "sql" => theme::AMBER,
-        "css" | "html" => theme::RED,
-        _ => 0x9fb0c0,
+        "rust" => theme::orange(),
+        "typescript" | "javascript" => theme::blue(),
+        "python" => theme::green(),
+        "markdown" => theme::cyan(),
+        "toml" | "json" => theme::syntax_keyword(),
+        "sql" => theme::amber(),
+        "css" | "html" => theme::red(),
+        _ => theme::text_muted(),
     }
 }
 
@@ -48,9 +48,9 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(theme::PI_BG))
+            .bg(rgb(theme::pi_bg()))
             .font_family(ui_font())
-            .text_color(rgb(theme::PI_TEXT))
+            .text_color(rgb(theme::pi_text()))
             .child(self.pi_left_panel(cx))
             .child(
                 div()
@@ -76,28 +76,28 @@ impl Shell {
             .items_center()
             .gap_2()
             .px_3()
-            .bg(rgb(theme::PI_PANEL))
+            .bg(rgb(theme::pi_panel()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(
                 div()
                     .w(px(22.))
                     .h(px(22.))
                     .rounded_md()
-                    .bg(rgb(theme::GREEN))
+                    .bg(rgb(theme::green()))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0x08130f))
+                    .text_color(rgb(theme::bg_deep()))
                     .child("◆"),
             )
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::GREEN))
+                    .text_color(rgb(theme::green()))
                     .child("ANUKET INTELLIGENCE"),
             )
             .child(
@@ -111,15 +111,15 @@ impl Shell {
                     .px_2()
                     .py(px(6.))
                     .rounded_sm()
-                    .bg(rgb(theme::BG_INPUT))
+                    .bg(rgb(theme::bg_input()))
                     .border_1()
-                    .border_color(rgb(theme::PI_BORDER))
-                    .child(dot(theme::GREEN, 6.))
+                    .border_color(rgb(theme::pi_border()))
+                    .child(dot(theme::green(), 6.))
                     .child(
                         div()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child(truncate(&self.model.project_root, 46)),
                     ),
             )
@@ -129,11 +129,11 @@ impl Shell {
                     .px_3()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::GREEN))
+                    .bg(rgb(theme::green()))
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0x07130f))
+                    .text_color(rgb(theme::bg_deep()))
                     .child("Analyze")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.refresh_workspace();
@@ -147,11 +147,11 @@ impl Shell {
                     .py_1()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(theme::PI_BORDER))
+                    .border_color(rgb(theme::pi_border()))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
-                    .hover(|style| style.bg(rgb(theme::PI_CARD)))
+                    .text_color(rgb(theme::pi_muted()))
+                    .hover(|style| style.bg(rgb(theme::pi_card())))
                     .child("Reset")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.reset_intelligence();
@@ -166,7 +166,7 @@ impl Shell {
                     .items_center()
                     .gap_1()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child(self.pi_toolbar_chip(&format!("⎇ {}", truncate(&self.model.branch, 18))))
                     .child(self.pi_toolbar_chip(&format!("{} change(s)", change_count))),
             )
@@ -177,15 +177,18 @@ impl Shell {
             .px_2()
             .py(px(4.))
             .rounded_sm()
-            .bg(rgb(theme::PI_CARD))
+            .bg(rgb(theme::pi_card()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(label.to_string())
     }
 
     fn pi_view_tabs(&self, cx: &mut Context<Self>) -> Div {
         let mut tabs = div().flex().flex_row().items_center().gap_1();
-        for (index, label) in ["Graph", "Treemap", "Matrix", "Tree"].into_iter().enumerate() {
+        for (index, label) in ["Graph", "Treemap", "Matrix", "Tree", "Symbols"]
+            .into_iter()
+            .enumerate()
+        {
             let active = self.intelligence_view as usize == index;
             let mut tab = div()
                 .id(format!("pi-view-{index}"))
@@ -202,18 +205,21 @@ impl Shell {
                 .child(label);
             if active {
                 tab = tab
-                    .bg(rgb(theme::GREEN_SOFT))
+                    .bg(rgb(theme::green_soft()))
                     .border_1()
-                    .border_color(rgb(theme::GREEN_BORDER))
-                    .text_color(rgb(theme::GREEN));
+                    .border_color(rgb(theme::green_border()))
+                    .text_color(rgb(theme::green()));
             } else {
                 tab = tab
-                    .text_color(rgb(theme::PI_MUTED))
-                    .hover(|style| style.bg(rgb(theme::PI_CARD)));
+                    .text_color(rgb(theme::pi_muted()))
+                    .hover(|style| style.bg(rgb(theme::pi_card())));
             }
             tabs = tabs.child(tab.on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.intelligence_view = index as u8;
+                    if index == 4 {
+                        this.symbol_graph_ensure_index(cx);
+                    }
                     cx.notify();
                 },
             )));
@@ -226,9 +232,9 @@ impl Shell {
             .items_center()
             .justify_between()
             .px_3()
-            .bg(rgb(theme::PI_PANEL))
+            .bg(rgb(theme::pi_panel()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(tabs)
             .child(
                 div()
@@ -236,9 +242,9 @@ impl Shell {
                     .py(px(4.))
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(theme::PI_BORDER))
+                    .border_color(rgb(theme::pi_border()))
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child(format!("{} clusters", self.model.scan.clusters.len())),
             )
     }
@@ -247,11 +253,11 @@ impl Shell {
         let scan = &self.model.scan;
         let score = scan.health_score;
         let score_color = if score < 60 {
-            theme::RED
+            theme::red()
         } else if score < 80 {
-            theme::AMBER
+            theme::amber()
         } else {
-            theme::GREEN
+            theme::green()
         };
         let grade = match score {
             90..=100 => "A",
@@ -268,9 +274,9 @@ impl Shell {
             .gap_3()
             .p_3()
             .rounded_lg()
-            .bg(rgb(theme::PI_CARD))
+            .bg(rgb(theme::pi_card()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(
                 div()
                     .w(px(52.))
@@ -307,14 +313,14 @@ impl Shell {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(theme::PI_MUTED))
+                                    .text_color(rgb(theme::pi_muted()))
                                     .child("/100"),
                             ),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child("Health Score"),
                     ),
             );
@@ -326,12 +332,12 @@ impl Shell {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("COLOR BY"),
             )
-            .child(self.pi_color_by_row("▣  Folder", self.color_mode == 0, theme::GREEN, 0, cx))
-            .child(self.pi_color_by_row("◈  Language", self.color_mode == 1, theme::PI_TEXT, 1, cx))
-            .child(self.pi_color_by_row("◉  Churn", self.color_mode == 2, theme::ORANGE, 2, cx));
+            .child(self.pi_color_by_row("▣  Folder", self.color_mode == 0, theme::green(), 0, cx))
+            .child(self.pi_color_by_row("◈  Language", self.color_mode == 1, theme::pi_text(), 1, cx))
+            .child(self.pi_color_by_row("◉  Churn", self.color_mode == 2, theme::orange(), 2, cx));
 
         let stat_card = |value: String, label: &str, color: u32| -> Div {
             div()
@@ -341,9 +347,9 @@ impl Shell {
                 .gap_1()
                 .py_2()
                 .rounded_md()
-                .bg(rgb(theme::PI_CARD))
+                .bg(rgb(theme::pi_card()))
                 .border_1()
-                .border_color(rgb(theme::PI_BORDER))
+                .border_color(rgb(theme::pi_border()))
                 .child(
                     div()
                         .text_lg()
@@ -354,7 +360,7 @@ impl Shell {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::PI_MUTED))
+                        .text_color(rgb(theme::pi_muted()))
                         .child(label.to_string()),
                 )
         };
@@ -366,15 +372,15 @@ impl Shell {
             .child(stat_card(
                 scan.total_files.to_string(),
                 "FILES",
-                theme::GREEN,
+                theme::green(),
             ))
             .child(stat_card(
                 scan.functions.to_string(),
                 "FUNCTIONS",
-                theme::GREEN,
+                theme::green(),
             ))
-            .child(stat_card(scan.links.to_string(), "LINKS", theme::GREEN))
-            .child(stat_card(scan.unused.to_string(), "UNUSED", theme::ORANGE));
+            .child(stat_card(scan.links.to_string(), "LINKS", theme::green()))
+            .child(stat_card(scan.unused.to_string(), "UNUSED", theme::orange()));
 
         let loc_card = div()
             .flex()
@@ -383,39 +389,39 @@ impl Shell {
             .gap_1()
             .py_2()
             .rounded_md()
-            .bg(rgb(theme::PI_CARD))
+            .bg(rgb(theme::pi_card()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(
                 div()
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::GREEN))
+                    .text_color(rgb(theme::green()))
                     .child(format_with_commas(scan.total_loc)),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("LINES OF CODE"),
             );
 
         let mut lang_rows = div().flex().flex_col().gap_2();
         let lang_palette = [
-            theme::GREEN,
-            theme::CYAN,
-            theme::ORANGE,
-            0xb7a6ff,
-            theme::BLUE,
-            theme::RED,
-            theme::AMBER,
-            0x9fb0c0,
+            theme::green(),
+            theme::cyan(),
+            theme::orange(),
+            theme::syntax_keyword(),
+            theme::blue(),
+            theme::red(),
+            theme::amber(),
+            theme::text_muted(),
         ];
         if scan.languages.is_empty() {
             lang_rows = lang_rows.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("No source files found"),
             );
         } else {
@@ -445,7 +451,7 @@ impl Shell {
                             .w(px(58.))
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .whitespace_nowrap()
                             .child(truncate(&language.name, 9)),
                     )
@@ -454,7 +460,7 @@ impl Shell {
                             .flex_1()
                             .h(px(4.))
                             .rounded_full()
-                            .bg(rgb(0x1c2423))
+                            .bg(rgb(theme::pi_card()))
                             .child(div().w(px(width)).h(px(4.)).rounded_full().bg(rgb(color))),
                     )
                     .child(
@@ -464,7 +470,7 @@ impl Shell {
                             .text_right()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child(format!("{:.0}%", language.percent)),
                     ),
             );
@@ -484,7 +490,7 @@ impl Shell {
                         .h(px(21.))
                         .pl(px(indent))
                         .text_xs()
-                        .text_color(rgb(theme::PI_MUTED))
+                        .text_color(rgb(theme::pi_muted()))
                         .child("▾")
                         .child(entry.name.clone()),
                 );
@@ -503,17 +509,17 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .text_xs()
-                    .child(div().text_color(rgb(theme::TEXT_DIM)).child("▪"))
+                    .child(div().text_color(rgb(theme::text_dim())).child("▪"))
                     .child(entry.name.clone());
                 if active {
                     row = row
-                        .bg(rgb(theme::GREEN_SOFT))
-                        .text_color(rgb(theme::GREEN))
+                        .bg(rgb(theme::green_soft()))
+                        .text_color(rgb(theme::green()))
                         .font_weight(FontWeight::MEDIUM);
                 } else {
                     row = row
-                        .text_color(rgb(0xaab8b4))
-                        .hover(|style| style.bg(rgb(theme::PI_CARD)).text_color(rgb(theme::PI_TEXT)));
+                        .text_color(rgb(theme::pi_muted()))
+                        .hover(|style| style.bg(rgb(theme::pi_card())).text_color(rgb(theme::pi_text())));
                 }
                 tree = tree.child(row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.select_intelligence_file(rel.clone());
@@ -547,13 +553,13 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child("EXPLORER"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child(format!("{} entries", scan.explorer.len())),
                     ),
             )
@@ -562,11 +568,11 @@ impl Shell {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(rgb(theme::PI_CARD))
+                    .bg(rgb(theme::pi_card()))
                     .border_1()
-                    .border_color(rgb(theme::PI_BORDER))
+                    .border_color(rgb(theme::pi_border()))
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child(format!(
                         "{} files · {} folders",
                         scan.total_files, folder_count
@@ -580,9 +586,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::PI_PANEL))
+            .bg(rgb(theme::pi_panel()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .overflow_hidden()
             .child(content)
     }
@@ -605,17 +611,17 @@ impl Shell {
             .child(label.to_string());
         if active {
             row = row
-                .bg(rgb(theme::GREEN_SOFT))
+                .bg(rgb(theme::green_soft()))
                 .border_1()
-                .border_color(rgb(theme::GREEN_BORDER))
+                .border_color(rgb(theme::green_border()))
                 .text_color(rgb(color))
                 .font_weight(FontWeight::SEMIBOLD);
         } else {
             row = row
-                .text_color(rgb(theme::PI_TEXT))
+                .text_color(rgb(theme::pi_text()))
                 .border_1()
-                .border_color(rgb(theme::PI_CARD))
-                .hover(|style| style.bg(rgb(theme::PI_CARD)));
+                .border_color(rgb(theme::pi_card()))
+                .hover(|style| style.bg(rgb(theme::pi_card())));
         }
         row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.color_mode = mode;
@@ -629,6 +635,7 @@ impl Shell {
             1 => self.pi_treemap(cx).into_any_element(),
             2 => self.pi_matrix(cx).into_any_element(),
             3 => self.pi_tree(cx).into_any_element(),
+            4 => self.pi_symbol_graph(cx).into_any_element(),
             _ => self.pi_graph(cx).into_any_element(),
         }
     }
@@ -642,14 +649,14 @@ impl Shell {
             1 => language_color(&node.language),
             2 => {
                 if changed.contains(&node.file) {
-                    theme::ORANGE
+                    theme::orange()
                 } else {
-                    theme::GREEN
+                    theme::green()
                 }
             }
             _ => {
                 if node.core {
-                    0xff5f56
+                    theme::red()
                 } else {
                     cluster_color(node.cluster)
                 }
@@ -684,7 +691,7 @@ impl Shell {
             body = body.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("No source files to analyse in this workspace."),
             );
         }
@@ -723,14 +730,14 @@ impl Shell {
                         .rounded_sm()
                         .bg(rgb(seg_color))
                         .border_1()
-                        .border_color(rgb(if active { 0xffffff } else { seg_color }))
+                        .border_color(rgb(if active { theme::text() } else { seg_color }))
                         .cursor_pointer()
                         .overflow_hidden()
                         .px_1()
                         .py_1()
                         .text_xs()
                         .font_family(mono_font())
-                        .text_color(rgb(0x08130f))
+                        .text_color(rgb(theme::bg_deep()))
                         .child(format!("{} · {} loc", truncate(&node.label, 12), node.loc))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.select_intelligence_file(rel.clone());
@@ -760,7 +767,7 @@ impl Shell {
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(theme::PI_MUTED))
+                                    .text_color(rgb(theme::pi_muted()))
                                     .child(format!("{} files · {} loc", members.len(), cluster_loc)),
                             ),
                     )
@@ -781,7 +788,7 @@ impl Shell {
             grid = grid.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("No source files to analyse in this workspace."),
             );
         } else {
@@ -806,7 +813,7 @@ impl Shell {
                         .text_center()
                         .text_xs()
                         .font_family(mono_font())
-                        .text_color(rgb(theme::PI_MUTED))
+                        .text_color(rgb(theme::pi_muted()))
                         .child(truncate(&node.label, 2)),
                 );
             }
@@ -826,7 +833,7 @@ impl Shell {
                     .cursor_pointer()
                     .child(dot(
                         if node.core {
-                            0xff5f56
+                            theme::red()
                         } else {
                             cluster_color(node.cluster)
                         },
@@ -837,9 +844,9 @@ impl Shell {
                             .text_xs()
                             .font_family(mono_font())
                             .text_color(rgb(if active {
-                                theme::GREEN
+                                theme::green()
                             } else {
-                                theme::PI_TEXT
+                                theme::pi_text()
                             }))
                             .child(truncate(&node.label, 16)),
                     )
@@ -855,13 +862,13 @@ impl Shell {
                     .child(label);
                 for col_index in 0..nodes.len() {
                     let (bg, border) = if row_index == col_index {
-                        (0x1c2423, theme::PI_BORDER)
+                        (theme::pi_card(), theme::pi_border())
                     } else if matrix[row_index][col_index] {
-                        (theme::GREEN_SOFT, theme::GREEN_BORDER)
+                        (theme::green_soft(), theme::green_border())
                     } else if matrix[col_index][row_index] {
-                        (theme::BLUE_SOFT, theme::PI_BORDER)
+                        (theme::blue_soft(), theme::pi_border())
                     } else {
-                        (theme::PI_CARD, theme::PI_CARD)
+                        (theme::pi_card(), theme::pi_card())
                     };
                     row = row.child(
                         div()
@@ -885,14 +892,14 @@ impl Shell {
                     .gap_3()
                     .mt_2()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .child(div().w(px(10.)).h(px(10.)).rounded_sm().bg(rgb(theme::GREEN_SOFT)).border_1().border_color(rgb(theme::GREEN_BORDER)))
+                            .child(div().w(px(10.)).h(px(10.)).rounded_sm().bg(rgb(theme::green_soft())).border_1().border_color(rgb(theme::green_border())))
                             .child("row depends on column"),
                     )
                     .child(
@@ -901,7 +908,7 @@ impl Shell {
                             .flex_row()
                             .items_center()
                             .gap_1()
-                            .child(div().w(px(10.)).h(px(10.)).rounded_sm().bg(rgb(theme::BLUE_SOFT)).border_1().border_color(rgb(theme::PI_BORDER)))
+                            .child(div().w(px(10.)).h(px(10.)).rounded_sm().bg(rgb(theme::blue_soft())).border_1().border_color(rgb(theme::pi_border())))
                             .child("column depends on row"),
                     ),
             );
@@ -940,7 +947,7 @@ impl Shell {
             body = body.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("No source files to analyse in this workspace."),
             );
         }
@@ -977,15 +984,15 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(rgb(if active {
-                        theme::GREEN_SOFT
+                        theme::green_soft()
                     } else {
-                        theme::PI_CARD
+                        theme::pi_card()
                     }))
                     .border_1()
                     .border_color(rgb(if active {
-                        theme::GREEN_BORDER
+                        theme::green_border()
                     } else {
-                        theme::PI_BORDER
+                        theme::pi_border()
                     }))
                     .child(
                         div()
@@ -994,9 +1001,9 @@ impl Shell {
                             .font_family(mono_font())
                             .text_xs()
                             .text_color(rgb(if active {
-                                theme::GREEN
+                                theme::green()
                             } else {
-                                theme::PI_TEXT
+                                theme::pi_text()
                             }))
                             .child(truncate(&node.file, 28)),
                     )
@@ -1006,7 +1013,7 @@ impl Shell {
                             .flex_none()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child(format!("{} loc", node.loc)),
                     )
                     .child(
@@ -1014,7 +1021,7 @@ impl Shell {
                             .w(px(76.))
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child(node.language.clone()),
                     )
                     .child(
@@ -1023,7 +1030,7 @@ impl Shell {
                             .flex_none()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child(format!("↓{} ↑{}", node.incoming, node.outgoing)),
                     )
                     .child(
@@ -1033,14 +1040,14 @@ impl Shell {
                             .text_xs()
                             .font_family(mono_font())
                             .text_color(rgb(if node.affected_nodes.is_empty() {
-                                theme::PI_MUTED
+                                theme::pi_muted()
                             } else {
-                                theme::AMBER
+                                theme::amber()
                             }))
                             .child(format!("{} affected", node.affected_nodes.len())),
                     )
                     .child(if node.unused {
-                        pill("UNUSED", theme::ORANGE, theme::ORANGE_SOFT, 0x6b3d16)
+                        pill("UNUSED", theme::orange(), theme::orange_soft(), theme::amber_border())
                     } else {
                         div()
                     })
@@ -1058,9 +1065,9 @@ impl Shell {
                     .gap_1()
                     .p_2()
                     .rounded_lg()
-                    .bg(rgb(theme::PI_PANEL))
+                    .bg(rgb(theme::pi_panel()))
                     .border_1()
-                    .border_color(rgb(theme::PI_BORDER))
+                    .border_color(rgb(theme::pi_border()))
                     .child(
                         div()
                             .flex()
@@ -1077,7 +1084,7 @@ impl Shell {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(theme::PI_MUTED))
+                                    .text_color(rgb(theme::pi_muted()))
                                     .child(format!("{} file(s)", members.len())),
                             ),
                     )
@@ -1122,9 +1129,9 @@ impl Shell {
                     ));
                     if let Ok(path) = builder.build() {
                         let color = if index % 3 == 0 {
-                            rgba(0x7c5cff77)
+                            rgba((theme::purple() << 8) | 0x77)
                         } else {
-                            rgba(0x3ddc9788)
+                            rgba((theme::green() << 8) | 0x88)
                         };
                         window.paint_path(path, color);
                     }
@@ -1174,13 +1181,13 @@ impl Shell {
             let y = (node.y * GRAPH_H - node.radius).clamp(0.0, GRAPH_H - diameter);
             let base = self.node_color(node, &changed);
             let border = if selected == node.file {
-                0xffffff
+                theme::text()
             } else if node.core {
-                0x5a1917
+                theme::red_border()
             } else if self.color_mode == 0 {
-                0x6b3d16
+                theme::amber_border()
             } else {
-                0x223033
+                theme::pi_border()
             };
             let rel = node.file.clone();
             let circle = div()
@@ -1215,7 +1222,7 @@ impl Shell {
                         .text_center()
                         .text_xs()
                         .font_family(mono_font())
-                        .text_color(rgb(0xd7e0dd))
+                        .text_color(rgb(theme::pi_text()))
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .child(node.label.clone()),
@@ -1230,7 +1237,7 @@ impl Shell {
                     .top(px(220.))
                     .left(px(180.))
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("No source files to analyse in this workspace."),
             );
         }
@@ -1258,21 +1265,21 @@ impl Shell {
             .gap_2()
             .child(badge(
                 format!("{} files", scan.total_files),
-                theme::GREEN,
-                theme::GREEN_SOFT,
-                theme::GREEN_BORDER,
+                theme::green(),
+                theme::green_soft(),
+                theme::green_border(),
             ))
             .child(badge(
                 format!("{} links", scan.links),
-                theme::GREEN,
-                theme::GREEN_SOFT,
-                theme::GREEN_BORDER,
+                theme::green(),
+                theme::green_soft(),
+                theme::green_border(),
             ))
             .child(badge(
                 format!("✦ {} affected", scan.affected),
-                theme::RED,
-                theme::RED_SOFT,
-                theme::RED_BORDER,
+                theme::red(),
+                theme::red_soft(),
+                theme::red_border(),
             ));
         canvas_box = canvas_box.child(badges);
 
@@ -1284,7 +1291,7 @@ impl Shell {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .bg(rgb(theme::PI_BG))
+            .bg(rgb(theme::pi_bg()))
             .child(canvas_box)
     }
 
@@ -1315,13 +1322,13 @@ impl Shell {
             (affected_count * 100 / universe).min(100)
         };
         let (severity_label, severity_fg, severity_bg, severity_border) = if affected_pct >= 50 {
-            ("CRITICAL", theme::RED, theme::RED_SOFT, theme::RED_BORDER)
+            ("CRITICAL", theme::red(), theme::red_soft(), theme::red_border())
         } else if affected_pct >= 25 {
-            ("HIGH", theme::ORANGE, theme::ORANGE_SOFT, 0x6b3d16)
+            ("HIGH", theme::orange(), theme::orange_soft(), theme::amber_border())
         } else if affected_count > 0 {
-            ("MEDIUM", theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+            ("MEDIUM", theme::amber(), theme::amber_soft(), theme::amber_border())
         } else {
-            ("LOW", theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER)
+            ("LOW", theme::green(), theme::green_soft(), theme::green_border())
         };
 
         let file_tab = div()
@@ -1334,9 +1341,9 @@ impl Shell {
                 FontWeight::NORMAL
             })
             .text_color(rgb(if self.inspector_tab == 0 {
-                theme::GREEN
+                theme::green()
             } else {
-                theme::PI_MUTED
+                theme::pi_muted()
             }))
             .child("▣ FILE")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1353,9 +1360,9 @@ impl Shell {
                 FontWeight::NORMAL
             })
             .text_color(rgb(if self.inspector_tab == 1 {
-                theme::GREEN
+                theme::green()
             } else {
-                theme::PI_MUTED
+                theme::pi_muted()
             }))
             .child(format!("✣ SIGNALS  {affected_count}"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1371,7 +1378,7 @@ impl Shell {
             .gap_3()
             .px_3()
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(file_tab)
             .child(signals_tab);
 
@@ -1396,9 +1403,9 @@ impl Shell {
                     .gap_2()
                     .child(dot(
                         if node.is_some() {
-                            theme::GREEN
+                            theme::green()
                         } else {
-                            theme::PI_MUTED
+                            theme::pi_muted()
                         },
                         7.,
                     ))
@@ -1406,7 +1413,7 @@ impl Shell {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::PI_TEXT))
+                            .text_color(rgb(theme::pi_text()))
                             .child(truncate(&file_name, 30)),
                     ),
             )
@@ -1414,13 +1421,13 @@ impl Shell {
                 div()
                     .text_xs()
                     .font_family(mono_font())
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child(truncate(&selected, 60)),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child(meta_line),
             );
 
@@ -1452,13 +1459,13 @@ impl Shell {
                         .gap_1()
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(rgb(0xb9c6c2))
-                        .hover(|style| style.text_color(rgb(theme::GREEN)))
-                        .child(div().text_color(rgb(theme::GREEN)).child("▣"))
+                        .text_color(rgb(theme::pi_muted()))
+                        .hover(|style| style.text_color(rgb(theme::green())))
+                        .child(div().text_color(rgb(theme::green())).child("▣"))
                         .child(truncate(&label, 30))
                         .child(
                             div()
-                                .text_color(rgb(theme::PI_MUTED))
+                                .text_color(rgb(theme::pi_muted()))
                                 .child(format!("· {}", target.language)),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1472,7 +1479,7 @@ impl Shell {
                 affected_list = affected_list.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::PI_MUTED))
+                        .text_color(rgb(theme::pi_muted()))
                         .child(format!("+{remaining} more files")),
                 );
             }
@@ -1480,7 +1487,7 @@ impl Shell {
                 affected_list = affected_list.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::PI_MUTED))
+                        .text_color(rgb(theme::pi_muted()))
                         .child("No affected files in the dependency graph."),
                 );
             }
@@ -1488,7 +1495,7 @@ impl Shell {
             affected_list = affected_list.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("File is outside the graphed modules."),
             );
         }
@@ -1499,9 +1506,9 @@ impl Shell {
             .gap_2()
             .p_2()
             .rounded_lg()
-            .bg(rgb(theme::PI_CARD))
+            .bg(rgb(theme::pi_card()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(
                 div()
                     .flex()
@@ -1512,7 +1519,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::PI_TEXT))
+                            .text_color(rgb(theme::pi_text()))
                             .child("▼  ✦ Blast Radius"),
                     )
                     .child(pill(
@@ -1532,13 +1539,13 @@ impl Shell {
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::PI_TEXT))
+                            .text_color(rgb(theme::pi_text()))
                             .child("Impact"),
                     )
                     .child(
                         div()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::PI_TEXT))
+                            .text_color(rgb(theme::pi_text()))
                             .child(format!("{affected_count} files ({affected_pct}%)")),
                     ),
             )
@@ -1547,7 +1554,7 @@ impl Shell {
                     .w_full()
                     .h(px(5.))
                     .rounded_full()
-                    .bg(rgb(0x1c2423))
+                    .bg(rgb(theme::pi_card()))
                     .child(
                         div()
                             .w(px((230.0 * affected_pct as f32 / 100.0)
@@ -1560,7 +1567,7 @@ impl Shell {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child(match node {
                         Some(_) if blast_depth > 0 => format!(
                             "Changes to this file propagate up to {blast_depth} level(s) deep"
@@ -1575,7 +1582,7 @@ impl Shell {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::PI_TEXT))
+                    .text_color(rgb(theme::pi_text()))
                     .child("Affected Files:"),
             )
             .child(affected_list);
@@ -1605,9 +1612,9 @@ impl Shell {
                         .gap_1()
                         .text_xs()
                         .cursor_pointer()
-                        .text_color(rgb(0xb9c6c2))
-                        .hover(|style| style.text_color(rgb(theme::GREEN)))
-                        .child(div().text_color(rgb(theme::PI_MUTED)).child(direction))
+                        .text_color(rgb(theme::pi_muted()))
+                        .hover(|style| style.text_color(rgb(theme::green())))
+                        .child(div().text_color(rgb(theme::pi_muted())).child(direction))
                         .child(truncate(&other.file, 38))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.select_intelligence_file(rel.clone());
@@ -1619,7 +1626,7 @@ impl Shell {
                 connected_rows = connected_rows.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::PI_MUTED))
+                        .text_color(rgb(theme::pi_muted()))
                         .child("No direct connections in the dependency graph."),
                 );
             }
@@ -1634,12 +1641,12 @@ impl Shell {
                 .px_2()
                 .py_2()
                 .rounded_md()
-                .bg(rgb(theme::PI_CARD))
+                .bg(rgb(theme::pi_card()))
                 .border_1()
-                .border_color(rgb(theme::PI_BORDER))
+                .border_color(rgb(theme::pi_border()))
                 .cursor_pointer()
                 .text_xs()
-                .text_color(rgb(theme::PI_TEXT))
+                .text_color(rgb(theme::pi_text()))
                 .child(format!(
                     "{}  ⛓ Connections",
                     if self.show_connections { "▾" } else { "▸" }
@@ -1647,7 +1654,7 @@ impl Shell {
                 .child(
                     div()
                         .font_family(mono_font())
-                        .text_color(rgb(theme::PI_MUTED))
+                        .text_color(rgb(theme::pi_muted()))
                         .child(match node {
                             Some(node) => format!("{} in / {} out", node.incoming, node.outgoing),
                             None => scan.links.to_string(),
@@ -1663,9 +1670,9 @@ impl Shell {
                 div()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(theme::PI_CARD))
+                    .bg(rgb(theme::pi_card()))
                     .border_1()
-                    .border_color(rgb(theme::PI_BORDER))
+                    .border_color(rgb(theme::pi_border()))
                     .child(connected_rows),
             );
         }
@@ -1678,16 +1685,16 @@ impl Shell {
             .px_2()
             .py_2()
             .rounded_md()
-            .bg(rgb(theme::PI_CARD))
+            .bg(rgb(theme::pi_card()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .text_xs()
-            .text_color(rgb(theme::PI_TEXT))
+            .text_color(rgb(theme::pi_text()))
             .child("▸  ◎ Ownership")
             .child(
                 div()
                     .font_family(mono_font())
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("local workspace"),
             );
 
@@ -1698,14 +1705,14 @@ impl Shell {
                 .gap_2()
                 .p_2()
                 .rounded_lg()
-                .bg(rgb(theme::PI_CARD))
+                .bg(rgb(theme::pi_card()))
                 .border_1()
-                .border_color(rgb(theme::PI_BORDER))
+                .border_color(rgb(theme::pi_border()))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::PI_TEXT))
+                        .text_color(rgb(theme::pi_text()))
                         .child("▼  ✣ Signals"),
                 );
             match node {
@@ -1730,11 +1737,11 @@ impl Shell {
                                 .items_center()
                                 .justify_between()
                                 .text_xs()
-                                .child(div().text_color(rgb(theme::PI_MUTED)).child(label))
+                                .child(div().text_color(rgb(theme::pi_muted())).child(label))
                                 .child(
                                     div()
                                         .font_family(mono_font())
-                                        .text_color(rgb(theme::PI_TEXT))
+                                        .text_color(rgb(theme::pi_text()))
                                         .child(value),
                                 ),
                         );
@@ -1743,7 +1750,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::PI_TEXT))
+                            .text_color(rgb(theme::pi_text()))
                             .child(format!("Affected Files ({})", node.affected_nodes.len())),
                     );
                     let mut list = div().flex().flex_col().gap_1();
@@ -1751,7 +1758,7 @@ impl Shell {
                         list = list.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::PI_MUTED))
+                                .text_color(rgb(theme::pi_muted()))
                                 .child("No affected files in the dependency graph."),
                         );
                     }
@@ -1765,8 +1772,8 @@ impl Shell {
                                 .id(format!("pi-signal-affected-{index}"))
                                 .text_xs()
                                 .cursor_pointer()
-                                .text_color(rgb(0xb9c6c2))
-                                .hover(|style| style.text_color(rgb(theme::GREEN)))
+                                .text_color(rgb(theme::pi_muted()))
+                                .hover(|style| style.text_color(rgb(theme::green())))
                                 .child(truncate(&target.file, 40))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.select_intelligence_file(rel.clone());
@@ -1778,7 +1785,7 @@ impl Shell {
                         list = list.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::PI_MUTED))
+                                .text_color(rgb(theme::pi_muted()))
                                 .child(format!("+{} more files", node.affected_nodes.len() - 10)),
                         );
                     }
@@ -1788,7 +1795,7 @@ impl Shell {
                     card = card.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::PI_MUTED))
+                            .text_color(rgb(theme::pi_muted()))
                             .child("Select a file in the graph or explorer to inspect its signals."),
                     );
                 }
@@ -1799,11 +1806,11 @@ impl Shell {
         let mut function_rows = div().flex().flex_col().gap_1();
         for function in functions.iter().take(9) {
             let (badge_fg, badge_bg, badge_border) = if function.complexity >= 8 {
-                (theme::RED, theme::RED_SOFT, theme::RED_BORDER)
+                (theme::red(), theme::red_soft(), theme::red_border())
             } else if function.complexity >= 4 {
-                (theme::ORANGE, theme::ORANGE_SOFT, 0x6b3d16)
+                (theme::orange(), theme::orange_soft(), theme::amber_border())
             } else {
-                (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER)
+                (theme::green(), theme::green_soft(), theme::green_border())
             };
             function_rows = function_rows.child(
                 div()
@@ -1815,14 +1822,14 @@ impl Shell {
                     .px_2()
                     .py(px(5.))
                     .rounded_sm()
-                    .bg(rgb(0x131819))
+                    .bg(rgb(theme::pi_card()))
                     .border_1()
-                    .border_color(rgb(theme::PI_BORDER))
+                    .border_color(rgb(theme::pi_border()))
                     .child(
                         div()
                             .font_family(mono_font())
                             .text_xs()
-                            .text_color(rgb(0x8fe6bf))
+                            .text_color(rgb(theme::green()))
                             .child(format!("{}()", truncate(&function.name, 22))),
                     )
                     .child(
@@ -1835,7 +1842,7 @@ impl Shell {
                                 div()
                                     .text_xs()
                                     .font_family(mono_font())
-                                    .text_color(rgb(theme::PI_MUTED))
+                                    .text_color(rgb(theme::pi_muted()))
                                     .child(format!("L{}", function.line)),
                             )
                             .child(pill(
@@ -1851,7 +1858,7 @@ impl Shell {
             function_rows = function_rows.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::PI_MUTED))
+                    .text_color(rgb(theme::pi_muted()))
                     .child("No functions detected in this file."),
             );
         }
@@ -1862,14 +1869,14 @@ impl Shell {
             .gap_2()
             .p_2()
             .rounded_lg()
-            .bg(rgb(theme::PI_CARD))
+            .bg(rgb(theme::pi_card()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::PI_TEXT))
+                    .text_color(rgb(theme::pi_text()))
                     .child(format!("▼  ⚡ Functions ({})", functions.len())),
             )
             .child(function_rows);
@@ -1900,9 +1907,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::PI_PANEL))
+            .bg(rgb(theme::pi_panel()))
             .border_1()
-            .border_color(rgb(theme::PI_BORDER))
+            .border_color(rgb(theme::pi_border()))
             .overflow_hidden()
             .child(tabs)
             .child(scroll)

@@ -17,21 +17,21 @@ use crate::theme;
 
 fn level_color(level: NotificationLevel) -> u32 {
     match level {
-        NotificationLevel::Info => theme::BLUE,
-        NotificationLevel::Success => theme::GREEN,
-        NotificationLevel::Warning => theme::AMBER,
-        NotificationLevel::Error => theme::RED,
-        NotificationLevel::Critical => 0xff2d55,
+        NotificationLevel::Info => theme::blue(),
+        NotificationLevel::Success => theme::green(),
+        NotificationLevel::Warning => theme::amber(),
+        NotificationLevel::Error => theme::red(),
+        NotificationLevel::Critical => theme::red(),
     }
 }
 
 fn level_soft(level: NotificationLevel) -> u32 {
     match level {
-        NotificationLevel::Info => theme::BLUE_SOFT,
-        NotificationLevel::Success => theme::GREEN_SOFT,
-        NotificationLevel::Warning => theme::AMBER_SOFT,
-        NotificationLevel::Error => theme::RED_SOFT,
-        NotificationLevel::Critical => 0x451121,
+        NotificationLevel::Info => theme::blue_soft(),
+        NotificationLevel::Success => theme::green_soft(),
+        NotificationLevel::Warning => theme::amber_soft(),
+        NotificationLevel::Error => theme::red_soft(),
+        NotificationLevel::Critical => theme::red_soft(),
     }
 }
 
@@ -86,22 +86,22 @@ fn hbtn(id: &str, label: &str, accent: bool) -> Stateful<Div> {
         .text_size(px(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .bg(rgb(if accent {
-            theme::PURPLE_SOFT
+            theme::purple_soft()
         } else {
-            theme::BG_CARD
+            theme::bg_card()
         }))
         .border_1()
         .border_color(rgb(if accent {
-            theme::PURPLE_BORDER
+            theme::purple_border()
         } else {
-            theme::BORDER
+            theme::border()
         }))
-        .text_color(rgb(if accent { 0xc9bdff } else { theme::TEXT_SOFT }))
+        .text_color(rgb(if accent { theme::purple_text() } else { theme::text_soft() }))
         .hover(move |style| {
             style.bg(rgb(if accent {
-                0x30285e
+                theme::purple_hover()
             } else {
-                theme::BG_CARD_HOVER
+                theme::bg_card_hover()
             }))
         })
         .child(label.to_string())
@@ -113,7 +113,7 @@ impl Shell {
         let unread = self.model.notifications.unread_count();
         let active = self.model.notifications.active_count();
         let highest = self.model.notifications.highest_unread_level();
-        let accent = highest.map(level_color).unwrap_or(theme::TEXT_DIM);
+        let accent = highest.map(level_color).unwrap_or(theme::text_dim());
         let open = self.show_notifications;
         let mut bell = div()
             .id("notifications-bell")
@@ -126,26 +126,26 @@ impl Shell {
             .rounded_md()
             .cursor_pointer()
             .bg(rgb(if open {
-                theme::BG_CARD
+                theme::bg_card()
             } else {
-                theme::BG_PANEL
+                theme::bg_panel()
             }))
             .border_1()
             .border_color(rgb(if open {
-                theme::PURPLE_BORDER
+                theme::purple_border()
             } else if unread > 0 {
                 accent
             } else {
-                theme::BORDER
+                theme::border()
             }))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(if unread > 0 {
                         accent
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     }))
                     .child("🔔"),
             );
@@ -157,7 +157,7 @@ impl Shell {
                     .bg(rgb(accent))
                     .text_size(px(10.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0x0b0f12))
+                    .text_color(rgb(theme::bg_deep()))
                     .child(if unread > 99 {
                         "99+".to_string()
                     } else {
@@ -169,7 +169,7 @@ impl Shell {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(if active > 0 {
                         format!("Alerts {active}")
                     } else {
@@ -252,8 +252,8 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|style| style.text_color(rgb(theme::TEXT)))
+                    .text_color(rgb(theme::text_muted()))
+                    .hover(|style| style.text_color(rgb(theme::text())))
                     .child("×")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.show_notifications = false;
@@ -270,9 +270,9 @@ impl Shell {
             .px_3()
             .py_2()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -283,7 +283,7 @@ impl Shell {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child("Notifications"),
                     )
                     .child(
@@ -292,22 +292,22 @@ impl Shell {
                             .py(px(1.))
                             .rounded_full()
                             .bg(rgb(if unread > 0 {
-                                theme::PURPLE_SOFT
+                                theme::purple_soft()
                             } else {
-                                theme::BG_CARD
+                                theme::bg_card()
                             }))
                             .border_1()
                             .border_color(rgb(if unread > 0 {
-                                theme::PURPLE_BORDER
+                                theme::purple_border()
                             } else {
-                                theme::BORDER
+                                theme::border()
                             }))
                             .text_size(px(9.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if unread > 0 {
-                                0xc9bdff
+                                theme::purple_text()
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }))
                             .child(format!("{unread} unread")),
                     ),
@@ -325,7 +325,7 @@ impl Shell {
             .py_2()
             .flex_none()
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(
                 div()
                     .id("notif-filter-all")
@@ -336,20 +336,20 @@ impl Shell {
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .bg(rgb(if all_selected {
-                        theme::PURPLE_SOFT
+                        theme::purple_soft()
                     } else {
-                        theme::BG_CARD
+                        theme::bg_card()
                     }))
                     .border_1()
                     .border_color(rgb(if all_selected {
-                        theme::PURPLE_BORDER
+                        theme::purple_border()
                     } else {
-                        theme::BORDER
+                        theme::border()
                     }))
                     .text_color(rgb(if all_selected {
-                        0xc9bdff
+                        theme::purple_text()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     }))
                     .child(format!("All {total}"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -374,22 +374,22 @@ impl Shell {
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .bg(rgb(if selected {
-                        theme::PURPLE_SOFT
+                        theme::purple_soft()
                     } else {
-                        theme::BG_CARD
+                        theme::bg_card()
                     }))
                     .border_1()
                     .border_color(rgb(if selected {
-                        theme::PURPLE_BORDER
+                        theme::purple_border()
                     } else {
-                        theme::BORDER
+                        theme::border()
                     }))
                     .text_color(rgb(if selected {
-                        0xc9bdff
+                        theme::purple_text()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     }))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child(label)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if this.notification_filter == Some(cat) {
@@ -422,14 +422,14 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("🔔"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(if total == 0 {
                                 "No active notifications"
                             } else {
@@ -439,7 +439,7 @@ impl Shell {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child("Errors, workflow results, approvals and IDE problems appear here."),
                     ),
             );
@@ -457,9 +457,9 @@ impl Shell {
                 .h(px(600.))
                 .flex()
                 .flex_col()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(theme::bg_panel()))
                 .border_1()
-                .border_color(rgb(theme::BORDER_STRONG))
+                .border_color(rgb(theme::border_strong()))
                 .rounded_md()
                 .overflow_hidden()
                 .font_family(ui_font())
@@ -504,7 +504,7 @@ impl Shell {
                 div()
                     .text_size(px(9.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(format!(
                         "{} · {}",
                         notif.category.glyph(),
@@ -514,14 +514,14 @@ impl Shell {
             .child(
                 div()
                     .text_size(px(9.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(notif.age_label(now)),
             );
         if !notif.source.trim().is_empty() {
             badges = badges.child(
                 div()
                     .text_size(px(9.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!("· {}", truncate(&notif.source, 18))),
             );
         }
@@ -530,7 +530,7 @@ impl Shell {
                 div()
                     .text_size(px(9.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(format!("×{}", notif.occurrences)),
             );
         }
@@ -539,10 +539,10 @@ impl Shell {
                 div()
                     .px(px(4.))
                     .rounded_sm()
-                    .bg(rgb(theme::PURPLE_SOFT))
+                    .bg(rgb(theme::purple_soft()))
                     .text_size(px(8.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xc9bdff))
+                    .text_color(rgb(theme::purple_text()))
                     .child("NEW"),
             );
         }
@@ -561,8 +561,8 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .hover(|style| style.text_color(rgb(theme::RED)).bg(rgb(theme::RED_SOFT)))
+                    .text_color(rgb(theme::text_dim()))
+                    .hover(|style| style.text_color(rgb(theme::red())).bg(rgb(theme::red_soft())))
                     .child("×")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.model.notifications.dismiss(&dismiss_id);
@@ -583,9 +583,9 @@ impl Shell {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(if unread {
-                        theme::TEXT
+                        theme::text()
                     } else {
-                        theme::TEXT_SOFT
+                        theme::text_soft()
                     }))
                     .child(truncate(&notif.title, 60)),
             );
@@ -594,7 +594,7 @@ impl Shell {
                 div()
                     .text_size(px(11.))
                     .line_height(px(16.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .line_clamp(4)
                     .child(notif.body.clone()),
             );
@@ -603,7 +603,7 @@ impl Shell {
             main = main.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::BLUE))
+                    .text_color(rgb(theme::blue()))
                     .child(truncate(link, 60)),
             );
         }
@@ -614,13 +614,13 @@ impl Shell {
             .p_2()
             .rounded_md()
             .bg(rgb(if notif.read {
-                theme::BG_PANEL
+                theme::bg_panel()
             } else {
-                theme::BG_CARD
+                theme::bg_card()
             }))
             .border_1()
             .border_color(rgb(if notif.read {
-                theme::BORDER_SOFT
+                theme::border_soft()
             } else {
                 fg
             }))
@@ -650,26 +650,26 @@ impl Shell {
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .bg(rgb(if is_dismiss {
-                            theme::BG_CARD
+                            theme::bg_card()
                         } else {
-                            theme::PURPLE_SOFT
+                            theme::purple_soft()
                         }))
                         .border_1()
                         .border_color(rgb(if is_dismiss {
-                            theme::BORDER
+                            theme::border()
                         } else {
-                            theme::PURPLE_BORDER
+                            theme::purple_border()
                         }))
                         .text_color(rgb(if is_dismiss {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         } else {
-                            0xc9bdff
+                            theme::purple_text()
                         }))
                         .hover(move |style| {
                             style.bg(rgb(if is_dismiss {
-                                theme::BG_CARD_HOVER
+                                theme::bg_card_hover()
                             } else {
-                                0x30285e
+                                theme::purple_hover()
                             }))
                         })
                         .child(truncate(&action.label, 28))

@@ -8,7 +8,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.5.1"
+version = "1.6.0"
 edition = "2024"
 license = "LGPL-3.0-only"
 rust-version = "1.100"
@@ -45,6 +45,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
 futures = "0.3"
 similar = "3"
+regex = "1"
 toml = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 refinery = { version = "0.10", features = ["rusqlite"] }

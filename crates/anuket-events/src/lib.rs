@@ -184,6 +184,24 @@ pub enum EventKind {
         #[serde(default)]
         branch: Option<String>,
     },
+    /// A workspace checkpoint (pre-run / pre-edit / manual snapshot) was
+    /// captured so edits can be reviewed or rolled back later.
+    CheckpointCreated {
+        checkpoint_id: String,
+        label: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        files: usize,
+    },
+    /// The workspace was restored to a previously captured checkpoint.
+    CheckpointRestored {
+        checkpoint_id: String,
+        #[serde(default)]
+        label: String,
+        restored: usize,
+        removed: usize,
+    },
 }
 
 impl EventKind {
@@ -214,6 +232,8 @@ impl EventKind {
             EventKind::AgentFailed { .. } => "AgentFailed",
             EventKind::DiagnosticsUpdated { .. } => "DiagnosticsUpdated",
             EventKind::BuildCompleted { .. } => "BuildCompleted",
+            EventKind::CheckpointCreated { .. } => "CheckpointCreated",
+            EventKind::CheckpointRestored { .. } => "CheckpointRestored",
         }
     }
 }

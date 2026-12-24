@@ -24,14 +24,15 @@ use anuket_models::{
     SubscriptionKind, SubscriptionMode, ToolSchemaFormat, WireProtocol,
 };
 use anuket_storage::{
-    CompactionRow, RunReviewRow, SessionRow, Storage, TaskRow, ToolExecutionRow, UsageSummary,
-    WorkspaceChangeRow,
+    CompactionRow, PendingApprovalRow, RunReviewRow, SessionRow, Storage, TaskRow, ToolExecutionRow,
+    UsageSummary, WorkspaceChangeRow,
 };
+use anuket_tools::{ToolCall, preview_tool_call};
 use anuket_ui::{
-    ActivityItem, AgentSummary, CapabilityBadges, ChangedFile, ChecklistItem, GuardrailNotice,
-    MessageView, OpenDocument, PendingApprovalView, ProviderOption, ReasoningTurn, ReviewFile,
-    RunReviewView, SubscriptionOption, TaskSummary, ToolRun, UiModel, UsageView,
-    activity_from_event, intelligence::scan_project, minimized,
+    ActivityItem, AgentSummary, CapabilityBadges, ChangedFile, CheckpointView, ChecklistItem,
+    GuardrailNotice, MessageView, OpenDocument, PendingApprovalView, ProviderOption,
+    ReasoningTurn, ReviewFile, RunReviewView, SubscriptionOption, TaskSummary, TimelineEntry,
+    ToolRun, Tone, UiModel, UsageView, activity_from_event, intelligence::scan_project, minimized,
 };
 use uuid::Uuid;
 
@@ -92,11 +93,10 @@ pub fn build_ui_model(
 
     model.activity_feed = view.events.clone();
     model.activity_items = view.events.iter().map(activity_from_event).collect();
-    model.pending_approval = view.pending_approval.as_ref().map(|pending| PendingApprovalView {
-        tool: pending.tool.clone(),
-        reason: pending.reason.clone(),
-        call_preview: truncate(&pending.arguments, 140),
-    });
+    model.pending_approval = view
+        .pending_approval
+        .as_ref()
+        .map(|pending| build_pending_approval(core, pending));
 
     // ---- persisted tasks + per-task sessions ----
     let sessions = core.storage.list_sessions().unwrap_or_default();
@@ -291,6 +291,8 @@ pub fn build_ui_model(
     model.run_review = current.run_review.clone();
     model.combined_diff = current.combined_diff.clone();
     model.transcript = current.transcript.clone();
+    model.timeline = current.timeline.clone();
+    model.checkpoints = build_checkpoints(&root);
     model.byok_providers = provider_options(provider_label);
     model.subscriptions = subscription_options(&core.storage, provider_label);
     model.tasks = tasks;
@@ -299,6 +301,100 @@ pub fn build_ui_model(
     wire_ide_state(&root, &mut model, view, provider_label, model_label);
 
     model
+}
+
+/// Project the pending approval into the shell view, simulating the tool call
+/// against the live workspace so the user sees the exact diff before approving.
+fn build_pending_approval(core: &AppCore, pending: &PendingApprovalRow) -> PendingApprovalView {
+    let mut view = PendingApprovalView {
+        tool: pending.tool.clone(),
+        reason: pending.reason.clone(),
+        call_preview: truncate(&pending.arguments, 140),
+        call_id: pending.call_id.to_string(),
+        arguments: String::new(),
+        target_files: Vec::new(),
+        proposed_diff: String::new(),
+        additions: 0,
+        deletions: 0,
+        preview_note: None,
+    };
+    let call = match serde_json::from_str::<ToolCall>(&pending.arguments) {
+        Ok(call) => call,
+        Err(error) => {
+            view.arguments = pending.arguments.clone();
+            view.preview_note = Some(format!("could not parse pending tool arguments: {error}"));
+            return view;
+        }
+    };
+    view.arguments =
+        serde_json::to_string_pretty(&call.to_arguments()).unwrap_or_else(|_| pending.arguments.clone());
+    view.target_files = call_target_files(&call);
+    let Some(tools) = core.tools.as_ref() else {
+        view.preview_note = Some("workspace tools are unavailable".to_string());
+        return view;
+    };
+    match preview_tool_call(&tools.workspace, &tools.editor, &call) {
+        Ok(Some(proposal)) => {
+            view.target_files = vec![proposal.path.clone()];
+            view.proposed_diff = proposal.diff;
+            view.additions = proposal.additions;
+            view.deletions = proposal.deletions;
+            view.preview_note = proposal.note;
+        }
+        Ok(None) => {
+            view.preview_note = Some(non_write_note(&call));
+        }
+        Err(error) => {
+            view.preview_note = Some(format!("preview unavailable: {error}"));
+        }
+    }
+    view
+}
+
+/// Files or command targets a pending call points at (used when no diff can
+/// be simulated).
+fn call_target_files(call: &ToolCall) -> Vec<String> {
+    match call {
+        ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => vec![path.clone()],
+        ToolCall::RunCommand { program, args } => {
+            if args.is_empty() {
+                vec![program.clone()]
+            } else {
+                vec![format!("{program} {}", args.join(" "))]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn non_write_note(call: &ToolCall) -> String {
+    match call {
+        ToolCall::RunCommand { program, args } => {
+            if args.is_empty() {
+                format!("will run `{program}` in the workspace root")
+            } else {
+                format!("will run `{program} {}` in the workspace root", args.join(" "))
+            }
+        }
+        other => format!("{} does not modify files — no diff to preview", other.name()),
+    }
+}
+
+/// Captured checkpoints for the open project, newest first.
+fn build_checkpoints(root: &Path) -> Vec<CheckpointView> {
+    anuket_tools::CheckpointStore::new(root)
+        .list()
+        .into_iter()
+        .map(|meta| CheckpointView {
+            id: meta.id,
+            label: meta.label,
+            kind: meta.kind,
+            created_at: clock(meta.created_at_ms),
+            time_ms: meta.created_at_ms,
+            files: meta.files.len(),
+            truncated: meta.truncated,
+        })
+        .collect()
 }
 
 /// Flatten a model-layer capability manifest into render-ready UI badges.
@@ -487,6 +583,7 @@ fn build_task_summary(
     let compactions = build_compactions(&extras.compactions, &events);
     let run_review = extras.run_review.as_ref().map(run_review_view);
     let transcript = build_transcript(&messages);
+    let timeline = build_timeline(&events, &tool_runs);
 
     TaskSummary {
         title,
@@ -510,6 +607,7 @@ fn build_task_summary(
         run_review,
         combined_diff: extras.combined_diff,
         transcript,
+        timeline,
     }
 }
 
@@ -655,6 +753,309 @@ fn clock(ts_ms: i64) -> String {
     let total_secs = ts_ms.div_euclid(1000);
     let secs = total_secs.rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+fn timeline_entry(
+    event: &Event,
+    title: String,
+    detail: String,
+    tone: Tone,
+    call_id: Option<String>,
+) -> TimelineEntry {
+    TimelineEntry {
+        time: clock(event.ts_ms),
+        ts_ms: event.ts_ms,
+        kind: event.kind.type_name().to_string(),
+        title,
+        detail,
+        tone,
+        call_id,
+        duration_ms: None,
+    }
+}
+
+/// `+A -D` badge for a tool call that produced a diff.
+fn run_diff_badge(tool_runs: &[ToolRun], call_id: &Uuid) -> Option<String> {
+    let id = call_id.to_string();
+    let run = tool_runs.iter().find(|run| run.call_id == id)?;
+    let diff = run.diff.as_deref()?;
+    if diff.trim().is_empty() {
+        return None;
+    }
+    let (additions, deletions) = diff_stats(diff);
+    Some(format!("+{additions} -{deletions}"))
+}
+
+/// Chronological execution trace built from persisted events. Tool requests are
+/// paired with their completions to attach outcome and duration; low-signal
+/// bookkeeping events (usage, diagnostics, builds) are omitted.
+fn build_timeline(events: &[Event], tool_runs: &[ToolRun]) -> Vec<TimelineEntry> {
+    let mut entries: Vec<TimelineEntry> = Vec::new();
+    // call_id -> (index in `entries`, request timestamp)
+    let mut tool_entries: HashMap<Uuid, (usize, i64)> = HashMap::new();
+    for event in events {
+        match &event.kind {
+            EventKind::TaskCreated { title, .. } => entries.push(timeline_entry(
+                event,
+                "Task created".to_string(),
+                title.clone(),
+                Tone::Info,
+                None,
+            )),
+            EventKind::AgentStarted { .. } => entries.push(timeline_entry(
+                event,
+                "Agent started".to_string(),
+                "run started".to_string(),
+                Tone::Accent,
+                None,
+            )),
+            EventKind::UserMessageAdded { text, .. } => entries.push(timeline_entry(
+                event,
+                "Prompt sent".to_string(),
+                minimized(text, 140),
+                Tone::Info,
+                None,
+            )),
+            EventKind::ModelResponded {
+                model,
+                text,
+                tool_calls,
+                ..
+            } => {
+                let detail = if *tool_calls > 0 {
+                    format!("{model} · requested {tool_calls} tool call(s)")
+                } else if text.trim().is_empty() {
+                    model.clone()
+                } else {
+                    format!("{model} · {}", minimized(text, 140))
+                };
+                entries.push(timeline_entry(
+                    event,
+                    "Model responded".to_string(),
+                    detail,
+                    Tone::Success,
+                    None,
+                ));
+            }
+            EventKind::ModelReasoning { model, text, .. } => entries.push(timeline_entry(
+                event,
+                "Reasoning".to_string(),
+                format!("{model} · {} chars", text.chars().count()),
+                Tone::Neutral,
+                None,
+            )),
+            EventKind::ToolCallRequested {
+                call_id,
+                tool,
+                summary,
+                ..
+            } => {
+                tool_entries.insert(*call_id, (entries.len(), event.ts_ms));
+                entries.push(timeline_entry(
+                    event,
+                    format!("Tool · {tool}"),
+                    summary.clone(),
+                    Tone::Accent,
+                    Some(call_id.to_string()),
+                ));
+            }
+            EventKind::ApprovalRequired {
+                tool,
+                reason,
+                call_id,
+                ..
+            } => entries.push(timeline_entry(
+                event,
+                format!("Approval required · {tool}"),
+                reason.clone(),
+                Tone::Warning,
+                Some(call_id.to_string()),
+            )),
+            EventKind::ApprovalGranted { call_id } => {
+                let id = call_id.to_string();
+                if let Some(entry) = entries
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| entry.call_id.as_deref() == Some(id.as_str()))
+                {
+                    entry.detail = format!("approved · {}", entry.detail);
+                }
+                entries.push(timeline_entry(
+                    event,
+                    "Approval granted".to_string(),
+                    String::new(),
+                    Tone::Success,
+                    Some(id),
+                ));
+            }
+            EventKind::ApprovalDenied { call_id } => entries.push(timeline_entry(
+                event,
+                "Approval denied".to_string(),
+                String::new(),
+                Tone::Danger,
+                Some(call_id.to_string()),
+            )),
+            EventKind::ToolCallCompleted { call_id, ok } => {
+                if let Some(&(index, requested_at)) = tool_entries.get(call_id) {
+                    if let Some(entry) = entries.get_mut(index) {
+                        entry.tone = if *ok { Tone::Success } else { Tone::Danger };
+                        entry.duration_ms = Some((event.ts_ms - requested_at).max(0));
+                        if *ok {
+                            if let Some(badge) = run_diff_badge(tool_runs, call_id) {
+                                if !entry.detail.is_empty() {
+                                    entry.detail.push_str(" · ");
+                                }
+                                entry.detail.push_str(&badge);
+                            }
+                        } else if !entry.detail.starts_with("failed") {
+                            entry.detail = if entry.detail.is_empty() {
+                                "failed".to_string()
+                            } else {
+                                format!("failed · {}", entry.detail)
+                            };
+                        }
+                    }
+                } else {
+                    entries.push(timeline_entry(
+                        event,
+                        "Tool completed".to_string(),
+                        if *ok { "ok" } else { "failed" }.to_string(),
+                        if *ok { Tone::Success } else { Tone::Danger },
+                        Some(call_id.to_string()),
+                    ));
+                }
+            }
+            EventKind::FileChanged { path, diff } => {
+                let detail = match diff {
+                    Some(diff) if !diff.trim().is_empty() => {
+                        let (additions, deletions) = diff_stats(diff);
+                        format!("+{additions} -{deletions} · {} diff lines", diff.lines().count())
+                    }
+                    _ => "no diff captured".to_string(),
+                };
+                entries.push(timeline_entry(
+                    event,
+                    format!("File changed · {path}"),
+                    detail,
+                    Tone::Warning,
+                    None,
+                ));
+            }
+            EventKind::HistoryCompacted {
+                messages_before,
+                messages_after,
+                summary_chars,
+                ..
+            } => entries.push(timeline_entry(
+                event,
+                "History compacted".to_string(),
+                format!("{messages_before} -> {messages_after} messages (summary {summary_chars} chars)"),
+                Tone::Info,
+                None,
+            )),
+            EventKind::GuardrailTriggered {
+                level,
+                kind,
+                message,
+                ..
+            } => {
+                let tone = if level.eq_ignore_ascii_case("limit") {
+                    Tone::Danger
+                } else {
+                    Tone::Warning
+                };
+                entries.push(timeline_entry(
+                    event,
+                    format!("Guardrail {level} · {kind}"),
+                    message.clone(),
+                    tone,
+                    None,
+                ));
+            }
+            EventKind::AgentStopped { reason, .. } => entries.push(timeline_entry(
+                event,
+                "Agent stopped by guardrail".to_string(),
+                reason.clone(),
+                Tone::Danger,
+                None,
+            )),
+            EventKind::AgentCancelled { .. } => entries.push(timeline_entry(
+                event,
+                "Run cancelled".to_string(),
+                "cancelled by user".to_string(),
+                Tone::Warning,
+                None,
+            )),
+            EventKind::ReviewCompleted {
+                passed, summary, ..
+            } => entries.push(timeline_entry(
+                event,
+                if *passed {
+                    "Review passed".to_string()
+                } else {
+                    "Changes requested".to_string()
+                },
+                if summary.trim().is_empty() {
+                    String::new()
+                } else {
+                    minimized(summary, 140)
+                },
+                if *passed { Tone::Success } else { Tone::Warning },
+                None,
+            )),
+            EventKind::TaskIntegrated { .. } => entries.push(timeline_entry(
+                event,
+                "Task integrated".to_string(),
+                String::new(),
+                Tone::Success,
+                None,
+            )),
+            EventKind::AgentTaskCompleted { .. } => entries.push(timeline_entry(
+                event,
+                "Task completed".to_string(),
+                String::new(),
+                Tone::Success,
+                None,
+            )),
+            EventKind::AgentFailed { error, .. } => entries.push(timeline_entry(
+                event,
+                "Agent failed".to_string(),
+                error.clone(),
+                Tone::Danger,
+                None,
+            )),
+            EventKind::CheckpointCreated {
+                label,
+                kind,
+                files,
+                ..
+            } => entries.push(timeline_entry(
+                event,
+                format!("Checkpoint saved · {kind}"),
+                format!("{label} · {files} file(s)"),
+                Tone::Info,
+                None,
+            )),
+            EventKind::CheckpointRestored {
+                label,
+                restored,
+                removed,
+                ..
+            } => entries.push(timeline_entry(
+                event,
+                "Checkpoint restored".to_string(),
+                format!("{label} · {restored} restored, {removed} removed"),
+                Tone::Warning,
+                None,
+            )),
+            EventKind::ProjectOpened { .. }
+            | EventKind::WorkspaceCreated { .. }
+            | EventKind::UsageRecorded { .. }
+            | EventKind::DiagnosticsUpdated { .. }
+            | EventKind::BuildCompleted { .. } => {}
+        }
+    }
+    entries
 }
 
 fn build_agents(model: &UiModel) -> Vec<AgentSummary> {

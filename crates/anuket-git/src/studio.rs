@@ -268,6 +268,29 @@ impl CommitInfo {
     pub fn is_merge(&self) -> bool {
         self.parents.len() > 1
     }
+
+    /// Case-insensitive free-text match against subject, body, author, email,
+    /// hashes and refs. An empty query matches every commit.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        [
+            self.subject.as_str(),
+            self.body.as_str(),
+            self.author.as_str(),
+            self.email.as_str(),
+            self.sha.as_str(),
+            self.short_sha.as_str(),
+        ]
+        .iter()
+        .any(|field| field.to_lowercase().contains(&needle))
+            || self
+                .refs
+                .iter()
+                .any(|entry| entry.to_lowercase().contains(&needle))
+    }
 }
 
 const LOG_FORMAT: &str = "%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1f%b%x1e";
@@ -377,6 +400,79 @@ pub fn compute_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
         });
     }
     rows
+}
+
+impl GraphRow {
+    /// Lane index of a parent edge, if this row records one for `parent`.
+    pub fn parent_lane(&self, parent: &str) -> Option<usize> {
+        self.edges
+            .iter()
+            .find(|edge| edge.parent == parent)
+            .map(|edge| edge.to_lane)
+    }
+}
+
+/// Number of lanes a computed graph touches (0 when the history is empty).
+pub fn graph_lane_count(rows: &[GraphRow]) -> usize {
+    rows.iter().fold(0usize, |max, row| {
+        let edges = row
+            .edges
+            .iter()
+            .map(|edge| edge.from_lane.max(edge.to_lane) + 1)
+            .max()
+            .unwrap_or(0);
+        max.max(row.lane + 1).max(row.lanes.len()).max(edges)
+    })
+}
+
+/// Parent SHAs still expected on open lanes below the last rendered row.
+/// Non-empty means the history window ends before every lane reached a root,
+/// so older commits exist beyond the requested limit.
+pub fn graph_open_lanes(rows: &[GraphRow]) -> Vec<String> {
+    let Some(last) = rows.last() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for slot in &last.lanes {
+        if let Some(sha) = slot {
+            if !out.iter().any(|existing| existing == sha) {
+                out.push(sha.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Whether the graph continues below the last row (open parent lanes).
+pub fn graph_is_truncated(rows: &[GraphRow]) -> bool {
+    rows.last()
+        .map(|row| row.lanes.iter().any(Option::is_some))
+        .unwrap_or(false)
+}
+
+/// Count merge commits in a history slice.
+pub fn merge_count(commits: &[CommitInfo]) -> usize {
+    commits.iter().filter(|commit| commit.is_merge()).count()
+}
+
+/// Filter a newest-first history slice by free-text query and/or merges-only.
+pub fn filter_commits(commits: &[CommitInfo], query: &str, merges_only: bool) -> Vec<CommitInfo> {
+    commits
+        .iter()
+        .filter(|commit| (!merges_only || commit.is_merge()) && commit.matches_query(query))
+        .cloned()
+        .collect()
+}
+
+/// Filter a history slice and recompute graph lanes over the visible subset.
+pub fn filter_graph(
+    commits: &[CommitInfo],
+    query: &str,
+    merges_only: bool,
+) -> (Vec<CommitInfo>, Vec<GraphRow>) {
+    let filtered = filter_commits(commits, query, merges_only);
+    let rows = compute_graph(&filtered);
+    (filtered, rows)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -672,6 +768,265 @@ struct JobsEnvelope {
     jobs: Vec<WorkflowRunJob>,
 }
 
+// ------------------------------------------------------------ hunk staging
+
+/// A single unified-diff hunk. `lines` holds the raw hunk body lines
+/// (without trailing `\n`) so callers can render or selectively apply them;
+/// `raw` is the exact text needed to feed the hunk back to `git apply`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub index: usize,
+    pub header: String,
+    pub old_start: u32,
+    pub old_len: u32,
+    pub new_start: u32,
+    pub new_len: u32,
+    pub added: usize,
+    pub removed: usize,
+    pub lines: Vec<String>,
+    pub raw: String,
+}
+
+/// A parsed unified diff for one file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub header: String,
+    pub hunks: Vec<DiffHunk>,
+    pub binary: bool,
+}
+
+fn parse_hunk_range(token: &str) -> Option<(u32, u32)> {
+    let mut parts = token.split(',');
+    let start = parts.next()?.parse().ok()?;
+    let len = match parts.next() {
+        Some(text) => text.parse().ok()?,
+        None => 1,
+    };
+    Some((start, len))
+}
+
+fn parse_hunk_header_line(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let line = line.trim_end_matches('\r');
+    let rest = line.strip_prefix("@@ -")?;
+    let (old, tail) = rest.split_once(" +")?;
+    let new_part = tail.split(" @@").next()?;
+    let (old_start, old_len) = parse_hunk_range(old)?;
+    let (new_start, new_len) = parse_hunk_range(new_part)?;
+    Some((old_start, old_len, new_start, new_len))
+}
+
+/// Parse a single-file unified diff into its header and hunks.
+pub fn parse_file_diff(diff: &str) -> FileDiff {
+    let mut result = FileDiff {
+        binary: diff.contains("GIT binary patch") || diff.contains("Binary files "),
+        ..Default::default()
+    };
+    if diff.trim().is_empty() {
+        return result;
+    }
+    if result.binary {
+        result.header = diff.to_string();
+        return result;
+    }
+    let lines: Vec<&str> = diff.split('\n').collect();
+    let mut idx = 0usize;
+    let mut header_lines: Vec<&str> = Vec::new();
+    while idx < lines.len() && !lines[idx].starts_with("@@") {
+        header_lines.push(lines[idx]);
+        idx += 1;
+    }
+    result.header = header_lines.join("\n");
+    while idx < lines.len() {
+        if !lines[idx].starts_with("@@") {
+            idx += 1;
+            continue;
+        }
+        let header = lines[idx].to_string();
+        let Some((old_start, old_len, new_start, new_len)) = parse_hunk_header_line(&header) else {
+            idx += 1;
+            continue;
+        };
+        idx += 1;
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut hunk_lines: Vec<String> = Vec::new();
+        while idx < lines.len() {
+            let line = lines[idx];
+            if line.starts_with("@@") || line.starts_with("diff --git ") {
+                break;
+            }
+            if line.starts_with('+') && !line.starts_with("+++") {
+                added += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                removed += 1;
+            }
+            hunk_lines.push(line.to_string());
+            idx += 1;
+        }
+        // `split('\n')` produces an empty tail element for a trailing newline;
+        // drop it so the reconstructed raw hunk ends with a single newline.
+        while matches!(hunk_lines.last(), Some(line) if line.is_empty()) {
+            hunk_lines.pop();
+        }
+        let mut raw = String::new();
+        raw.push_str(&header);
+        raw.push('\n');
+        for line in &hunk_lines {
+            raw.push_str(line);
+            raw.push('\n');
+        }
+        result.hunks.push(DiffHunk {
+            index: result.hunks.len(),
+            header: header.trim_end_matches('\r').to_string(),
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+            added,
+            removed,
+            lines: hunk_lines,
+            raw,
+        });
+    }
+    result
+}
+
+/// Build a partial hunk containing only the selected change lines. Unselected
+/// added lines are dropped; unselected removed lines become context so the
+/// remaining selection still applies cleanly against the index.
+fn build_partial_hunk(hunk: &DiffHunk, selected: &[usize]) -> anyhow::Result<String> {
+    use std::collections::HashSet;
+
+    if selected.is_empty() {
+        anyhow::bail!("no lines selected in this hunk");
+    }
+    if hunk.lines.iter().any(|line| line.starts_with('\\')) {
+        anyhow::bail!(
+            "file has no trailing newline; stage the whole hunk instead of individual lines"
+        );
+    }
+    let selected_set: HashSet<usize> = selected.iter().copied().collect();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut old_len = 0u32;
+    let mut new_len = 0u32;
+    let mut kept_changes = 0usize;
+    for (line_idx, line) in hunk.lines.iter().enumerate() {
+        let Some(prefix) = line.chars().next() else {
+            continue;
+        };
+        match prefix {
+            '+' => {
+                if selected_set.contains(&line_idx) {
+                    out_lines.push(line.clone());
+                    new_len += 1;
+                    kept_changes += 1;
+                }
+            }
+            '-' => {
+                if selected_set.contains(&line_idx) {
+                    out_lines.push(line.clone());
+                    old_len += 1;
+                    kept_changes += 1;
+                } else {
+                    let mut context = String::with_capacity(line.len());
+                    context.push(' ');
+                    context.push_str(&line[1..]);
+                    out_lines.push(context);
+                    old_len += 1;
+                    new_len += 1;
+                }
+            }
+            _ => {
+                out_lines.push(line.clone());
+                old_len += 1;
+                new_len += 1;
+            }
+        }
+    }
+    if kept_changes == 0 {
+        anyhow::bail!("no changed lines selected in this hunk");
+    }
+    let mut patch = String::new();
+    patch.push_str(&format!(
+        "@@ -{},{} +{},{} @@\n",
+        hunk.old_start, old_len, hunk.new_start, new_len
+    ));
+    for line in out_lines {
+        patch.push_str(&line);
+        patch.push('\n');
+    }
+    Ok(patch)
+}
+
+// -------------------------------------------------------- conflicts / sync
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictChoice {
+    Ours,
+    Theirs,
+}
+
+fn first_non_empty<'a>(first: &'a str, second: &'a str) -> &'a str {
+    let first = first.trim();
+    if !first.is_empty() {
+        first
+    } else {
+        second.trim()
+    }
+}
+
+// ------------------------------------------------------------ pull requests
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GhAuthor {
+    #[serde(default)]
+    pub login: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullRequestInfo {
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub author: Option<GhAuthor>,
+    #[serde(rename = "headRefName", default)]
+    pub head_ref: String,
+    #[serde(rename = "baseRefName", default)]
+    pub base_ref: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(rename = "isDraft", default)]
+    pub is_draft: bool,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+}
+
+impl PullRequestInfo {
+    pub fn author_login(&self) -> &str {
+        self.author
+            .as_ref()
+            .map(|author| author.login.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn state_label(&self) -> String {
+        if self.is_draft {
+            "draft".to_string()
+        } else if self.state.is_empty() {
+            "open".to_string()
+        } else {
+            self.state.to_lowercase()
+        }
+    }
+}
+
 // ------------------------------------------------------------ GitService API
 
 impl GitService {
@@ -813,6 +1168,62 @@ impl GitService {
             );
         }
         self.head_commit()
+    }
+
+    /// Amend the current HEAD commit. An empty/`None` message keeps the
+    /// existing commit message (`--no-edit`).
+    pub fn amend_commit(&self, message: Option<&str>, stage_all: bool) -> anyhow::Result<CommitInfo> {
+        if stage_all {
+            self.stage_all()?;
+        }
+        let message = message.map(str::trim).filter(|m| !m.is_empty());
+        let mut args = vec!["commit", "--amend"];
+        match message {
+            Some(message) => {
+                args.push("-m");
+                args.push(message);
+            }
+            None => args.push("--no-edit"),
+        }
+        let (ok, _stdout, stderr) = self.git_output(&args)?;
+        if !ok {
+            let detail = stderr.trim();
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    "git commit --amend failed".to_string()
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        self.head_commit()
+    }
+
+    /// Squash the last `count` commits into a single commit via a soft reset.
+    pub fn squash_last(&self, count: usize, message: Option<&str>) -> anyhow::Result<CommitInfo> {
+        if count < 2 {
+            anyhow::bail!("squash needs at least 2 commits");
+        }
+        let (ok, count_text, _) = self.git_output(&["rev-list", "--count", "HEAD"])?;
+        let total: usize = count_text.trim().parse().unwrap_or(0);
+        if !ok || total < count + 1 {
+            anyhow::bail!(
+                "need at least {} commits to squash the last {count}",
+                count + 1
+            );
+        }
+        let target = format!("HEAD~{count}");
+        let combined = match message.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(message) => message.to_string(),
+            None => {
+                let scope = format!("-{count}");
+                let out = self.git(&["log", &scope, "--format=%s"])?;
+                out.lines().rev().collect::<Vec<_>>().join("; ")
+            }
+        };
+        self.git(&["reset", "--soft", &target])?;
+        self.commit(&combined, false)
     }
 
     pub fn head_commit(&self) -> anyhow::Result<CommitInfo> {
@@ -980,6 +1391,178 @@ impl GitService {
         Ok(out.trim().to_string())
     }
 
+    /// Rebase the current branch onto `onto`. Conflicts leave the repository in
+    /// rebasing state and are surfaced as an error so the UI can offer
+    /// continue/abort controls.
+    pub fn rebase_branch(&self, onto: &str) -> anyhow::Result<String> {
+        let onto = onto.trim();
+        if onto.is_empty() {
+            anyhow::bail!("rebase target is empty");
+        }
+        let envs = [("GIT_EDITOR", ":"), ("GIT_SEQUENCE_EDITOR", ":")];
+        let (ok, stdout, stderr) = self.git_env_output(&["rebase", onto], &envs)?;
+        if !ok {
+            let detail = first_non_empty(&stderr, &stdout);
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    format!("git rebase {onto} failed")
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        let out = format!("{}\n{}", stdout.trim(), stderr.trim());
+        Ok(if out.trim().is_empty() {
+            format!("Rebased onto {onto}")
+        } else {
+            out.trim().to_string()
+        })
+    }
+
+    /// Abort whichever merge/rebase/cherry-pick/revert is in progress.
+    pub fn abort_operation(&self) -> anyhow::Result<()> {
+        let Some(operation) = self.in_progress_operation() else {
+            anyhow::bail!("no merge, rebase, cherry-pick or revert is in progress");
+        };
+        match operation.as_str() {
+            "MERGING" => {
+                self.git(&["merge", "--abort"])?;
+            }
+            "REBASING" => {
+                self.git(&["rebase", "--abort"])?;
+            }
+            "CHERRY-PICKING" => {
+                self.git(&["cherry-pick", "--abort"])?;
+            }
+            "REVERTING" => {
+                self.git(&["revert", "--abort"])?;
+            }
+            other => anyhow::bail!("cannot abort an in-progress {other} operation"),
+        }
+        Ok(())
+    }
+
+    /// Continue the in-progress operation after conflicts have been resolved.
+    pub fn continue_operation(&self) -> anyhow::Result<String> {
+        let Some(operation) = self.in_progress_operation() else {
+            anyhow::bail!("no merge, rebase, cherry-pick or revert is in progress");
+        };
+        let envs = [("GIT_EDITOR", ":"), ("GIT_SEQUENCE_EDITOR", ":")];
+        let args: &[&str] = match operation.as_str() {
+            "MERGING" => &["commit", "--no-edit"],
+            "REBASING" => &["rebase", "--continue"],
+            "CHERRY-PICKING" => &["cherry-pick", "--continue"],
+            "REVERTING" => &["revert", "--continue"],
+            other => anyhow::bail!("cannot continue an in-progress {other} operation"),
+        };
+        let (ok, stdout, stderr) = self.git_env_output(args, &envs)?;
+        if !ok {
+            let detail = first_non_empty(&stderr, &stdout);
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    format!("could not continue {operation}")
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        let out = format!("{}\n{}", stdout.trim(), stderr.trim());
+        Ok(if out.trim().is_empty() {
+            format!("continued {operation}")
+        } else {
+            out.trim().to_string()
+        })
+    }
+
+    /// Resolve a conflicted file by taking the current branch (`Ours`) or the
+    /// incoming side (`Theirs`) and staging the result.
+    pub fn resolve_conflict(&self, path: &str, choice: ConflictChoice) -> anyhow::Result<()> {
+        let status = self.status()?;
+        if !status
+            .entries
+            .iter()
+            .any(|entry| entry.path == path && entry.conflicted)
+        {
+            anyhow::bail!("`{path}` is not a conflicted file");
+        }
+        let flag = match choice {
+            ConflictChoice::Ours => "--ours",
+            ConflictChoice::Theirs => "--theirs",
+        };
+        let (ok, _stdout, stderr) = self.git_output(&["checkout", flag, "--", path])?;
+        if !ok {
+            // A modify/delete conflict has no content on one side; removing the
+            // path resolves in favour of the side that deleted it.
+            let (removed, _out, rm_stderr) = self.git_output(&["rm", "-f", "--", path])?;
+            if !removed {
+                let detail = first_non_empty(&stderr, &rm_stderr);
+                anyhow::bail!(
+                    "{}",
+                    if detail.is_empty() {
+                        "conflict resolution failed".to_string()
+                    } else {
+                        detail.to_string()
+                    }
+                );
+            }
+            return Ok(());
+        }
+        self.git(&["add", "--", path])?;
+        Ok(())
+    }
+
+    /// Mark a conflicted file as resolved without changing its contents.
+    pub fn mark_resolved(&self, path: &str) -> anyhow::Result<()> {
+        self.git(&["add", "--", path])?;
+        Ok(())
+    }
+
+    pub fn cherry_pick(&self, rev: &str) -> anyhow::Result<String> {
+        let rev = rev.trim();
+        if rev.is_empty() {
+            anyhow::bail!("no commit specified");
+        }
+        let envs = [("GIT_EDITOR", ":")];
+        let (ok, stdout, stderr) = self.git_env_output(&["cherry-pick", rev], &envs)?;
+        if !ok {
+            let detail = first_non_empty(&stderr, &stdout);
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    format!("git cherry-pick {rev} failed")
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        let out = format!("{}\n{}", stdout.trim(), stderr.trim());
+        Ok(out.trim().to_string())
+    }
+
+    pub fn revert_commit(&self, rev: &str) -> anyhow::Result<String> {
+        let rev = rev.trim();
+        if rev.is_empty() {
+            anyhow::bail!("no commit specified");
+        }
+        let envs = [("GIT_EDITOR", ":")];
+        let (ok, stdout, stderr) = self.git_env_output(&["revert", "--no-edit", rev], &envs)?;
+        if !ok {
+            let detail = first_non_empty(&stderr, &stdout);
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    format!("git revert {rev} failed")
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        let out = format!("{}\n{}", stdout.trim(), stderr.trim());
+        Ok(out.trim().to_string())
+    }
+
     pub fn tags(&self) -> anyhow::Result<Vec<TagInfo>> {
         let text = self.git(&[
             "for-each-ref",
@@ -1074,6 +1657,199 @@ impl GitService {
         Ok(())
     }
 
+    /// Unified diff of a stash entry (including untracked files when supported).
+    pub fn stash_diff(&self, index: usize) -> anyhow::Result<String> {
+        let stash = format!("stash@{{{index}}}");
+        let (ok, stdout, stderr) = self.git_output(&[
+            "stash",
+            "show",
+            "-p",
+            "--include-untracked",
+            &stash,
+        ])?;
+        if ok {
+            return Ok(stdout);
+        }
+        let (ok2, stdout2, stderr2) = self.git_output(&["stash", "show", "-p", &stash])?;
+        if !ok2 {
+            let detail = first_non_empty(&stderr2, &stderr);
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    format!("could not read {stash}")
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        Ok(stdout2)
+    }
+
+    // ----------------------------------------------------------- hunk staging
+
+    fn ensure_unified_diff(&self, path: &str, diff: &str) -> anyhow::Result<FileDiff> {
+        let parsed = parse_file_diff(diff);
+        if parsed.binary {
+            anyhow::bail!("`{path}` is binary and cannot be partially staged");
+        }
+        if parsed.hunks.is_empty() {
+            anyhow::bail!("`{path}` has no textual changes");
+        }
+        Ok(parsed)
+    }
+
+    fn apply_index_patch(&self, patch: &str, reverse: bool, action: &str) -> anyhow::Result<()> {
+        let mut args = vec!["apply", "--cached", "--recount", "--whitespace=nowarn"];
+        if reverse {
+            args.push("--reverse");
+        }
+        args.push("-");
+        let (ok, _stdout, stderr) = self.git_with_input(&args, patch)?;
+        if !ok {
+            let detail = stderr.trim();
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    format!("git apply failed while trying to {action}")
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        Ok(())
+    }
+
+    fn patch_for_hunks(diff: &FileDiff, hunks: &[String]) -> String {
+        let mut patch = String::new();
+        let header = diff.header.trim_end_matches('\n');
+        if !header.is_empty() {
+            patch.push_str(header);
+            patch.push('\n');
+        }
+        for hunk in hunks {
+            patch.push_str(hunk);
+            if !hunk.ends_with('\n') {
+                patch.push('\n');
+            }
+        }
+        patch
+    }
+
+    /// Stage a single working-tree hunk into the index.
+    pub fn stage_hunk(&self, path: &str, hunk_index: usize) -> anyhow::Result<()> {
+        let diff = self.diff_for(path, false)?;
+        let parsed = self.ensure_unified_diff(path, &diff)?;
+        let hunk = parsed
+            .hunks
+            .get(hunk_index)
+            .ok_or_else(|| anyhow::anyhow!("hunk {hunk_index} does not exist for `{path}`"))?;
+        let patch = Self::patch_for_hunks(&parsed, std::slice::from_ref(&hunk.raw));
+        self.apply_index_patch(&patch, false, "stage hunk")
+    }
+
+    /// Unstage a single staged hunk back into the working tree.
+    pub fn unstage_hunk(&self, path: &str, hunk_index: usize) -> anyhow::Result<()> {
+        let diff = self.diff_for(path, true)?;
+        let parsed = self.ensure_unified_diff(path, &diff)?;
+        let hunk = parsed
+            .hunks
+            .get(hunk_index)
+            .ok_or_else(|| anyhow::anyhow!("hunk {hunk_index} does not exist for `{path}`"))?;
+        let patch = Self::patch_for_hunks(&parsed, std::slice::from_ref(&hunk.raw));
+        self.apply_index_patch(&patch, true, "unstage hunk")
+    }
+
+    /// Stage only the selected change lines of a working-tree hunk.
+    pub fn stage_lines(
+        &self,
+        path: &str,
+        hunk_index: usize,
+        line_indices: &[usize],
+    ) -> anyhow::Result<()> {
+        let diff = self.diff_for(path, false)?;
+        let parsed = self.ensure_unified_diff(path, &diff)?;
+        let hunk = parsed
+            .hunks
+            .get(hunk_index)
+            .ok_or_else(|| anyhow::anyhow!("hunk {hunk_index} does not exist for `{path}`"))?;
+        let partial = build_partial_hunk(hunk, line_indices)?;
+        let patch = Self::patch_for_hunks(&parsed, &[partial]);
+        self.apply_index_patch(&patch, false, "stage selected lines")
+    }
+
+    /// Unstage only the selected change lines of a staged hunk.
+    pub fn unstage_lines(
+        &self,
+        path: &str,
+        hunk_index: usize,
+        line_indices: &[usize],
+    ) -> anyhow::Result<()> {
+        let diff = self.diff_for(path, true)?;
+        let parsed = self.ensure_unified_diff(path, &diff)?;
+        let hunk = parsed
+            .hunks
+            .get(hunk_index)
+            .ok_or_else(|| anyhow::anyhow!("hunk {hunk_index} does not exist for `{path}`"))?;
+        let partial = build_partial_hunk(hunk, line_indices)?;
+        let patch = Self::patch_for_hunks(&parsed, &[partial]);
+        self.apply_index_patch(&patch, true, "unstage selected lines")
+    }
+
+    // ------------------------------------------------------------- remotes
+
+    fn git_network(&self, args: &[&str], label: &str) -> anyhow::Result<String> {
+        let envs = [("GIT_TERMINAL_PROMPT", "0")];
+        let (ok, stdout, stderr) = self.git_env_output(args, &envs)?;
+        if !ok {
+            let detail = first_non_empty(&stderr, &stdout);
+            anyhow::bail!(
+                "{}",
+                if detail.is_empty() {
+                    format!("git {label} failed")
+                } else {
+                    detail.to_string()
+                }
+            );
+        }
+        let out = format!("{}\n{}", stdout.trim(), stderr.trim());
+        Ok(out.trim().to_string())
+    }
+
+    pub fn fetch(&self, remote: Option<&str>) -> anyhow::Result<String> {
+        let mut args = vec!["fetch", "--prune"];
+        if let Some(remote) = remote.map(str::trim).filter(|r| !r.is_empty()) {
+            args.push(remote);
+        }
+        self.git_network(&args, "fetch")
+    }
+
+    pub fn pull(&self) -> anyhow::Result<String> {
+        self.git_network(&["pull", "--no-edit"], "pull")
+    }
+
+    /// Push the current branch, setting its upstream on first push.
+    pub fn push(&self) -> anyhow::Result<String> {
+        let status = self.status()?;
+        if status.detached {
+            anyhow::bail!("cannot push a detached HEAD");
+        }
+        let branch = status
+            .branch
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no current branch to push"))?;
+        if status.upstream.is_some() {
+            self.git_network(&["push"], "push")
+        } else {
+            let remote = self
+                .remotes()?
+                .first()
+                .map(|remote| remote.name.clone())
+                .unwrap_or_else(|| "origin".to_string());
+            let args = ["push", "-u", remote.as_str(), branch.as_str()];
+            self.git_network(&args, "push")
+        }
+    }
+
     pub fn remotes(&self) -> anyhow::Result<Vec<RemoteInfo>> {
         let text = self.git(&["remote", "-v"])?;
         let mut out: Vec<RemoteInfo> = Vec::new();
@@ -1137,7 +1913,13 @@ impl GitService {
             .any(|e| e.path == path && e.untracked);
         if untracked {
             let full = self.root.join(path);
-            let content = fs::read_to_string(&full).unwrap_or_else(|_| "<binary file>".to_string());
+            let content = match fs::read(&full) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => return Ok(format!("Binary files /dev/null and b/{path} differ\n")),
+                },
+                Err(_) => return Ok(format!("Binary files /dev/null and b/{path} differ\n")),
+            };
             return Ok(crate::unified_diff_named(
                 "",
                 &content,
@@ -1258,6 +2040,81 @@ impl GitService {
             stdout.trim().to_string()
         })
     }
+
+    // -------------------------------------------------------- pull requests
+
+    pub fn pr_list(&self, limit: usize) -> anyhow::Result<Vec<PullRequestInfo>> {
+        let limit = limit.clamp(1, 100).to_string();
+        let (ok, stdout, stderr) = self.git_output_external(
+            "gh",
+            &[
+                "pr",
+                "list",
+                "--state",
+                "all",
+                "--limit",
+                &limit,
+                "--json",
+                "number,title,state,author,headRefName,baseRefName,url,isDraft,updatedAt,additions,deletions",
+            ],
+        )?;
+        if !ok {
+            anyhow::bail!("{}", first_non_empty(&stderr, &stdout));
+        }
+        let prs: Vec<PullRequestInfo> = serde_json::from_str(stdout.trim())?;
+        Ok(prs)
+    }
+
+    pub fn pr_create(
+        &self,
+        title: &str,
+        body: &str,
+        base: Option<&str>,
+        head: Option<&str>,
+        draft: bool,
+    ) -> anyhow::Result<String> {
+        let title = title.trim();
+        if title.is_empty() {
+            anyhow::bail!("pull request title is empty");
+        }
+        let mut args: Vec<&str> = vec!["pr", "create", "--title", title, "--body", body];
+        if let Some(base) = base.map(str::trim).filter(|b| !b.is_empty()) {
+            args.push("--base");
+            args.push(base);
+        }
+        if let Some(head) = head.map(str::trim).filter(|h| !h.is_empty()) {
+            args.push("--head");
+            args.push(head);
+        }
+        if draft {
+            args.push("--draft");
+        }
+        let (ok, stdout, stderr) = self.git_output_external("gh", &args)?;
+        if !ok {
+            anyhow::bail!("{}", first_non_empty(&stderr, &stdout));
+        }
+        let url = stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        Ok(if url.is_empty() {
+            "pull request created".to_string()
+        } else {
+            url.to_string()
+        })
+    }
+
+    pub fn pr_checkout(&self, number: u64) -> anyhow::Result<String> {
+        let number = number.to_string();
+        let (ok, stdout, stderr) = self.git_output_external("gh", &["pr", "checkout", &number])?;
+        if !ok {
+            anyhow::bail!("{}", first_non_empty(&stderr, &stdout));
+        }
+        let out = format!("{}\n{}", stdout.trim(), stderr.trim());
+        Ok(out.trim().to_string())
+    }
 }
 
 #[cfg(test)]
@@ -1327,6 +2184,110 @@ mod tests {
         assert_eq!(rows[2].lane, 1);
         assert_eq!(rows[3].lane, 0);
         assert!(rows.iter().all(|r| r.lanes.len() <= 2));
+    }
+
+    fn sample_commit(sha: &str, parents: &[&str], subject: &str, author: &str, refs: &[&str]) -> CommitInfo {
+        CommitInfo {
+            sha: sha.into(),
+            short_sha: sha.chars().take(7).collect(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+            author: author.into(),
+            subject: subject.into(),
+            refs: refs.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn graph_helpers_linear_history() {
+        let commits = vec![
+            sample_commit("ccccccc", &["bbbbbbb"], "third", "Ada", &["HEAD -> main"]),
+            sample_commit("bbbbbbb", &["aaaaaaa"], "second", "Ada", &[]),
+            sample_commit("aaaaaaa", &[], "root", "Grace", &["tag: v1"]),
+        ];
+        let rows = compute_graph(&commits);
+        assert_eq!(graph_lane_count(&rows), 1);
+        assert!(rows.iter().all(|row| row.lane == 0));
+        assert!(graph_open_lanes(&rows).is_empty());
+        assert!(!graph_is_truncated(&rows));
+        assert_eq!(merge_count(&commits), 0);
+        assert_eq!(rows[0].parent_lane("bbbbbbb"), Some(0));
+        assert_eq!(rows[0].parent_lane("missing"), None);
+    }
+
+    #[test]
+    fn graph_helpers_octopus_merge_and_truncation() {
+        let commits = vec![
+            sample_commit("m", &["a", "b", "c"], "octopus", "Ada", &[]),
+            sample_commit("a", &["base"], "a work", "Ada", &[]),
+            sample_commit("b", &["base"], "b work", "Ada", &[]),
+            sample_commit("c", &["base"], "c work", "Ada", &[]),
+            sample_commit("base", &[], "base", "Ada", &[]),
+        ];
+        let rows = compute_graph(&commits);
+        assert_eq!(rows[0].edges.len(), 3);
+        assert_eq!(graph_lane_count(&rows), 3);
+        assert_eq!(rows[0].parent_lane("a"), Some(0));
+        assert_eq!(rows[0].parent_lane("b"), Some(1));
+        assert_eq!(rows[0].parent_lane("c"), Some(2));
+        assert!(!graph_is_truncated(&rows));
+
+        // A truncated window leaves parents unresolved below the last row.
+        let windowed = compute_graph(&commits[..4]);
+        assert!(graph_is_truncated(&windowed));
+        let open = graph_open_lanes(&windowed);
+        assert_eq!(open, vec!["base".to_string()]);
+    }
+
+    #[test]
+    fn graph_helpers_shallow_missing_parent() {
+        // Shallow clones reference parents that are absent from the log.
+        let commits = vec![
+            sample_commit("tip", &["outside"], "shallow tip", "Ada", &[]),
+            sample_commit("next", &["outside"], "second shallow", "Ada", &[]),
+        ];
+        let rows = compute_graph(&commits);
+        assert_eq!(rows.len(), 2);
+        assert!(graph_is_truncated(&rows));
+        assert_eq!(graph_open_lanes(&rows), vec!["outside".to_string()]);
+        assert!(graph_lane_count(&rows) <= 2);
+    }
+
+    #[test]
+    fn filter_commits_and_graph_over_subset() {
+        let commits = vec![
+            sample_commit("m", &["a", "b"], "Merge feature/login", "Ada", &["HEAD -> main"]),
+            sample_commit("a", &["base"], "Fix crash in parser", "Grace", &[]),
+            sample_commit("b", &["base"], "Add login form", "Ada", &[]),
+            sample_commit("base", &[], "Initial import", "Grace", &["tag: v0.1"]),
+        ];
+        assert_eq!(merge_count(&commits), 1);
+
+        let logins = filter_commits(&commits, "login", false);
+        assert_eq!(logins.len(), 2);
+        assert_eq!(logins[0].sha, "m");
+        assert_eq!(logins[1].sha, "b");
+
+        // Author, short sha and refs are searchable too.
+        assert_eq!(filter_commits(&commits, "grace", false).len(), 2);
+        assert_eq!(filter_commits(&commits, "v0.1", false).len(), 1);
+        assert_eq!(filter_commits(&commits, "add login", false).len(), 1);
+        assert_eq!(filter_commits(&commits, "", true).len(), 1);
+        assert_eq!(filter_commits(&commits, "", true)[0].sha, "m");
+        assert!(filter_commits(&commits, "no such text", false).is_empty());
+
+        let (filtered, rows) = filter_graph(&commits, "login", false);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(rows.len(), 2);
+        // Lanes are recomputed over the visible subset: the merge opens a
+        // second lane for its branch parent, and the omitted root stays open.
+        assert_eq!(rows[0].lane, 0);
+        assert_eq!(rows[1].lane, 1);
+        assert!(graph_is_truncated(&rows));
+        let (linear, linear_rows) = filter_graph(&commits, "grace", false);
+        assert_eq!(linear.len(), 2);
+        assert!(linear_rows.iter().all(|row| row.lane == 0));
+        assert!(!graph_is_truncated(&linear_rows));
     }
 
     #[test]
@@ -1479,5 +2440,261 @@ jobs:
         assert_eq!(envelope.jobs.len(), 1);
         assert_eq!(envelope.jobs[0].steps[0].number, 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_file_diff_hunks_headers_and_counts() {
+        let diff = "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n line1\n-old\n+new\n line3\n@@ -10,2 +10,3 @@\n line10\n+added\n line11\n";
+        let parsed = parse_file_diff(diff);
+        assert!(!parsed.binary);
+        assert!(parsed.header.starts_with("diff --git a/a.txt b/a.txt"));
+        assert_eq!(parsed.hunks.len(), 2);
+        let first = &parsed.hunks[0];
+        assert_eq!(first.header, "@@ -1,3 +1,3 @@");
+        assert_eq!((first.old_start, first.old_len), (1, 3));
+        assert_eq!((first.new_start, first.new_len), (1, 3));
+        assert_eq!((first.added, first.removed), (1, 1));
+        assert_eq!(first.lines.len(), 4);
+        assert!(first.raw.ends_with(" line3\n"));
+        let second = &parsed.hunks[1];
+        assert_eq!(second.index, 1);
+        assert_eq!((second.old_start, second.old_len), (10, 2));
+        assert_eq!((second.new_start, second.new_len), (10, 3));
+        assert_eq!((second.added, second.removed), (1, 0));
+    }
+
+    #[test]
+    fn stages_and_unstages_hunks_by_index() {
+        let (root, service) = temp_repo("hunks");
+        let base = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\n";
+        fs::write(root.join("file.txt"), base).unwrap();
+        service.stage_all().unwrap();
+        service.commit("base", false).unwrap();
+
+        let edited = "l1\nL2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nL14\nl15\n";
+        fs::write(root.join("file.txt"), edited).unwrap();
+        let diff = service.diff_for("file.txt", false).unwrap();
+        assert_eq!(parse_file_diff(&diff).hunks.len(), 2);
+
+        service.stage_hunk("file.txt", 0).unwrap();
+        let staged = service.diff_for("file.txt", true).unwrap();
+        assert!(staged.contains("+L2"), "{staged}");
+        assert!(!staged.contains("+L14"), "{staged}");
+        let unstaged = service.diff_for("file.txt", false).unwrap();
+        assert!(!unstaged.contains("+L2"), "{unstaged}");
+        assert!(unstaged.contains("+L14"), "{unstaged}");
+        let entry = service
+            .status()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.path == "file.txt")
+            .unwrap();
+        assert!(entry.staged() && entry.unstaged());
+
+        let staged_parsed = parse_file_diff(&staged);
+        assert_eq!(staged_parsed.hunks.len(), 1);
+        service.unstage_hunk("file.txt", 0).unwrap();
+        assert!(service.diff_for("file.txt", true).unwrap().trim().is_empty());
+
+        let diff = service.diff_for("file.txt", false).unwrap();
+        assert_eq!(parse_file_diff(&diff).hunks.len(), 2);
+        service.stage_hunk("file.txt", 1).unwrap();
+        let staged = service.diff_for("file.txt", true).unwrap();
+        assert!(staged.contains("+L14"), "{staged}");
+        assert!(!staged.contains("+L2"), "{staged}");
+        service.unstage(&["file.txt".into()]).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stages_and_unstages_selected_lines_including_untracked_files() {
+        let (root, service) = temp_repo("lines");
+        fs::write(root.join("file.txt"), "a\nb\nc\n").unwrap();
+        service.stage_all().unwrap();
+        service.commit("base", false).unwrap();
+
+        fs::write(root.join("file.txt"), "a\nB1\nB2\nc\n").unwrap();
+        let diff = service.diff_for("file.txt", false).unwrap();
+        let parsed = parse_file_diff(&diff);
+        assert_eq!(parsed.hunks.len(), 1);
+        let add_b1 = parsed.hunks[0]
+            .lines
+            .iter()
+            .position(|line| line == "+B1")
+            .unwrap();
+        service.stage_lines("file.txt", 0, &[add_b1]).unwrap();
+        let staged = service.diff_for("file.txt", true).unwrap();
+        assert!(staged.contains("+B1"), "{staged}");
+        assert!(!staged.contains("+B2"), "{staged}");
+        assert!(!staged.contains("-b"), "{staged}");
+
+        let staged_parsed = parse_file_diff(&staged);
+        let staged_add = staged_parsed.hunks[0]
+            .lines
+            .iter()
+            .position(|line| line == "+B1")
+            .unwrap();
+        service
+            .unstage_lines("file.txt", 0, &[staged_add])
+            .unwrap();
+        assert!(service.diff_for("file.txt", true).unwrap().trim().is_empty());
+
+        fs::write(root.join("new.txt"), "x\ny\nz\n").unwrap();
+        let diff = service.diff_for("new.txt", false).unwrap();
+        let parsed = parse_file_diff(&diff);
+        assert_eq!(parsed.hunks.len(), 1);
+        let add_y = parsed.hunks[0]
+            .lines
+            .iter()
+            .position(|line| line == "+y")
+            .unwrap();
+        service.stage_lines("new.txt", 0, &[add_y]).unwrap();
+        let (ok, content, _) = service.git_output(&["show", ":new.txt"]).unwrap();
+        assert!(ok);
+        assert_eq!(content, "y\n");
+        let staged = service.diff_for("new.txt", true).unwrap();
+        assert!(staged.contains("+y"), "{staged}");
+        assert!(!staged.contains("+x"), "{staged}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn amends_and_squashes_commits() {
+        let (root, service) = temp_repo("amend");
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        service.commit("first", true).unwrap();
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        service.stage_all().unwrap();
+        let amended = service.amend_commit(Some("first amended"), false).unwrap();
+        assert_eq!(amended.subject, "first amended");
+        assert_eq!(service.log(10).unwrap().len(), 1);
+
+        fs::write(root.join("a.txt"), "three\n").unwrap();
+        service.stage_all().unwrap();
+        let amended = service.amend_commit(None, false).unwrap();
+        assert_eq!(amended.subject, "first amended");
+        assert_eq!(service.log(10).unwrap().len(), 1);
+
+        fs::write(root.join("b.txt"), "b1\n").unwrap();
+        service.commit("second", true).unwrap();
+        fs::write(root.join("b.txt"), "b2\n").unwrap();
+        service.commit("third", true).unwrap();
+        assert_eq!(service.log(10).unwrap().len(), 3);
+        let squashed = service.squash_last(2, None).unwrap();
+        assert!(squashed.subject.contains("second"), "{}", squashed.subject);
+        assert!(squashed.subject.contains("third"), "{}", squashed.subject);
+        assert_eq!(service.log(10).unwrap().len(), 2);
+        assert!(service.status().unwrap().is_clean());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_rebase_conflicts_and_aborts_and_continues_merges() {
+        let (root, service) = temp_repo("conflicts");
+        fs::write(root.join("conflict.txt"), "line\n").unwrap();
+        service.commit("base", true).unwrap();
+        service.create_branch("feature", true).unwrap();
+        fs::write(root.join("conflict.txt"), "feature\n").unwrap();
+        service.commit("feature change", true).unwrap();
+        service.checkout_branch("main").unwrap();
+        fs::write(root.join("conflict.txt"), "main\n").unwrap();
+        service.commit("main change", true).unwrap();
+
+        let err = service.rebase_branch("feature").unwrap_err().to_string();
+        assert!(!err.is_empty());
+        let status = service.status().unwrap();
+        assert_eq!(status.operation.as_deref(), Some("REBASING"));
+        assert!(status
+            .entries
+            .iter()
+            .any(|entry| entry.path == "conflict.txt" && entry.conflicted));
+        service
+            .resolve_conflict("conflict.txt", ConflictChoice::Ours)
+            .unwrap();
+        assert!(!service
+            .status()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.conflicted));
+        service.continue_operation().unwrap();
+        let status = service.status().unwrap();
+        assert!(status.operation.is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("conflict.txt"))
+                .unwrap()
+                .trim(),
+            "feature"
+        );
+
+        // Merge conflict + abort.
+        service.checkout_branch("feature").unwrap();
+        fs::write(root.join("conflict.txt"), "feature2\n").unwrap();
+        service.commit("feature2", true).unwrap();
+        service.checkout_branch("main").unwrap();
+        fs::write(root.join("conflict.txt"), "main2\n").unwrap();
+        service.commit("main2", true).unwrap();
+        assert!(service.merge_branch("feature").is_err());
+        assert_eq!(
+            service.status().unwrap().operation.as_deref(),
+            Some("MERGING")
+        );
+        service.abort_operation().unwrap();
+        let status = service.status().unwrap();
+        assert!(status.operation.is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("conflict.txt"))
+                .unwrap()
+                .trim(),
+            "main2"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stash_diff_push_pull_fetch_and_pr_json() {
+        let (root, service) = temp_repo("sync");
+        fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        service.commit("base", true).unwrap();
+
+        let bare = root
+            .parent()
+            .unwrap()
+            .join(format!("anuket-bare-{}.git", uuid::Uuid::new_v4()));
+        let status = std::process::Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        service
+            .git(&["remote", "add", "origin", bare.to_str().unwrap()])
+            .unwrap();
+        service.push().unwrap();
+        assert!(service.status().unwrap().upstream.is_some());
+        service.fetch(None).unwrap();
+        service.pull().unwrap();
+
+        fs::write(root.join("a.txt"), "wip\n").unwrap();
+        service.stash_push(Some("wip stash"), false).unwrap();
+        let diff = service.stash_diff(0).unwrap();
+        assert!(diff.contains("+wip"), "{diff}");
+        service.stash_pop(0).unwrap();
+
+        let json = r#"[{"number":7,"title":"Add thing","state":"OPEN","author":{"login":"octo"},"headRefName":"feat","baseRefName":"main","url":"https://github.com/x/y/pull/7","isDraft":false,"updatedAt":"2026-01-02T03:04:05Z","additions":12,"deletions":3}]"#;
+        let prs: Vec<PullRequestInfo> = serde_json::from_str(json).unwrap();
+        assert_eq!(prs[0].number, 7);
+        assert_eq!(prs[0].author_login(), "octo");
+        assert_eq!(prs[0].state_label(), "open");
+        assert_eq!(prs[0].additions, 12);
+        let draft: PullRequestInfo = serde_json::from_str(
+            r#"{"number":8,"title":"Draft","state":"OPEN","isDraft":true,"author":null}"#,
+        )
+        .unwrap();
+        assert_eq!(draft.state_label(), "draft");
+        assert_eq!(draft.author_login(), "");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bare);
     }
 }

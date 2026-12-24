@@ -196,17 +196,8 @@ impl Document {
         let at = byte_index(&line, col);
         let prefix = line[..at].to_string();
         let suffix = line[at..].to_string();
-        let leading: String = prefix
-            .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
-            .collect();
-        let trimmed = prefix.trim_end();
-        let extra = if trimmed.ends_with('{') || trimmed.ends_with(':') || trimmed.ends_with('(') || trimmed.ends_with('[') {
-            "    "
-        } else {
-            ""
-        };
-        let indent = format!("{leading}{extra}");
+        let insertion = newline_with_indent(&prefix);
+        let indent = &insertion[1..];
         self.lines[row] = prefix;
         self.lines.insert(row + 1, format!("{indent}{suffix}"));
         let cursor = (row + 1, indent.chars().count());
@@ -319,6 +310,78 @@ impl Document {
         cursor
     }
 
+    /// Apply several non-overlapping `(start_row, start_col, end_row, end_col,
+    /// replacement)` edits (char columns) as one undo step. Edits are applied
+    /// from the end of the buffer backwards; returns the resulting cursor
+    /// position after each edit's replacement text, in the same order as
+    /// `edits`.
+    pub fn replace_many(
+        &mut self,
+        edits: &[(usize, usize, usize, usize, String)],
+    ) -> Vec<(usize, usize)> {
+        let mut results = vec![(0usize, 0usize); edits.len()];
+        if edits.is_empty() {
+            return results;
+        }
+        let mut normalized: Vec<(usize, usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
+        for (sr, sc, er, ec, text) in edits {
+            let (mut sr, mut sc, mut er, mut ec) = (*sr, *sc, *er, *ec);
+            if (er, ec) < (sr, sc) {
+                std::mem::swap(&mut sr, &mut er);
+                std::mem::swap(&mut sc, &mut ec);
+            }
+            if sr < self.lines.len() {
+                sc = sc.min(self.lines[sr].chars().count());
+            }
+            if er < self.lines.len() {
+                ec = ec.min(self.lines[er].chars().count());
+            }
+            normalized.push((sr, sc, er, ec, text.as_str()));
+        }
+        let first = normalized
+            .iter()
+            .map(|(sr, sc, ..)| (*sr, *sc))
+            .min()
+            .unwrap_or((0, 0));
+        self.push_undo(first);
+
+        // Simulate final cursor positions by walking the original text in
+        // ascending order and replaying the gap text between edits.
+        let original = self.lines.clone();
+        let mut order: Vec<usize> = (0..normalized.len()).collect();
+        order.sort_by_key(|&i| (normalized[i].0, normalized[i].1));
+        let mut cursor = (0usize, 0usize);
+        let mut scan = (0usize, 0usize);
+        for &i in &order {
+            let (sr, sc, er, ec, text) = normalized[i];
+            let gap = slice_lines(&original, scan, (sr, sc));
+            cursor = advance_position(cursor, &gap);
+            cursor = advance_position(cursor, text);
+            results[i] = cursor;
+            scan = (er, ec);
+        }
+
+        // Apply descending so earlier row/column positions stay valid.
+        for &i in order.iter().rev() {
+            let (sr, sc, er, ec, text) = normalized[i];
+            self.ensure_rows(sr);
+            self.ensure_rows(er);
+            let start_len = self.lines[sr].chars().count();
+            let sc = sc.min(start_len);
+            let end_len = self.lines[er].chars().count();
+            let ec = ec.min(end_len);
+            let first_line = self.lines[sr].clone();
+            let last_line = self.lines[er].clone();
+            let prefix = &first_line[..byte_index(&first_line, sc)];
+            let suffix = &last_line[byte_index(&last_line, ec)..];
+            let merged = format!("{prefix}{suffix}");
+            self.lines.splice(sr..=er, std::iter::once(merged));
+            let _ = self.insert_text_raw(sr, sc, text);
+        }
+        self.bump();
+        results
+    }
+
     pub fn save(&mut self) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -327,6 +390,74 @@ impl Document {
         self.dirty = false;
         Ok(())
     }
+}
+
+/// Text inserted by pressing Enter after `prefix` (the line content before the
+/// cursor): a newline plus the current indentation, adding one level (four
+/// spaces) after an opening brace, colon, paren or bracket.
+pub fn newline_with_indent(prefix: &str) -> String {
+    let leading: String = prefix
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let trimmed = prefix.trim_end();
+    let extra = if trimmed.ends_with('{')
+        || trimmed.ends_with(':')
+        || trimmed.ends_with('(')
+        || trimmed.ends_with('[')
+    {
+        "    "
+    } else {
+        ""
+    };
+    format!("\n{leading}{extra}")
+}
+
+fn advance_position(mut pos: (usize, usize), text: &str) -> (usize, usize) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            pos = (pos.0 + 1, 0);
+        } else if ch != '\r' {
+            pos.1 += 1;
+        }
+    }
+    pos
+}
+
+/// Slice `lines` between two `(row, char_col)` positions (end-exclusive).
+fn slice_lines(lines: &[String], start: (usize, usize), end: (usize, usize)) -> String {
+    if end <= start || start.0 >= lines.len() {
+        return String::new();
+    }
+    let (sr, sc) = start;
+    let (er, ec) = end;
+    let line_chars = |row: usize| -> Vec<char> {
+        lines
+            .get(row)
+            .map(|line| line.chars().collect())
+            .unwrap_or_default()
+    };
+    if sr == er {
+        let chars = line_chars(sr);
+        let s = sc.min(chars.len());
+        let e = ec.min(chars.len()).max(s);
+        return chars[s..e].iter().collect();
+    }
+    let mut out = String::new();
+    let first = line_chars(sr);
+    let s = sc.min(first.len());
+    out.extend(first[s..].iter());
+    for row in sr + 1..er.min(lines.len()) {
+        out.push('\n');
+        out.push_str(&lines[row]);
+    }
+    if er < lines.len() {
+        out.push('\n');
+        let last = line_chars(er);
+        let e = ec.min(last.len());
+        out.extend(last[..e].iter());
+    }
+    out
 }
 
 fn byte_index(line: &str, char_col: usize) -> usize {
@@ -476,6 +607,38 @@ impl DocumentService {
         apply_edit(&mut state, &abs, relative, &updated)
     }
 
+    /// Refresh an open in-memory document from disk after an out-of-band write
+    /// or checkpoint restore. When the file no longer exists the cached
+    /// document is dropped instead. Paths that are not open are ignored (the
+    /// next open/read picks up disk content anyway). Returns `true` when an
+    /// open document was updated or removed.
+    pub fn sync_from_disk(&self, workspace: &Workspace, relative: &str) -> anyhow::Result<bool> {
+        let abs = workspace.resolve(relative)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("document mutex poisoned"))?;
+        if !state.docs.contains_key(&abs) {
+            return Ok(false);
+        }
+        match std::fs::read_to_string(&abs) {
+            Ok(text) => {
+                let doc = Document::from_text(abs.clone(), &text);
+                state.docs.insert(abs.clone(), doc);
+                state.relatives.insert(abs.clone(), relative.to_string());
+                state.touch(&abs);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                state.docs.remove(&abs);
+                state.relatives.remove(&abs);
+                state.order.retain(|path| path != &abs);
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Snapshot of open documents, most recently opened/edited first.
     pub fn open_documents(&self) -> Vec<OpenDocumentInfo> {
         let Ok(state) = self.state.lock() else {
@@ -565,6 +728,35 @@ mod tests {
         let root = std::env::temp_dir().join(format!("anuket-editor-{tag}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         Workspace::new(root, PermissionProfile::Supervised)
+    }
+
+    #[test]
+    fn replace_many_applies_edits_as_one_undo_step() {
+        let mut doc = Document::from_text(PathBuf::from("multi.txt"), "alpha beta\ngamma alpha");
+        let edits = vec![
+            (0, 0, 0, 5, "A".to_string()),
+            (0, 11, 0, 11, "!".to_string()),
+            (1, 6, 1, 11, "ALPHA".to_string()),
+        ];
+        let cursors = doc.replace_many(&edits);
+        assert_eq!(doc.text(), "A beta!\ngamma ALPHA");
+        assert_eq!(cursors, vec![(0, 1), (0, 7), (1, 11)]);
+        // One undo reverts every range together.
+        let restored = doc.undo((0, 0)).unwrap();
+        assert_eq!(restored, (0, 0));
+        assert_eq!(doc.text(), "alpha beta\ngamma alpha");
+
+        // Deleting across a line boundary with two cursors stays ordered.
+        let mut doc = Document::from_text(PathBuf::from("del.txt"), "one\ntwo\nthree");
+        let edits = vec![
+            (0, 3, 1, 0, String::new()),
+            (2, 0, 2, 2, String::new()),
+        ];
+        let cursors = doc.replace_many(&edits);
+        assert_eq!(doc.text(), "onetwo\nree");
+        assert_eq!(cursors, vec![(0, 3), (1, 0)]);
+        assert_eq!(newline_with_indent("    let x = {"), "\n        ");
+        assert_eq!(newline_with_indent("plain"), "\n");
     }
 
     #[test]
@@ -661,5 +853,24 @@ mod tests {
         assert_eq!(doc.line(1), "}");
         assert!(doc.dirty);
         assert!(doc.can_undo());
+    }
+
+    #[test]
+    fn sync_from_disk_refreshes_or_drops_open_docs() {
+        let workspace = temp_workspace("sync");
+        std::fs::write(workspace.root.join("a.txt"), "alpha").unwrap();
+        let service = DocumentService::new();
+        service.open(&workspace, "a.txt").unwrap();
+        // Not open: nothing to do.
+        assert!(!service.sync_from_disk(&workspace, "missing.txt").unwrap());
+        // Out-of-band write is picked up by the cached document.
+        std::fs::write(workspace.root.join("a.txt"), "beta\ngamma").unwrap();
+        assert!(service.sync_from_disk(&workspace, "a.txt").unwrap());
+        assert_eq!(service.read(&workspace, "a.txt").unwrap(), "beta\ngamma");
+        // Deletion drops the cached document.
+        std::fs::remove_file(workspace.root.join("a.txt")).unwrap();
+        assert!(service.sync_from_disk(&workspace, "a.txt").unwrap());
+        assert!(service.open_documents().is_empty());
+        let _ = std::fs::remove_dir_all(&workspace.root);
     }
 }

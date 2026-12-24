@@ -5,6 +5,9 @@
 //! derived from the language/framework registries plus tooling and linter
 //! extensions. User state (disabled ids, custom extensions, explicit file
 //! overrides) is persisted in `<workspace>/.anuket/extensions.json`.
+//! Declarative third-party extension manifests are discovered from
+//! `<workspace>/.anuket/extensions/*.json`, validated and merged into the
+//! same catalog with per-manifest diagnostics surfaced to the UI.
 //!
 //! Overlapping patterns (for example `.h` shared by C and C++, or `.m` shared
 //! by Objective-C and MATLAB) are resolved by a deterministic, content-aware
@@ -21,11 +24,17 @@ use crate::languages::{LANGUAGES, detect_language, language_by_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExtensionKind {
+    #[serde(alias = "language", alias = "LANGUAGE")]
     Language,
+    #[serde(alias = "framework", alias = "FRAMEWORK")]
     Framework,
+    #[serde(alias = "tooling", alias = "TOOLING")]
     Tooling,
+    #[serde(alias = "linter", alias = "LINTER")]
     Linter,
+    #[serde(alias = "theme", alias = "THEME")]
     Theme,
+    #[serde(alias = "keymap", alias = "KEYMAP")]
     Keymap,
 }
 
@@ -880,6 +889,399 @@ struct PersistedExtensions {
     overrides: BTreeMap<String, String>,
 }
 
+fn default_manifest_priority() -> i32 {
+    250
+}
+
+fn default_manifest_enabled() -> bool {
+    true
+}
+
+/// Declarative extension manifest read from `<workspace>/.anuket/extensions/*.json`.
+///
+/// Manifests are validated before being merged into the extension catalog.
+/// Invalid manifests are skipped and reported as [`ManifestIssue`] diagnostics
+/// so the Extensions panel can surface actionable errors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionManifest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub publisher: String,
+    pub kind: ExtensionKind,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub frameworks: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub requires_tools: Vec<String>,
+    #[serde(default = "default_manifest_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub parser_owner: Option<String>,
+    #[serde(default = "default_manifest_enabled")]
+    pub enabled_by_default: bool,
+    /// Manifest file name relative to `.anuket/extensions/` (set when scanned).
+    #[serde(skip)]
+    pub source_file: Option<String>,
+}
+
+impl ExtensionManifest {
+    fn into_def(self) -> ExtensionDef {
+        let publisher = if self.publisher.trim().is_empty() {
+            "Community".to_string()
+        } else {
+            self.publisher
+        };
+        ExtensionDef {
+            id: self.id,
+            name: self.name,
+            description: self.description,
+            publisher,
+            kind: self.kind,
+            languages: self.languages,
+            patterns: self.patterns,
+            frameworks: self.frameworks,
+            capabilities: self.capabilities,
+            requires_tools: self.requires_tools,
+            priority: self.priority,
+            parser_owner: self.parser_owner,
+            builtin: false,
+            enabled_by_default: self.enabled_by_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestSeverity {
+    Error,
+    Warning,
+}
+
+impl ManifestSeverity {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ManifestSeverity::Error => "error",
+            ManifestSeverity::Warning => "warning",
+        }
+    }
+}
+
+/// One validation or loading problem attributed to a manifest file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestIssue {
+    /// Manifest file name relative to `.anuket/extensions/`.
+    pub file: String,
+    pub extension_id: String,
+    pub severity: ManifestSeverity,
+    pub message: String,
+}
+
+/// Provenance metadata for an extension loaded from an on-disk manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionManifestInfo {
+    pub id: String,
+    pub version: String,
+    pub file: String,
+}
+
+/// Outcome of scanning `<workspace>/.anuket/extensions/*.json`.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestScan {
+    pub manifests: Vec<ExtensionManifest>,
+    pub issues: Vec<ManifestIssue>,
+    pub scanned_files: usize,
+}
+
+/// Directory scanned for declarative extension manifests.
+pub fn manifest_dir(root: &Path) -> PathBuf {
+    root.join(".anuket").join("extensions")
+}
+
+fn is_valid_extension_id(id: &str) -> bool {
+    let segments: Vec<&str> = id.split('.').collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    segments.iter().all(|segment| {
+        let mut chars = segment.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    })
+}
+
+fn is_valid_version(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Validate a manifest's fields. Returns every error and warning found so the
+/// UI can display the complete picture in one pass.
+pub fn validate_extension_manifest(
+    manifest: &ExtensionManifest,
+) -> Vec<(ManifestSeverity, String)> {
+    let mut issues: Vec<(ManifestSeverity, String)> = Vec::new();
+    let id = manifest.id.trim();
+    if id.is_empty() {
+        issues.push((
+            ManifestSeverity::Error,
+            "extension id must not be empty".to_string(),
+        ));
+    } else if !is_valid_extension_id(id) {
+        issues.push((
+            ManifestSeverity::Error,
+            format!(
+                "invalid id `{id}`: expected lowercase dotted segments like `acme.tooling.foo`"
+            ),
+        ));
+    } else if id.starts_with("anuket.") {
+        issues.push((
+            ManifestSeverity::Error,
+            format!("id `{id}` uses the reserved `anuket.` namespace"),
+        ));
+    }
+    if manifest.name.trim().is_empty() {
+        issues.push((
+            ManifestSeverity::Error,
+            "extension name must not be empty".to_string(),
+        ));
+    }
+    if manifest.version.trim().is_empty() {
+        issues.push((
+            ManifestSeverity::Error,
+            "version is required (expected semver like `1.0.0`)".to_string(),
+        ));
+    } else if !is_valid_version(manifest.version.trim()) {
+        issues.push((
+            ManifestSeverity::Error,
+            format!(
+                "invalid version `{}`: expected semver like `1.0.0`",
+                manifest.version.trim()
+            ),
+        ));
+    }
+    if manifest.publisher.trim().is_empty() {
+        issues.push((
+            ManifestSeverity::Warning,
+            "publisher is empty; defaulting to `Community`".to_string(),
+        ));
+    }
+    if manifest.description.trim().is_empty() {
+        issues.push((
+            ManifestSeverity::Warning,
+            "description is empty".to_string(),
+        ));
+    }
+    if manifest.patterns.is_empty()
+        && manifest.languages.is_empty()
+        && manifest.frameworks.is_empty()
+    {
+        issues.push((
+            ManifestSeverity::Error,
+            "manifest must declare at least one pattern, language or framework".to_string(),
+        ));
+    }
+    for pattern in &manifest.patterns {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            issues.push((
+                ManifestSeverity::Error,
+                "pattern entries must not be empty".to_string(),
+            ));
+        } else if trimmed.chars().any(|c| c.is_whitespace()) {
+            issues.push((
+                ManifestSeverity::Error,
+                format!("pattern `{pattern}` must not contain whitespace"),
+            ));
+        }
+    }
+    for language in &manifest.languages {
+        let trimmed = language.trim();
+        if trimmed.is_empty() {
+            issues.push((
+                ManifestSeverity::Error,
+                "language entries must not be empty".to_string(),
+            ));
+        } else if language_by_id(trimmed).is_none() {
+            issues.push((
+                ManifestSeverity::Warning,
+                format!(
+                    "language `{trimmed}` is not in the built-in language registry; resolution falls back to plain text"
+                ),
+            ));
+        }
+    }
+    for framework in &manifest.frameworks {
+        if framework.trim().is_empty() {
+            issues.push((
+                ManifestSeverity::Error,
+                "framework entries must not be empty".to_string(),
+            ));
+        }
+    }
+    for capability in &manifest.capabilities {
+        if capability.trim().is_empty() {
+            issues.push((
+                ManifestSeverity::Error,
+                "capability entries must not be empty".to_string(),
+            ));
+        }
+    }
+    for tool in &manifest.requires_tools {
+        if tool.trim().is_empty() {
+            issues.push((
+                ManifestSeverity::Error,
+                "requires_tools entries must not be empty".to_string(),
+            ));
+        }
+    }
+    if !(0..=1000).contains(&manifest.priority) {
+        issues.push((
+            ManifestSeverity::Error,
+            format!(
+                "priority {} is outside the supported range 0..=1000",
+                manifest.priority
+            ),
+        ));
+    }
+    if let Some(owner) = &manifest.parser_owner {
+        let trimmed = owner.trim();
+        if trimmed.is_empty() {
+            issues.push((
+                ManifestSeverity::Error,
+                "parser_owner must not be empty when set".to_string(),
+            ));
+        } else if trimmed == id {
+            issues.push((
+                ManifestSeverity::Error,
+                "parser_owner must not reference the extension itself".to_string(),
+            ));
+        }
+    }
+    issues
+}
+
+/// Scan and validate every `*.json` manifest under `<root>/.anuket/extensions/`.
+/// Files are processed in sorted filename order so duplicate resolution and
+/// diagnostic ordering stay deterministic.
+pub fn scan_extension_manifests(root: &Path) -> ManifestScan {
+    let dir = manifest_dir(root);
+    let mut files: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .collect(),
+        Err(_) => return ManifestScan::default(),
+    };
+    files.sort();
+    let builtin_ids: HashSet<String> = builtin_extensions().into_iter().map(|def| def.id).collect();
+    let mut scan = ManifestScan::default();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for path in files {
+        scan.scanned_files += 1;
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("manifest.json")
+            .to_string();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                scan.issues.push(ManifestIssue {
+                    file,
+                    extension_id: String::new(),
+                    severity: ManifestSeverity::Error,
+                    message: format!("could not read manifest: {err}"),
+                });
+                continue;
+            }
+        };
+        let mut manifest: ExtensionManifest = match serde_json::from_str(&text) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                scan.issues.push(ManifestIssue {
+                    file,
+                    extension_id: String::new(),
+                    severity: ManifestSeverity::Error,
+                    message: format!("invalid manifest JSON: {err}"),
+                });
+                continue;
+            }
+        };
+        manifest.source_file = Some(file.clone());
+        let id = manifest.id.trim().to_string();
+        manifest.id = id.clone();
+        let mut fatal = false;
+        for (severity, message) in validate_extension_manifest(&manifest) {
+            if severity == ManifestSeverity::Error {
+                fatal = true;
+            }
+            scan.issues.push(ManifestIssue {
+                file: file.clone(),
+                extension_id: id.clone(),
+                severity,
+                message,
+            });
+        }
+        if builtin_ids.contains(&id) {
+            scan.issues.push(ManifestIssue {
+                file: file.clone(),
+                extension_id: id.clone(),
+                severity: ManifestSeverity::Error,
+                message: format!("id `{id}` collides with a built-in extension"),
+            });
+            fatal = true;
+        }
+        if !fatal && !id.is_empty() && !seen_ids.insert(id.clone()) {
+            scan.issues.push(ManifestIssue {
+                file: file.clone(),
+                extension_id: id.clone(),
+                severity: ManifestSeverity::Error,
+                message: format!(
+                    "duplicate extension id `{id}` (already loaded from an earlier manifest)"
+                ),
+            });
+            fatal = true;
+        }
+        if fatal {
+            continue;
+        }
+        scan.manifests.push(manifest);
+    }
+    scan
+}
+
+fn manifest_issue_dedupe_key(issue: &ManifestIssue) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in issue.file.bytes().chain([0u8]).chain(issue.message.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}-{:016x}", issue.file, hash)
+}
+
 /// Owns the extension catalog and per-workspace enable/override state.
 #[derive(Debug, Clone)]
 pub struct ExtensionManager {
@@ -887,6 +1289,10 @@ pub struct ExtensionManager {
     defs: Vec<ExtensionDef>,
     disabled: HashSet<String>,
     overrides: BTreeMap<String, String>,
+    manifest_issues: Vec<ManifestIssue>,
+    manifest_scanned: usize,
+    manifest_sources: BTreeMap<String, ExtensionManifestInfo>,
+    manifest_ids: HashSet<String>,
 }
 
 impl Default for ExtensionManager {
@@ -896,12 +1302,17 @@ impl Default for ExtensionManager {
             defs: builtin_extensions(),
             disabled: HashSet::new(),
             overrides: BTreeMap::new(),
+            manifest_issues: Vec::new(),
+            manifest_scanned: 0,
+            manifest_sources: BTreeMap::new(),
+            manifest_ids: HashSet::new(),
         }
     }
 }
 
 impl ExtensionManager {
-    /// Load manager state from `<root>/.anuket/extensions.json`.
+    /// Load manager state from `<root>/.anuket/extensions.json` and merge any
+    /// validated declarative manifests from `<root>/.anuket/extensions/*.json`.
     pub fn load(root: &Path) -> Self {
         let state_path = root.join(".anuket").join("extensions.json");
         let persisted: PersistedExtensions = fs::read_to_string(&state_path)
@@ -918,11 +1329,36 @@ impl ExtensionManager {
             }
         }
         let disabled: HashSet<String> = persisted.disabled.into_iter().collect();
+        let scan = scan_extension_manifests(root);
+        let manifest_scanned = scan.scanned_files;
+        let manifest_issues = scan.issues;
+        let mut manifest_ids: HashSet<String> = HashSet::new();
+        let mut manifest_sources: BTreeMap<String, ExtensionManifestInfo> = BTreeMap::new();
+        for manifest in scan.manifests {
+            let id = manifest.id.clone();
+            let info = ExtensionManifestInfo {
+                id: id.clone(),
+                version: manifest.version.trim().to_string(),
+                file: manifest.source_file.clone().unwrap_or_default(),
+            };
+            let def = manifest.into_def();
+            if let Some(existing) = defs.iter_mut().find(|d| d.id == id && !d.builtin) {
+                *existing = def;
+            } else {
+                defs.push(def);
+            }
+            manifest_ids.insert(id.clone());
+            manifest_sources.insert(id, info);
+        }
         Self {
             state_path,
             defs,
             disabled,
             overrides: persisted.overrides,
+            manifest_issues,
+            manifest_scanned,
+            manifest_sources,
+            manifest_ids,
         }
     }
 
@@ -934,11 +1370,46 @@ impl ExtensionManager {
         disabled.sort();
         let persisted = PersistedExtensions {
             disabled,
-            custom: self.defs.iter().filter(|d| !d.builtin).cloned().collect(),
+            custom: self
+                .defs
+                .iter()
+                .filter(|d| !d.builtin && !self.manifest_ids.contains(&d.id))
+                .cloned()
+                .collect(),
             overrides: self.overrides.clone(),
         };
         fs::write(&self.state_path, serde_json::to_string_pretty(&persisted)?)?;
         Ok(())
+    }
+
+    /// Validation issues discovered while scanning on-disk manifests.
+    pub fn manifest_issues(&self) -> &[ManifestIssue] {
+        &self.manifest_issues
+    }
+
+    /// Number of manifest files scanned from `<workspace>/.anuket/extensions/`.
+    pub fn manifest_scanned(&self) -> usize {
+        self.manifest_scanned
+    }
+
+    /// Number of extensions currently provided by on-disk manifests.
+    pub fn manifest_count(&self) -> usize {
+        self.manifest_ids.len()
+    }
+
+    /// Provenance (version + file) for a manifest-provided extension.
+    pub fn manifest_info(&self, id: &str) -> Option<&ExtensionManifestInfo> {
+        self.manifest_sources.get(id)
+    }
+
+    pub fn is_manifest_extension(&self, id: &str) -> bool {
+        self.manifest_ids.contains(id)
+    }
+
+    /// Re-read workspace state and extension manifests from disk, replacing all
+    /// in-memory catalog, override and validation state.
+    pub fn reload_from_disk(&mut self, root: &Path) {
+        *self = ExtensionManager::load(root);
     }
 
     pub fn catalog(&self) -> &[ExtensionDef] {
@@ -1003,7 +1474,7 @@ impl ExtensionManager {
         let Some(index) = self.defs.iter().position(|d| d.id == id) else {
             return false;
         };
-        if self.defs[index].builtin {
+        if self.defs[index].builtin || self.manifest_ids.contains(id) {
             return false;
         }
         self.defs.remove(index);
@@ -1876,6 +2347,28 @@ impl ExtensionManager {
             }
         }
 
+        for issue in &self.manifest_issues {
+            let level = match issue.severity {
+                ManifestSeverity::Error => NotificationLevel::Error,
+                ManifestSeverity::Warning => NotificationLevel::Warning,
+            };
+            let title = if issue.extension_id.is_empty() {
+                format!("Extension manifest · {}", issue.file)
+            } else {
+                format!("Extension manifest · {} ({})", issue.file, issue.extension_id)
+            };
+            let (_, created) = notifications.push_new(
+                NotificationDraft::new(level, NotificationCategory::Extension, &title)
+                    .body(issue.message.clone())
+                    .source("extensions.manifest-sdk")
+                    .dedupe(&format!("ext-manifest-{}", manifest_issue_dedupe_key(issue)))
+                    .action(ActionKind::OpenSurface, "Open Extensions", "extensions"),
+            );
+            if created {
+                emitted += 1;
+            }
+        }
+
         for tc in &toolchains {
             if !tc.missing.is_empty() {
                 let body = format!(
@@ -2293,6 +2786,284 @@ mod tests {
         )
         .is_empty());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    const VALID_MANIFEST: &str = r#"{
+        "id": "acme.lang.rust-plus",
+        "name": "Rust Plus",
+        "version": "1.2.3",
+        "description": "Adds extended Rust patterns",
+        "publisher": "Acme",
+        "kind": "language",
+        "languages": ["rust"],
+        "patterns": ["*.rs", "*.acme-rs"],
+        "capabilities": ["acme-lint"],
+        "priority": 500,
+        "parser_owner": "rust"
+    }"#;
+
+    #[test]
+    fn manifest_scan_loads_valid_manifest_and_merges_catalog() {
+        let root = temp_root("manifest-valid");
+        let dir = manifest_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rust-plus.json"), VALID_MANIFEST).unwrap();
+
+        let mut manager = ExtensionManager::load(&root);
+        assert_eq!(manager.manifest_scanned(), 1);
+        assert_eq!(manager.manifest_count(), 1);
+        assert!(manager.manifest_issues().is_empty(), "{:?}", manager.manifest_issues());
+        assert!(manager.is_manifest_extension("acme.lang.rust-plus"));
+        let info = manager.manifest_info("acme.lang.rust-plus").unwrap();
+        assert_eq!(info.version, "1.2.3");
+        assert_eq!(info.file, "rust-plus.json");
+
+        let def = manager.get("acme.lang.rust-plus").expect("manifest merged");
+        assert!(!def.builtin);
+        assert_eq!(def.kind, ExtensionKind::Language);
+        assert_eq!(def.publisher, "Acme");
+        assert_eq!(def.priority, 500);
+        // Higher priority manifest replaces the built-in rust owner.
+        let resolved = manager.resolve_file("src/lib.rs", Some("fn main() {}"));
+        assert_eq!(resolved.extension_id, "acme.lang.rust-plus");
+        assert_eq!(resolved.language_id, "rust");
+        assert!(resolved.capabilities.contains(&"acme-lint".to_string()));
+
+        // Manifest extensions cannot be uninstalled from state (file-driven).
+        assert!(!manager.uninstall("acme.lang.rust-plus"));
+
+        // Disable persists in extensions.json but manifest defs are not copied
+        // into the persisted custom catalog.
+        assert!(manager.set_enabled("acme.lang.rust-plus", false));
+        manager.save().unwrap();
+        let persisted = fs::read_to_string(root.join(".anuket").join("extensions.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+        assert!(parsed["custom"].as_array().unwrap().is_empty());
+        assert!(parsed["disabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "acme.lang.rust-plus"));
+
+        let reloaded = ExtensionManager::load(&root);
+        assert_eq!(reloaded.manifest_count(), 1);
+        assert!(!reloaded.is_enabled("acme.lang.rust-plus"));
+        assert_eq!(reloaded.manifest_info("acme.lang.rust-plus").unwrap().version, "1.2.3");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_scan_validates_and_reports_errors_and_warnings() {
+        let root = temp_root("manifest-invalid");
+        let dir = manifest_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a-bad-json.json"), "{ not json").unwrap();
+        fs::write(
+            dir.join("b-bad-fields.json"),
+            r#"{
+                "id": "anuket.lang.rust",
+                "name": "",
+                "version": "1.0",
+                "kind": "tooling",
+                "priority": 5000,
+                "patterns": ["bad pattern", ""]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("c-reserved.json"),
+            r#"{
+                "id": "anuket.acme.x",
+                "name": "Reserved",
+                "version": "1.0.0",
+                "description": "Reserved namespace",
+                "publisher": "Acme",
+                "kind": "tooling",
+                "patterns": ["*.res"]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("d-dup1.json"),
+            r#"{
+                "id": "acme.dup.x",
+                "name": "Dup One",
+                "version": "1.0.0",
+                "description": "First duplicate",
+                "publisher": "Acme",
+                "kind": "tooling",
+                "patterns": ["*.dup"]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("e-dup2.json"),
+            r#"{
+                "id": "acme.dup.x",
+                "name": "Dup Two",
+                "version": "1.0.0",
+                "description": "Second duplicate",
+                "publisher": "Acme",
+                "kind": "tooling",
+                "patterns": ["*.dup2"]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("f-warn.json"),
+            r#"{
+                "id": "acme.warn.y",
+                "name": "Warn Only",
+                "version": "0.1.0",
+                "kind": "tooling",
+                "patterns": ["*.warn"],
+                "languages": ["notalang"]
+            }"#,
+        )
+        .unwrap();
+        fs::write(dir.join("notes.txt"), "ignored").unwrap();
+
+        let scan = scan_extension_manifests(&root);
+        assert_eq!(scan.scanned_files, 6, "only .json manifests are scanned");
+        let ids: Vec<&str> = scan.manifests.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["acme.dup.x", "acme.warn.y"]);
+
+        let errors: Vec<&ManifestIssue> = scan
+            .issues
+            .iter()
+            .filter(|i| i.severity == ManifestSeverity::Error)
+            .collect();
+        let warnings: Vec<&ManifestIssue> = scan
+            .issues
+            .iter()
+            .filter(|i| i.severity == ManifestSeverity::Warning)
+            .collect();
+        // b-bad-fields also warns about empty publisher/description; f-warn
+        // contributes publisher, description and unknown-language warnings.
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        assert_eq!(
+            warnings.iter().filter(|w| w.file == "b-bad-fields.json").count(),
+            2
+        );
+        assert!(warnings.iter().any(|w| w.file == "f-warn.json" && w.message.contains("publisher")));
+        assert!(warnings.iter().any(|w| w.file == "f-warn.json" && w.message.contains("description")));
+        assert!(warnings.iter().any(|w| w.file == "f-warn.json" && w.message.contains("notalang")));
+        assert!(!errors.iter().any(|e| e.file == "f-warn.json"));
+        assert!(errors.iter().any(|e| e.file == "a-bad-json.json" && e.message.contains("invalid manifest JSON")));
+        assert!(errors.iter().any(|e| e.file == "b-bad-fields.json" && e.message.contains("collides with a built-in")));
+        assert!(errors.iter().any(|e| e.file == "b-bad-fields.json" && e.message.contains("reserved")));
+        assert!(errors.iter().any(|e| e.file == "b-bad-fields.json" && e.message.contains("version")));
+        assert!(errors.iter().any(|e| e.file == "b-bad-fields.json" && e.message.contains("priority")));
+        assert!(errors.iter().any(|e| e.file == "b-bad-fields.json" && e.message.contains("whitespace")));
+        assert!(errors.iter().any(|e| e.file == "c-reserved.json" && e.message.contains("reserved")));
+        assert!(errors.iter().any(|e| e.file == "e-dup2.json" && e.message.contains("duplicate extension id")));
+
+        // Valid manifests still load even when other files fail.
+        let manager = ExtensionManager::load(&root);
+        assert_eq!(manager.manifest_scanned(), 6);
+        assert_eq!(manager.manifest_count(), 2);
+        assert!(manager.get("acme.dup.x").is_some());
+        assert!(manager.get("acme.warn.y").is_some());
+        assert!(manager.get("anuket.lang.rust").is_some());
+        assert!(manager.get("anuket.lang.rust").unwrap().builtin);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_kind_aliases_and_defaults() {
+        let lower: ExtensionManifest = serde_json::from_str(
+            r#"{"id":"acme.k.x","name":"K","version":"1.0.0","kind":"linter","patterns":["*.k"]}"#,
+        )
+        .unwrap();
+        assert_eq!(lower.kind, ExtensionKind::Linter);
+        assert_eq!(lower.priority, 250);
+        assert!(lower.enabled_by_default);
+        assert!(lower.requires_tools.is_empty());
+        let pascal: ExtensionManifest = serde_json::from_str(
+            r#"{"id":"acme.k.x","name":"K","version":"1.0.0","kind":"Linter","patterns":["*.k"]}"#,
+        )
+        .unwrap();
+        assert_eq!(pascal.kind, ExtensionKind::Linter);
+        assert!(serde_json::from_str::<ExtensionManifest>(
+            r#"{"id":"acme.k.x","name":"K","version":"1.0.0","kind":"widget","patterns":["*.k"]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn manifest_reload_picks_up_added_and_removed_files() {
+        let root = temp_root("manifest-reload");
+        let dir = manifest_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        let mut manager = ExtensionManager::load(&root);
+        assert_eq!(manager.manifest_scanned(), 0);
+        assert_eq!(manager.manifest_count(), 0);
+
+        fs::write(dir.join("rust-plus.json"), VALID_MANIFEST).unwrap();
+        manager.reload_from_disk(&root);
+        assert_eq!(manager.manifest_count(), 1);
+        assert!(manager.get("acme.lang.rust-plus").is_some());
+        // Reload preserves explicit overrides written through the manager.
+        manager.reload_from_disk(&root);
+        assert_eq!(manager.manifest_count(), 1);
+
+        fs::remove_file(dir.join("rust-plus.json")).unwrap();
+        manager.reload_from_disk(&root);
+        assert_eq!(manager.manifest_count(), 0);
+        assert!(manager.get("acme.lang.rust-plus").is_none());
+        assert!(manager.manifest_info("acme.lang.rust-plus").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_issues_are_reconciled_into_deduped_notifications() {
+        let root = temp_root("manifest-notify");
+        let dir = manifest_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("broken.json"),
+            r#"{
+                "id": "acme.bad.x",
+                "name": "Bad",
+                "version": "nope",
+                "description": "Broken manifest",
+                "publisher": "Acme",
+                "kind": "tooling",
+                "patterns": ["*.bad"]
+            }"#,
+        )
+        .unwrap();
+        let manager = ExtensionManager::load(&root);
+        assert_eq!(manager.manifest_issues().len(), 1);
+        assert_eq!(manager.manifest_issues()[0].severity, ManifestSeverity::Error);
+
+        let sdk = crate::sdk::SdkSnapshot::default();
+        let mut notifications = crate::notifications::NotificationCenter::load(&root);
+        let first = manager.reconcile(&sdk, &mut notifications);
+        assert!(first.notifications_emitted >= 1);
+        let manifest_alerts = notifications
+            .items()
+            .iter()
+            .filter(|n| n.source == "extensions.manifest-sdk")
+            .count();
+        assert_eq!(manifest_alerts, 1);
+        let alert = notifications
+            .items()
+            .iter()
+            .find(|n| n.source == "extensions.manifest-sdk")
+            .unwrap();
+        assert!(alert.title.contains("broken.json"));
+        assert!(alert.body.contains("invalid version"));
+
+        let second = manager.reconcile(&sdk, &mut notifications);
+        assert_eq!(second.notifications_emitted, 0);
+        let manifest_alerts = notifications
+            .items()
+            .iter()
+            .filter(|n| n.source == "extensions.manifest-sdk")
+            .count();
+        assert_eq!(manifest_alerts, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

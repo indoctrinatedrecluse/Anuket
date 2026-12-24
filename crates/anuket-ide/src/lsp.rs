@@ -201,6 +201,57 @@ pub struct LspCompletionItem {
     pub documentation: Option<String>,
 }
 
+/// A single LSP `TextEdit` (UTF-16 range plus replacement text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    pub range: LspRange,
+    pub new_text: String,
+}
+
+/// Flattened workspace edit: `(uri, range, new_text)` entries applied
+/// back-to-front per file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LspWorkspaceEdit {
+    pub edits: Vec<(String, LspRange, String)>,
+}
+
+/// One symbol returned by `textDocument/documentSymbol`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDocumentSymbol {
+    pub name: String,
+    pub kind: u64,
+    pub detail: Option<String>,
+    pub range: LspRange,
+    pub selection_range: LspRange,
+    pub children: Vec<LspDocumentSymbol>,
+}
+
+/// One workspace symbol returned by `workspace/symbol`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspWorkspaceSymbol {
+    pub name: String,
+    pub kind: u64,
+    pub container: Option<String>,
+    pub path: String,
+    pub range: LspRange,
+}
+
+/// One signature in `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSignature {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<String>,
+}
+
+/// Parsed `textDocument/signatureHelp` result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSignatureHelp {
+    pub signatures: Vec<LspSignature>,
+    pub active_signature: usize,
+    pub active_parameter: usize,
+}
+
 /// Launch description for a language server process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspLaunch {
@@ -514,6 +565,48 @@ pub struct LspCodeAction {
     pub edits: Vec<(String, LspRange, String)>,
 }
 
+/// Collect `(uri, range, new_text)` edits from a `WorkspaceEdit`-shaped value
+/// (`changes` map and/or `documentChanges` array).
+fn collect_workspace_edits(edit: &Value) -> Vec<(String, LspRange, String)> {
+    let mut edits = Vec::new();
+    if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+        for (uri, list) in changes {
+            if let Some(arr) = list.as_array() {
+                for te in arr {
+                    if let (Some(range), Some(new_text)) = (
+                        te.get("range").and_then(parse_range),
+                        te.get("newText").and_then(Value::as_str),
+                    ) {
+                        edits.push((uri.clone(), range, new_text.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(doc_changes) = edit.get("documentChanges").and_then(Value::as_array) {
+        for dc in doc_changes {
+            let Some(uri) = dc
+                .get("textDocument")
+                .and_then(|td| td.get("uri"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if let Some(arr) = dc.get("edits").and_then(Value::as_array) {
+                for te in arr {
+                    if let (Some(range), Some(new_text)) = (
+                        te.get("range").and_then(parse_range),
+                        te.get("newText").and_then(Value::as_str),
+                    ) {
+                        edits.push((uri.to_string(), range, new_text.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    edits
+}
+
 /// Parse a `textDocument/codeAction` JSON-RPC result into typed [`LspCodeAction`]s.
 pub fn parse_code_action_result(result: &Value) -> Vec<LspCodeAction> {
     let Some(items) = result.as_array() else {
@@ -529,44 +622,10 @@ pub fn parse_code_action_result(result: &Value) -> Vec<LspCodeAction> {
             .get("isPreferred")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut edits = Vec::new();
-        if let Some(edit) = item.get("edit") {
-            if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
-                for (uri, list) in changes {
-                    if let Some(arr) = list.as_array() {
-                        for te in arr {
-                            if let (Some(range), Some(new_text)) = (
-                                te.get("range").and_then(parse_range),
-                                te.get("newText").and_then(Value::as_str),
-                            ) {
-                                edits.push((uri.clone(), range, new_text.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(doc_changes) = edit.get("documentChanges").and_then(Value::as_array) {
-                for dc in doc_changes {
-                    let Some(uri) = dc
-                        .get("textDocument")
-                        .and_then(|td| td.get("uri"))
-                        .and_then(Value::as_str)
-                    else {
-                        continue;
-                    };
-                    if let Some(arr) = dc.get("edits").and_then(Value::as_array) {
-                        for te in arr {
-                            if let (Some(range), Some(new_text)) = (
-                                te.get("range").and_then(parse_range),
-                                te.get("newText").and_then(Value::as_str),
-                            ) {
-                                edits.push((uri.to_string(), range, new_text.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let edits = item
+            .get("edit")
+            .map(collect_workspace_edits)
+            .unwrap_or_default();
         out.push(LspCodeAction {
             title: title.to_string(),
             kind,
@@ -575,6 +634,173 @@ pub fn parse_code_action_result(result: &Value) -> Vec<LspCodeAction> {
         });
     }
     out
+}
+
+/// Parse `textDocument/references` (Location[]; LocationLink[] tolerated).
+pub fn parse_references_result(result: &Value) -> Vec<LspLocation> {
+    parse_definition_result(result)
+}
+
+/// Parse a `textDocument/rename` result into a flattened workspace edit.
+pub fn parse_rename_result(result: &Value) -> Option<LspWorkspaceEdit> {
+    if result.is_null() {
+        return None;
+    }
+    let edits = collect_workspace_edits(result);
+    if edits.is_empty() {
+        return None;
+    }
+    Some(LspWorkspaceEdit { edits })
+}
+
+/// Parse `textDocument/formatting` (TextEdit[]).
+pub fn parse_formatting_result(result: &Value) -> Vec<LspTextEdit> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|te| {
+            let range = te.get("range").and_then(parse_range)?;
+            let new_text = te.get("newText").and_then(Value::as_str)?.to_string();
+            Some(LspTextEdit { range, new_text })
+        })
+        .collect()
+}
+
+/// Parse `textDocument/signatureHelp`, including both plain-string and
+/// offset-array parameter labels.
+pub fn parse_signature_help_result(result: &Value) -> Option<LspSignatureHelp> {
+    if result.is_null() {
+        return None;
+    }
+    let raw_signatures = result.get("signatures")?.as_array()?;
+    let mut signatures = Vec::new();
+    for sig in raw_signatures {
+        let Some(label) = sig.get("label").and_then(Value::as_str) else {
+            continue;
+        };
+        let documentation = sig
+            .get("documentation")
+            .map(markup_to_string)
+            .filter(|text| !text.trim().is_empty());
+        let parameters = sig
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map(|params| {
+                params
+                    .iter()
+                    .filter_map(|param| match param.get("label") {
+                        Some(Value::String(text)) => Some(text.clone()),
+                        Some(Value::Array(bounds)) => {
+                            let start = bounds.first().and_then(Value::as_u64)? as usize;
+                            let end = bounds.get(1).and_then(Value::as_u64)? as usize;
+                            label.get(start..end).map(ToOwned::to_owned)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        signatures.push(LspSignature {
+            label: label.to_string(),
+            documentation,
+            parameters,
+        });
+    }
+    if signatures.is_empty() {
+        return None;
+    }
+    let active_signature = result
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(0)
+        .min(signatures.len() - 1);
+    let active_parameter = result
+        .get("activeParameter")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(0);
+    Some(LspSignatureHelp {
+        signatures,
+        active_signature,
+        active_parameter,
+    })
+}
+
+fn parse_document_symbol(value: &Value) -> Option<LspDocumentSymbol> {
+    let name = value.get("name").and_then(Value::as_str)?.to_string();
+    let kind = value.get("kind").and_then(Value::as_u64).unwrap_or(0);
+    let detail = value
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let range = value
+        .get("range")
+        .or_else(|| value.get("location").and_then(|loc| loc.get("range")))
+        .and_then(parse_range);
+    // `SymbolInformation` entries carry a flat `location` instead of ranges.
+    let (range, selection_range) = match range {
+        Some(range) => {
+            let selection = value
+                .get("selectionRange")
+                .and_then(parse_range)
+                .unwrap_or(range);
+            (range, selection)
+        }
+        None => return None,
+    };
+    let children = value
+        .get("children")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(parse_document_symbol).collect())
+        .unwrap_or_default();
+    Some(LspDocumentSymbol {
+        name,
+        kind,
+        detail,
+        range,
+        selection_range,
+        children,
+    })
+}
+
+/// Parse `textDocument/documentSymbol` (hierarchical DocumentSymbol[] or flat
+/// SymbolInformation[]).
+pub fn parse_document_symbols_result(result: &Value) -> Vec<LspDocumentSymbol> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items.iter().filter_map(parse_document_symbol).collect()
+}
+
+/// Parse `workspace/symbol` (SymbolInformation[] or WorkspaceSymbol[]).
+pub fn parse_workspace_symbols_result(result: &Value) -> Vec<LspWorkspaceSymbol> {
+    let Some(items) = result.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_string();
+            let kind = item.get("kind").and_then(Value::as_u64).unwrap_or(0);
+            let container = item
+                .get("containerName")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let location = item.get("location")?;
+            let uri = location.get("uri").and_then(Value::as_str)?;
+            let range = location.get("range").and_then(parse_range)?;
+            Some(LspWorkspaceSymbol {
+                name,
+                kind,
+                container,
+                path: uri_to_path(uri),
+                range,
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -910,6 +1136,93 @@ impl LspClient {
             timeout,
         )
         .map(|result| parse_completion_result(&result))
+        .unwrap_or_default()
+    }
+
+    pub fn references(
+        &self,
+        path: &Path,
+        line: u32,
+        character: u32,
+        timeout: Duration,
+    ) -> Vec<LspLocation> {
+        self.request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": true },
+            }),
+            timeout,
+        )
+        .map(|result| parse_references_result(&result))
+        .unwrap_or_default()
+    }
+
+    pub fn rename(
+        &self,
+        path: &Path,
+        line: u32,
+        character: u32,
+        new_name: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<LspWorkspaceEdit> {
+        let result = self.request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": character },
+                "newName": new_name,
+            }),
+            timeout,
+        )?;
+        parse_rename_result(&result)
+            .ok_or_else(|| anyhow::anyhow!("language server returned no rename edits"))
+    }
+
+    pub fn document_symbols(&self, path: &Path, timeout: Duration) -> Vec<LspDocumentSymbol> {
+        self.request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": path_to_uri(path) } }),
+            timeout,
+        )
+        .map(|result| parse_document_symbols_result(&result))
+        .unwrap_or_default()
+    }
+
+    pub fn workspace_symbols(&self, query: &str, timeout: Duration) -> Vec<LspWorkspaceSymbol> {
+        self.request("workspace/symbol", json!({ "query": query }), timeout)
+            .map(|result| parse_workspace_symbols_result(&result))
+            .unwrap_or_default()
+    }
+
+    pub fn signature_help(
+        &self,
+        path: &Path,
+        line: u32,
+        character: u32,
+        timeout: Duration,
+    ) -> Option<LspSignatureHelp> {
+        let result = self
+            .request(
+                "textDocument/signatureHelp",
+                self.text_document_position(path, line, character),
+                timeout,
+            )
+            .ok()?;
+        parse_signature_help_result(&result)
+    }
+
+    pub fn formatting(&self, path: &Path, timeout: Duration) -> Vec<LspTextEdit> {
+        self.request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "options": { "tabSize": 4, "insertSpaces": true },
+            }),
+            timeout,
+        )
+        .map(|result| parse_formatting_result(&result))
         .unwrap_or_default()
     }
 
@@ -1363,6 +1676,69 @@ impl LspManager {
         client.code_actions(path, line, character, REQUEST_TIMEOUT)
     }
 
+    pub fn references(
+        &self,
+        path: &Path,
+        language_id: &str,
+        line: u32,
+        character: u32,
+    ) -> Vec<LspLocation> {
+        let Some(client) = self.client_for(language_id) else {
+            return Vec::new();
+        };
+        client.references(path, line, character, REQUEST_TIMEOUT)
+    }
+
+    pub fn rename(
+        &self,
+        path: &Path,
+        language_id: &str,
+        line: u32,
+        character: u32,
+        new_name: &str,
+    ) -> anyhow::Result<LspWorkspaceEdit> {
+        let client = self
+            .client_for(language_id)
+            .ok_or_else(|| anyhow::anyhow!("no language server is running for {language_id}"))?;
+        client.rename(path, line, character, new_name, REQUEST_TIMEOUT)
+    }
+
+    pub fn document_symbols(
+        &self,
+        path: &Path,
+        language_id: &str,
+    ) -> Vec<LspDocumentSymbol> {
+        let Some(client) = self.client_for(language_id) else {
+            return Vec::new();
+        };
+        client.document_symbols(path, REQUEST_TIMEOUT)
+    }
+
+    pub fn workspace_symbols(&self, language_id: &str, query: &str) -> Vec<LspWorkspaceSymbol> {
+        let Some(client) = self.client_for(language_id) else {
+            return Vec::new();
+        };
+        client.workspace_symbols(query, REQUEST_TIMEOUT)
+    }
+
+    pub fn signature_help(
+        &self,
+        path: &Path,
+        language_id: &str,
+        line: u32,
+        character: u32,
+    ) -> Option<LspSignatureHelp> {
+        let client = self.client_for(language_id)?;
+        client.signature_help(path, line, character, REQUEST_TIMEOUT)
+    }
+
+    pub fn formatting(&self, path: &Path, language_id: &str) -> Vec<LspTextEdit> {
+        let Some(client) = self.client_for(language_id) else {
+            return Vec::new();
+        };
+        client.formatting(path, REQUEST_TIMEOUT)
+    }
+
     /// Ask every running server to shut down and kill remaining processes.
     pub fn shutdown_all(&self) {
         self.inner.shutdown_all();
@@ -1562,6 +1938,171 @@ mod tests {
 
         assert!(launch_for_language("sql").is_none());
         assert!(launch_for_language("unknown-language").is_none());
+    }
+
+    #[test]
+    fn references_rename_and_formatting_payloads_are_parsed() {
+        let refs = json!([
+            {
+                "uri": "file:///tmp/project/src/main.rs",
+                "range": {
+                    "start": { "line": 2, "character": 4 },
+                    "end": { "line": 2, "character": 7 },
+                },
+            }
+        ]);
+        let locations = parse_references_result(&refs);
+        assert_eq!(locations.len(), 1);
+        assert!(locations[0].path.ends_with("main.rs"));
+        assert_eq!(locations[0].range.start.line, 2);
+
+        let rename = json!({
+            "changes": {
+                "file:///tmp/project/src/main.rs": [
+                    {
+                        "range": {
+                            "start": { "line": 2, "character": 4 },
+                            "end": { "line": 2, "character": 7 },
+                        },
+                        "newText": "total",
+                    }
+                ]
+            },
+            "documentChanges": null,
+        });
+        let edit = parse_rename_result(&rename).expect("rename edit");
+        assert_eq!(edit.edits.len(), 1);
+        assert_eq!(edit.edits[0].0, "file:///tmp/project/src/main.rs");
+        assert_eq!(edit.edits[0].2, "total");
+        assert!(parse_rename_result(&Value::Null).is_none());
+        assert!(parse_rename_result(&json!({ "changes": {} })).is_none());
+
+        let formatting = json!([
+            {
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 3 },
+                },
+                "newText": "fn ",
+            }
+        ]);
+        let edits = parse_formatting_result(&formatting);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "fn ");
+        assert_eq!(edits[0].range.end.character, 3);
+    }
+
+    #[test]
+    fn document_and_workspace_symbols_are_parsed() {
+        let document = json!([
+            {
+                "name": "main",
+                "kind": 12,
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 10, "character": 1 },
+                },
+                "selectionRange": {
+                    "start": { "line": 0, "character": 3 },
+                    "end": { "line": 0, "character": 7 },
+                },
+                "children": [
+                    {
+                        "name": "helper",
+                        "kind": 12,
+                        "range": {
+                            "start": { "line": 2, "character": 4 },
+                            "end": { "line": 5, "character": 5 },
+                        },
+                        "selectionRange": {
+                            "start": { "line": 2, "character": 8 },
+                            "end": { "line": 2, "character": 14 },
+                        },
+                    }
+                ],
+            },
+            {
+                "name": "flat_constant",
+                "kind": 14,
+                "location": {
+                    "uri": "file:///tmp/project/src/lib.rs",
+                    "range": {
+                        "start": { "line": 4, "character": 0 },
+                        "end": { "line": 4, "character": 12 },
+                    },
+                },
+            }
+        ]);
+        let parsed = parse_document_symbols_result(&document);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "main");
+        assert_eq!(parsed[0].selection_range.start.character, 3);
+        assert_eq!(parsed[0].children.len(), 1);
+        assert_eq!(parsed[0].children[0].name, "helper");
+        assert_eq!(parsed[1].name, "flat_constant");
+        assert_eq!(parsed[1].selection_range.start.line, 4);
+
+        let workspace = json!([
+            {
+                "name": "GraphNode",
+                "kind": 23,
+                "containerName": "anuket_ui",
+                "location": {
+                    "uri": "file:///tmp/project/src/graph.rs",
+                    "range": {
+                        "start": { "line": 12, "character": 0 },
+                        "end": { "line": 12, "character": 9 },
+                    },
+                },
+            }
+        ]);
+        let symbols = parse_workspace_symbols_result(&workspace);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "GraphNode");
+        assert_eq!(symbols[0].container.as_deref(), Some("anuket_ui"));
+        assert!(symbols[0].path.ends_with("graph.rs"));
+    }
+
+    #[test]
+    fn signature_help_handles_string_and_offset_parameter_labels() {
+        let result = json!({
+            "signatures": [
+                {
+                    "label": "fn insert(index: usize, value: T)",
+                    "documentation": { "kind": "markdown", "value": "Inserts at `index`." },
+                    "parameters": [
+                        { "label": "index: usize" },
+                        { "label": [24, 32] }
+                    ]
+                },
+                {
+                    "label": "fn insert(value: T)",
+                    "parameters": [ { "label": "value: T" } ]
+                }
+            ],
+            "activeSignature": 0,
+            "activeParameter": 1,
+        });
+        let help = parse_signature_help_result(&result).expect("signature help");
+        assert_eq!(help.signatures.len(), 2);
+        assert_eq!(help.active_signature, 0);
+        assert_eq!(help.active_parameter, 1);
+        assert_eq!(help.signatures[0].parameters[0], "index: usize");
+        assert_eq!(help.signatures[0].parameters[1], "value: T");
+        assert_eq!(
+            help.signatures[0].documentation.as_deref(),
+            Some("Inserts at `index`.")
+        );
+
+        // Out-of-range activeSignature is clamped, empty/null results yield None.
+        let clamped = json!({
+            "signatures": [{ "label": "f(x: i32)", "parameters": [] }],
+            "activeSignature": 9,
+            "activeParameter": 0
+        });
+        assert_eq!(parse_signature_help_result(&clamped).unwrap().active_signature, 0);
+        assert!(parse_signature_help_result(&Value::Null).is_none());
+        assert!(parse_signature_help_result(&json!({ "signatures": [] })).is_none());
     }
 
     #[test]

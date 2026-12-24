@@ -173,6 +173,13 @@ fn calculates_sum() {
     assert!(rendered.contains("callers ("));
     assert!(rendered.contains("add"));
 
+    // Graph report resolved directly by symbol id.
+    let by_id = index.symbol_graph_by_id(&compute.id).expect("by-id report");
+    assert_eq!(by_id.symbol.id, compute.id);
+    assert_eq!(by_id.total_relations(), report.total_relations());
+    assert!(!by_id.is_empty());
+    assert!(index.symbol_graph_by_id("no-such-symbol-id").is_none());
+
     // Full-text search.
     let hits = index.search_text("adds numbers", 5);
     assert!(!hits.is_empty(), "expected a doc-comment hit");
@@ -461,6 +468,184 @@ pub fn refresh() -> usize {
         .items
         .iter()
         .any(|item| item.symbol.as_deref() == Some("build_index")));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn incremental_delta_refreshes_only_changed_files() {
+    let root = temp_repo("incremental");
+    write_file(
+        &root,
+        "src/lib.rs",
+        r#"/// Alpha docs.
+pub fn alpha() -> i32 {
+    1
+}
+
+pub fn beta() -> i32 {
+    alpha()
+}
+"#,
+    );
+    write_file(
+        &root,
+        "src/helper.rs",
+        r#"pub fn helper() -> i32 {
+    2
+}
+"#,
+    );
+    write_file(
+        &root,
+        "src/old.rs",
+        r#"pub fn obsolete_symbol() -> i32 {
+    // obsolete_marker
+    3
+}
+"#,
+    );
+    let mut index = ProjectIndex::build(&root).expect("build index");
+    assert_eq!(index.files_indexed, 3);
+    let alpha_doc = symbol(&index, "alpha").doc.clone();
+
+    let mut watcher = WorkspaceWatcher::new(&root);
+    assert!(watcher.poll().is_empty());
+
+    write_file(
+        &root,
+        "src/lib.rs",
+        r#"/// Alpha docs.
+pub fn alpha() -> i32 {
+    1
+}
+
+pub fn gamma() -> i32 {
+    // gamma_marker
+    alpha()
+}
+"#,
+    );
+    write_file(
+        &root,
+        "src/new.rs",
+        r#"use crate::helper::helper;
+
+pub fn delta_symbol() -> i32 {
+    // delta_marker
+    helper()
+}
+"#,
+    );
+    fs::remove_file(root.join("src/old.rs")).expect("remove old file");
+
+    let delta = watcher.poll();
+    assert_eq!(delta.added, vec!["src/new.rs"]);
+    assert_eq!(delta.modified, vec!["src/lib.rs"]);
+    assert_eq!(delta.removed, vec!["src/old.rs"]);
+
+    let update = index.apply_delta(&delta).expect("apply delta");
+    assert_eq!(update.added, 1);
+    assert_eq!(update.modified, 1);
+    assert_eq!(update.removed, 1);
+    assert_eq!(update.files_indexed, 3);
+    assert_eq!(update.symbols, index.symbols.len());
+    assert_eq!(update.edges, index.edges.len());
+    assert!(update.render().contains("1 added"));
+
+    // Untouched file and modified file symbols reflect the new state.
+    assert_eq!(symbol(&index, "alpha").doc, alpha_doc);
+    assert!(index.find_symbols("beta", true).is_empty());
+    assert!(index.find_symbols("obsolete_symbol", true).is_empty());
+    let gamma = symbol(&index, "gamma").clone();
+    let delta_symbol = symbol(&index, "delta_symbol").clone();
+    let helper = symbol(&index, "helper").clone();
+    let alpha = symbol(&index, "alpha").clone();
+
+    // Rebuilt graph edges point at the updated symbols.
+    assert!(has_edge(
+        &index,
+        &symbol_node(&gamma.id),
+        &symbol_node(&alpha.id),
+        EdgeKind::Calls
+    ));
+    assert!(has_edge(
+        &index,
+        &symbol_node(&delta_symbol.id),
+        &symbol_node(&helper.id),
+        EdgeKind::Calls
+    ));
+    assert!(has_edge(
+        &index,
+        &file_node("src/new.rs"),
+        &file_node("src/helper.rs"),
+        EdgeKind::Imports
+    ));
+    let report = index.symbol_graph("alpha").expect("alpha report");
+    assert!(report.callers.iter().any(|rel| rel.name == "gamma"));
+    assert!(!report.callers.iter().any(|rel| rel.name == "beta"));
+
+    // Documents and the token index were refreshed for changed files only.
+    assert!(index.document("src/old.rs").is_none());
+    assert!(index.document("src/new.rs").is_some());
+    // Query terms also split snake_case, so assert on the removed-file/uniquely
+    // removed tokens rather than on shared subtokens such as `marker`.
+    assert!(index.search_text("obsolete", 5).is_empty());
+    assert!(index
+        .search_text("obsolete_marker", 5)
+        .iter()
+        .all(|hit| hit.file != "src/old.rs"));
+    assert!(index
+        .search_text("delta_marker", 5)
+        .iter()
+        .any(|hit| hit.file == "src/new.rs"));
+    assert!(index.search_text("removed", 5).is_empty());
+    assert!(index
+        .search_text("helper", 5)
+        .iter()
+        .any(|hit| hit.file == "src/helper.rs"));
+
+    // Empty deltas are a no-op.
+    let noop = index.apply_delta(&WatchDelta::default()).expect("noop delta");
+    assert!(noop.is_empty());
+    assert_eq!(noop.files_indexed, 3);
+
+    // A modify entry for a file that no longer exists degrades to a removal.
+    let vanished = WatchDelta {
+        modified: vec!["src/new.rs".to_string()],
+        ..WatchDelta::default()
+    };
+    fs::remove_file(root.join("src/new.rs")).expect("remove new file");
+    let update = index.apply_delta(&vanished).expect("apply vanished");
+    assert_eq!(update.modified, 0);
+    assert_eq!(update.removed, 1);
+    assert_eq!(update.files_indexed, 2);
+    assert!(index.find_symbols("delta_symbol", true).is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn read_source_file_rejects_unsafe_or_skipped_paths() {
+    let root = temp_repo("read-source");
+    write_file(&root, "src/lib.rs", "pub fn ok() {}\n");
+    write_file(&root, "target/artifact.rs", "pub fn skipped() {}\n");
+    write_file(&root, ".hidden/file.rs", "pub fn hidden() {}\n");
+    write_file(&root, "notes.bin", "binary-ish");
+
+    let good = symbols::read_source_file(&root, "src\\lib.rs").expect("valid file");
+    assert_eq!(good.relative, "src/lib.rs");
+    assert_eq!(good.language, "rust");
+    assert!(good.is_code);
+    assert_eq!(good.lines, vec!["pub fn ok() {}"]);
+
+    assert!(symbols::read_source_file(&root, "target/artifact.rs").is_none());
+    assert!(symbols::read_source_file(&root, ".hidden/file.rs").is_none());
+    assert!(symbols::read_source_file(&root, "notes.bin").is_none());
+    assert!(symbols::read_source_file(&root, "src/../src/lib.rs").is_none());
+    assert!(symbols::read_source_file(&root, "src/missing.rs").is_none());
+    let absolute = root.join("src/lib.rs").to_string_lossy().to_string();
+    assert!(symbols::read_source_file(&root, &absolute).is_none());
 
     let _ = fs::remove_dir_all(&root);
 }

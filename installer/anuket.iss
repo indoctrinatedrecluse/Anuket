@@ -3,7 +3,7 @@
 ; Compiled by scripts/build-portable.ps1 after the portable package has been
 ; staged under dist/anuket-v<version>-windows-<arch>-portable/:
 ;
-;   ISCC.exe /DAppVersion=1.5.1 /DArch=x64 installer\anuket.iss
+;   ISCC.exe /DAppVersion=1.6.0 /DArch=x64 installer\anuket.iss
 ;
 ; Options exposed to the user:
 ;   - custom install directory (shown on first install, remembered afterwards)
@@ -19,7 +19,7 @@
 ;       /NORESTART /CLOSEAPPLICATIONS /UPDATE=1 /DIR="<install dir>"
 
 #ifndef AppVersion
-  #define AppVersion "1.5.1"
+  #define AppVersion "1.6.0"
 #endif
 #ifndef Arch
   #define Arch "x64"

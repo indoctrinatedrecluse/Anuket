@@ -38,22 +38,26 @@ pub use context::{
     TextSelection,
 };
 pub use dap::{
-    DapBreakpoint, DapClient, DapDebugState, DapLaunchConfig, DapStackFrame, DapThread,
-    DapVariable, encode_dap_message, parse_stack_frames, parse_threads, parse_variables,
-    read_dap_message,
+    DapBreakpoint, DapClient, DapDebugState, DapEvaluation, DapLaunchConfig, DapStackFrame,
+    DapThread, DapVariable, encode_dap_message, evaluate_arguments, parse_evaluate,
+    parse_stack_frames, parse_threads, parse_variables, read_dap_message,
 };
 pub use diagnostics::{Diagnostic, DiagnosticFix, DiagnosticSeverity, TextEdit};
 pub use extensions::{
-    ConflictAudit, ConflictNote, ExtensionDef, ExtensionKind, ExtensionManager,
-    ExtensionToolchainReport, FileResolution, OverrideIssue, OverrideIssueKind, PatternCollision,
-    ReconcileReport,
+    ConflictAudit, ConflictNote, ExtensionDef, ExtensionKind, ExtensionManager, ExtensionManifest,
+    ExtensionManifestInfo, ExtensionToolchainReport, FileResolution, ManifestIssue, ManifestScan,
+    ManifestSeverity, OverrideIssue, OverrideIssueKind, PatternCollision, ReconcileReport,
+    manifest_dir, scan_extension_manifests, validate_extension_manifest,
 };
 pub use highlight::{HighlightKind, LexState, Span};
 pub use languages::{DetectedFramework, LanguageDef, LexerKind};
 pub use lsp::{
-    LspClient, LspCodeAction, LspCompletionItem, LspHover, LspLaunch, LspLocation, LspManager,
-    LspPosition, LspRange, LspStatus, launch_for_language, parse_code_action_result, path_to_uri,
-    uri_to_path,
+    LspClient, LspCodeAction, LspCompletionItem, LspDocumentSymbol, LspHover, LspLaunch,
+    LspLocation, LspManager, LspPosition, LspRange, LspSignature, LspSignatureHelp, LspStatus,
+    LspTextEdit, LspWorkspaceEdit, LspWorkspaceSymbol, launch_for_language,
+    parse_code_action_result, parse_document_symbols_result, parse_formatting_result,
+    parse_references_result, parse_rename_result, parse_signature_help_result,
+    parse_workspace_symbols_result, path_to_uri, uri_to_path,
 };
 pub use notifications::{
     ActionKind, Notification, NotificationAction, NotificationCategory, NotificationCenter,

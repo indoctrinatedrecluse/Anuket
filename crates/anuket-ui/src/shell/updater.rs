@@ -19,17 +19,17 @@ const RELEASES_URL: &str = "https://github.com/indoctrinatedrecluse/Anuket/relea
 
 fn phase_tone(phase: UpdatePhase) -> (u32, u32, u32) {
     match phase {
-        UpdatePhase::Idle => (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER),
+        UpdatePhase::Idle => (theme::text_muted(), theme::bg_card(), theme::border()),
         UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing => {
-            (theme::PURPLE, theme::PURPLE_SOFT, theme::PURPLE_BORDER)
+            (theme::purple(), theme::purple_soft(), theme::purple_border())
         }
-        UpdatePhase::UpToDate => (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER),
+        UpdatePhase::UpToDate => (theme::green(), theme::green_soft(), theme::green_border()),
         UpdatePhase::Available
         | UpdatePhase::LaunchedInstaller
         | UpdatePhase::DownloadedPortable => {
-            (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+            (theme::amber(), theme::amber_soft(), theme::amber_border())
         }
-        UpdatePhase::Error => (theme::RED, theme::RED_SOFT, theme::RED_BORDER),
+        UpdatePhase::Error => (theme::red(), theme::red_soft(), theme::red_border()),
     }
 }
 
@@ -193,13 +193,13 @@ impl Shell {
         let attention = state.needs_attention();
         let error = state.phase == UpdatePhase::Error;
         let accent = if error {
-            theme::RED
+            theme::red()
         } else if attention {
-            theme::PURPLE
+            theme::purple()
         } else if state.phase == UpdatePhase::UpToDate {
-            theme::GREEN
+            theme::green()
         } else {
-            theme::TEXT_DIM
+            theme::text_dim()
         };
         let label = state.headline();
         let mut indicator = div()
@@ -213,28 +213,28 @@ impl Shell {
             .rounded_md()
             .cursor_pointer()
             .bg(rgb(if open {
-                theme::BG_CARD
+                theme::bg_card()
             } else {
-                theme::BG_PANEL
+                theme::bg_panel()
             }))
             .border_1()
             .border_color(rgb(if open {
-                theme::PURPLE_BORDER
+                theme::purple_border()
             } else if attention || error {
                 accent
             } else {
-                theme::BORDER
+                theme::border()
             }))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
             .child(surface_dot(accent))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(if attention || error {
-                        theme::TEXT
+                        theme::text()
                     } else {
-                        theme::TEXT_SOFT
+                        theme::text_soft()
                     }))
                     .child(label),
             );
@@ -243,7 +243,7 @@ impl Shell {
                 div()
                     .px(px(5.))
                     .rounded_full()
-                    .bg(rgb(theme::PURPLE))
+                    .bg(rgb(theme::purple()))
                     .text_size(px(10.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0xffffff))
@@ -254,8 +254,8 @@ impl Shell {
             indicator = indicator.child(progress_bar(
                 state.download_percent(),
                 52.,
-                theme::PURPLE,
-                theme::BG_INPUT,
+                theme::purple(),
+                theme::bg_input(),
             ));
         }
         indicator.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -275,11 +275,11 @@ impl Shell {
         let attention = state.needs_attention();
         let error = state.phase == UpdatePhase::Error;
         let accent = if error {
-            theme::RED
+            theme::red()
         } else if attention {
-            theme::PURPLE
+            theme::purple()
         } else {
-            theme::TEXT_MUTED
+            theme::text_muted()
         };
         let label = if attention {
             match &state.latest_version {
@@ -305,22 +305,22 @@ impl Shell {
             .rounded_sm()
             .cursor_pointer()
             .bg(rgb(if attention || error {
-                theme::PURPLE_SOFT
+                theme::purple_soft()
             } else {
-                theme::BG_CARD
+                theme::bg_card()
             }))
             .border_1()
             .border_color(rgb(if attention {
-                theme::PURPLE_BORDER
+                theme::purple_border()
             } else if error {
-                theme::RED_BORDER
+                theme::red_border()
             } else {
-                theme::BORDER
+                theme::border()
             }))
             .text_size(px(10.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(accent))
-            .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+            .hover(|style| style.bg(rgb(theme::bg_card_hover())))
             .child(label)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.updater_open(cx);
@@ -347,9 +347,9 @@ impl Shell {
             .px_3()
             .py_2()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -360,7 +360,7 @@ impl Shell {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child("Anuket Updater"),
                     )
                     .child(
@@ -368,13 +368,13 @@ impl Shell {
                             .px_2()
                             .py(px(1.))
                             .rounded_full()
-                            .bg(rgb(theme::BG_CARD))
+                            .bg(rgb(theme::bg_card()))
                             .border_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_color(rgb(theme::border()))
                             .font_family(mono_font())
                             .text_size(px(9.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(format!("v{}", state.current_version)),
                     ),
             )
@@ -386,8 +386,8 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .hover(|style| style.text_color(rgb(theme::TEXT)))
+                    .text_color(rgb(theme::text_muted()))
+                    .hover(|style| style.text_color(rgb(theme::text())))
                     .child("×")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.show_updater = false;
@@ -402,7 +402,7 @@ impl Shell {
             .gap_2()
             .p_3()
             .rounded_md()
-            .bg(rgb(theme::BG_CARD))
+            .bg(rgb(theme::bg_card()))
             .border_1()
             .border_color(rgb(border))
             .child(
@@ -428,7 +428,7 @@ impl Shell {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(match &state.latest_version {
                                 Some(latest) => format!("latest release {}", latest),
                                 None => "not checked yet".to_string(),
@@ -447,9 +447,9 @@ impl Shell {
                             .text_size(px(11.))
                             .line_height(px(17.))
                             .text_color(rgb(if state.phase == UpdatePhase::Error {
-                                theme::RED
+                                theme::red()
                             } else {
-                                theme::TEXT_SOFT
+                                theme::text_soft()
                             }))
                             .child(status_text(state)),
                     ),
@@ -458,8 +458,8 @@ impl Shell {
             status_card = status_card.child(progress_bar(
                 state.download_percent(),
                 430.,
-                theme::PURPLE,
-                theme::BG_INPUT,
+                theme::purple(),
+                theme::bg_input(),
             ));
         }
         if let Some(package) = package_line(state) {
@@ -467,7 +467,7 @@ impl Shell {
                 div()
                     .text_size(px(10.))
                     .font_family(mono_font())
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(truncate(&package, 76)),
             );
         }
@@ -479,7 +479,7 @@ impl Shell {
         status_card = status_card.child(
             div()
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(truncate(&install_line, 82)),
         );
 
@@ -501,9 +501,9 @@ impl Shell {
                 .gap_1()
                 .p_2()
                 .rounded_md()
-                .bg(rgb(theme::BG_INPUT))
+                .bg(rgb(theme::bg_input()))
                 .border_1()
-                .border_color(rgb(theme::BORDER_SOFT))
+                .border_color(rgb(theme::border_soft()))
                 .max_h(px(230.))
                 .overflow_hidden();
             let mut lines = 0usize;
@@ -512,7 +512,7 @@ impl Shell {
                     notes_box = notes_box.child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("…"),
                     );
                     break;
@@ -521,7 +521,7 @@ impl Shell {
                     div()
                         .text_size(px(11.))
                         .line_height(px(16.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(truncate(line.trim(), 96)),
                 );
                 lines += 1;
@@ -541,9 +541,9 @@ impl Shell {
             .px_3()
             .py_2()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_t_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 button("updater-check", "Check for updates", BtnTone::Ghost).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -555,7 +555,7 @@ impl Shell {
             footer = footer.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("Updater worker unavailable"),
             );
         }
@@ -594,7 +594,7 @@ impl Shell {
                     .flex_row()
                     .justify_end()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(match state.phase {
                         UpdatePhase::Checking => "Checking…",
                         UpdatePhase::Downloading => "Downloading…",
@@ -612,9 +612,9 @@ impl Shell {
                 .w(px(470.))
                 .flex()
                 .flex_col()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(theme::bg_panel()))
                 .border_1()
-                .border_color(rgb(theme::BORDER_STRONG))
+                .border_color(rgb(theme::border_strong()))
                 .rounded_md()
                 .overflow_hidden()
                 .font_family(ui_font())

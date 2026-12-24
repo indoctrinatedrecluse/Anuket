@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::shell::controls::{BtnTone, button, text_field};
 use crate::shell::ide::char_input;
-use crate::shell::widgets::truncate;
+use crate::shell::widgets::{mono_font, truncate};
 use crate::shell::Shell;
 use crate::theme;
 use crate::{ShellCommand, ShellUpdate};
@@ -21,9 +21,9 @@ use crate::{ShellCommand, ShellUpdate};
 const PROMPT_MAX_CHARS: usize = 4000;
 
 impl Shell {
-    /// Apply pending controller updates (fresh model snapshots and status
-    /// lines). Returns true when the shell state changed.
-    pub(crate) fn drain_controller_updates(&mut self) -> bool {
+    /// Apply pending controller updates (fresh model snapshots, status lines,
+    /// and file reloads). Returns true when the shell state changed.
+    pub(crate) fn drain_controller_updates(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(controller) = self.controller.clone() else {
             return false;
         };
@@ -41,6 +41,18 @@ impl Shell {
                     if !next.tasks.is_empty() {
                         self.selected_task = self.selected_task.min(next.tasks.len() - 1);
                     }
+                    let pending_key = next.pending_approval.as_ref().map(|pending| {
+                        if pending.call_id.trim().is_empty() {
+                            format!("{}::{}", pending.tool, pending.call_preview)
+                        } else {
+                            pending.call_id.clone()
+                        }
+                    });
+                    if pending_key != self.last_pending_key {
+                        self.last_pending_key = pending_key;
+                        self.show_approval_diff = true;
+                        self.timeline_expanded = false;
+                    }
                     self.model = next;
                     changed = true;
                 }
@@ -48,12 +60,25 @@ impl Shell {
                     self.agent_status = Some(text);
                     changed = true;
                 }
+                ShellUpdate::TaskBoard(board) => {
+                    self.model.task_board = *board;
+                    changed = true;
+                }
+                ShellUpdate::Tests(tests) => {
+                    self.model.test_explorer = *tests;
+                    changed = true;
+                }
+                ShellUpdate::ReloadFiles(paths) => {
+                    if self.reload_ide_files(&paths, cx) {
+                        changed = true;
+                    }
+                }
             }
         }
         changed
     }
 
-    fn controller_dispatch(&mut self, command: ShellCommand, status: &str, cx: &mut Context<Self>) {
+    pub(crate) fn controller_dispatch(&mut self, command: ShellCommand, status: &str, cx: &mut Context<Self>) {
         let Some(controller) = self.controller.clone() else {
             return;
         };
@@ -107,6 +132,49 @@ impl Shell {
 
     pub(crate) fn cancel_agent_run(&mut self, cx: &mut Context<Self>) {
         self.controller_dispatch(ShellCommand::CancelRun, "Cancelling the run…", cx);
+    }
+
+    /// Send a pre-built prompt (used by the inline composer) to the controller.
+    pub(crate) fn send_prompt_text(&mut self, prompt: String, status: &str, cx: &mut Context<Self>) {
+        if self.controller.is_none() {
+            return;
+        }
+        self.controller_dispatch(ShellCommand::SendPrompt(prompt), status, cx);
+    }
+
+    pub(crate) fn create_checkpoint(&mut self, cx: &mut Context<Self>) {
+        if self.controller.is_none() {
+            self.agent_status = Some("Checkpoints need a live agent controller.".to_string());
+            cx.notify();
+            return;
+        }
+        self.controller_dispatch(
+            ShellCommand::CreateCheckpoint("Manual checkpoint".to_string()),
+            "Saving workspace checkpoint…",
+            cx,
+        );
+    }
+
+    pub(crate) fn restore_checkpoint(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.controller.is_none() {
+            self.agent_status = Some("Checkpoints need a live agent controller.".to_string());
+            cx.notify();
+            return;
+        }
+        self.controller_dispatch(
+            ShellCommand::RestoreCheckpoint(id),
+            "Restoring checkpoint…",
+            cx,
+        );
+    }
+
+    pub(crate) fn restore_latest_checkpoint(&mut self, cx: &mut Context<Self>) {
+        let Some(latest) = self.model.checkpoints.first().map(|c| c.id.clone()) else {
+            self.agent_status = Some("No checkpoints captured yet.".to_string());
+            cx.notify();
+            return;
+        };
+        self.restore_checkpoint(latest, cx);
     }
 
     /// Route key presses to the focused prompt composer. Returns false when
@@ -194,15 +262,15 @@ impl Shell {
         };
         let lower = pill_label.to_ascii_lowercase();
         let (pill_fg, pill_bg, pill_border) = if pending.is_some() {
-            (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+            (theme::amber(), theme::amber_soft(), theme::amber_border())
         } else if lower.contains("fail") {
-            (theme::RED, theme::RED_SOFT, theme::RED_BORDER)
+            (theme::red(), theme::red_soft(), theme::red_border())
         } else if running || lower.contains("await") {
-            (theme::PURPLE, theme::PURPLE_SOFT, theme::PURPLE_BORDER)
+            (theme::purple(), theme::purple_soft(), theme::purple_border())
         } else if lower.contains("complete") || lower.contains("idle") {
-            (theme::GREEN, theme::GREEN_SOFT, theme::GREEN_BORDER)
+            (theme::green(), theme::green_soft(), theme::green_border())
         } else {
-            (theme::TEXT_MUTED, theme::BG_CARD, theme::BORDER)
+            (theme::text_muted(), theme::bg_card(), theme::border())
         };
 
         let detail = if let Some(pending) = pending {
@@ -232,7 +300,7 @@ impl Shell {
                     .flex_none()
                     .text_size(px(9.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::PURPLE))
+                    .text_color(rgb(theme::purple()))
                     .child("AGENT"),
             )
             .child(
@@ -254,7 +322,7 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .child(truncate(&detail, 150)),
@@ -280,6 +348,169 @@ impl Shell {
                         this.cancel_agent_run(cx);
                     })),
             );
+        }
+
+        // Diff-first preview of the pending write/edit call so the operator
+        // approves what will actually change, not a tool name.
+        let mut proposal: Option<Div> = None;
+        if let Some(pending) = pending {
+            let has_diff = !pending.proposed_diff.trim().is_empty();
+            let has_payload = has_diff
+                || pending.preview_note.is_some()
+                || !pending.target_files.is_empty()
+                || !pending.arguments.trim().is_empty();
+            if has_payload {
+                let show_diff =
+                    self.show_approval_diff && (has_diff || pending.arguments.trim().is_empty());
+                let file_count = pending.target_files.len();
+                let header_left = if !has_diff && file_count == 0 {
+                    "PROPOSED CHANGE · no file writes".to_string()
+                } else if file_count > 0 {
+                    format!(
+                        "PROPOSED CHANGE · {file_count} file(s) · +{} -{}",
+                        pending.additions, pending.deletions
+                    )
+                } else {
+                    format!(
+                        "PROPOSED CHANGE · +{} -{}",
+                        pending.additions, pending.deletions
+                    )
+                };
+                let toggle_label = if show_diff { "Details" } else { "Diff" };
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(theme::bg_card()))
+                    .border_1()
+                    .border_color(rgb(theme::amber_border()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::amber()))
+                                    .child(header_left),
+                            )
+                            .child(
+                                div()
+                                    .id("agent-approval-toggle")
+                                    .flex_none()
+                                    .px_2()
+                                    .py(px(1.))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::bg_panel()))
+                                    .border_1()
+                                    .border_color(rgb(theme::border()))
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::text_soft()))
+                                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
+                                    .child(toggle_label)
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _window, cx| {
+                                            this.show_approval_diff = !this.show_approval_diff;
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                    );
+                if !pending.target_files.is_empty() {
+                    card = card.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_soft()))
+                            .child(truncate(&pending.target_files.join("  ·  "), 160)),
+                    );
+                }
+                if let Some(note) = &pending.preview_note {
+                    card = card.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::amber()))
+                            .child(truncate(note, 180)),
+                    );
+                }
+                if show_diff && has_diff {
+                    let lines: Vec<&str> = pending.proposed_diff.lines().collect();
+                    let limit = 80usize;
+                    let mut body = div()
+                        .id("agent-approval-diff")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(170.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(rgb(theme::bg_deep()));
+                    for line in lines.iter().take(limit) {
+                        let color = if line.starts_with("+++") || line.starts_with("---") {
+                            theme::text_muted()
+                        } else if line.starts_with('+') {
+                            theme::green()
+                        } else if line.starts_with('-') {
+                            theme::red()
+                        } else if line.starts_with("@@") {
+                            theme::purple()
+                        } else if line.starts_with("diff ") || line.starts_with("index ") {
+                            theme::text_dim()
+                        } else {
+                            theme::text_soft()
+                        };
+                        body = body.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .line_height(px(14.))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_color(rgb(color))
+                                .child((*line).to_string()),
+                        );
+                    }
+                    if lines.len() > limit {
+                        body = body.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::text_muted()))
+                                .child(format!(
+                                    "… {} more line(s) — approve to apply the full change",
+                                    lines.len() - limit
+                                )),
+                        );
+                    }
+                    card = card.child(body);
+                } else if !pending.arguments.trim().is_empty() {
+                    let mut args_box = div()
+                        .id("agent-approval-args")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(110.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(rgb(theme::bg_deep()))
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::text_soft()));
+                    for line in pending.arguments.lines().take(20) {
+                        args_box = args_box.child(div().whitespace_nowrap().child(line.to_string()));
+                    }
+                    card = card.child(args_box);
+                }
+                proposal = Some(card);
+            }
         }
 
         let input_row = div()
@@ -312,19 +543,20 @@ impl Shell {
                     })),
             );
 
-        Some(
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .bg(rgb(theme::BG_PANEL))
-                .border_t_1()
-                .border_color(rgb(theme::BORDER_SOFT))
-                .child(top)
-                .child(input_row),
-        )
+        let mut bar = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .bg(rgb(theme::bg_panel()))
+            .border_t_1()
+            .border_color(rgb(theme::border_soft()))
+            .child(top);
+        if let Some(card) = proposal {
+            bar = bar.child(card);
+        }
+        Some(bar.child(input_row))
     }
 }

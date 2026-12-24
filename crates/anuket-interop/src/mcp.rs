@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -34,6 +35,49 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
+    /// Enabled servers are spawned and listed; disabled ones stay in the
+    /// config file but are skipped by the UI, CLI and agent runtime. Defaults
+    /// to `true`; the file may set `"disabled": true` or `"enabled": false`.
+    pub enabled: bool,
+}
+
+/// Validate a server name used as the `mcpServers` object key.
+pub fn validate_server_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("MCP server name is required".to_string());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("MCP server name must be 64 characters or fewer".to_string());
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!(
+            "MCP server name '{trimmed}' must start with an ASCII letter or digit"
+        ));
+    }
+    if let Some(bad) = chars.find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))) {
+        return Err(format!(
+            "MCP server name '{trimmed}' contains unsupported character '{bad}' (use letters, digits, '-', '_' or '.')"
+        ));
+    }
+    Ok(())
+}
+
+/// Serialize a `cwd` for the config file: paths under the workspace root are
+/// stored relative with forward slashes so the file stays portable.
+fn serialize_cwd(root: &Path, cwd: &Path) -> String {
+    let selected = match cwd.strip_prefix(root) {
+        Ok(relative) => relative,
+        Err(_) => cwd,
+    };
+    let text = selected.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        ".".to_string()
+    } else {
+        text
+    }
 }
 
 /// Parsed MCP configuration.
@@ -43,28 +87,39 @@ pub struct McpConfig {
 }
 
 impl McpConfig {
+    /// Path of the config file that [`load`](Self::load) / [`save`](Self::save)
+    /// use: an existing `.anuket/mcp.json` wins, then an existing root
+    /// `mcp.json`, otherwise `.anuket/mcp.json` is the write target.
+    pub fn config_path(root: &Path) -> PathBuf {
+        for relative in [MCP_CONFIG_RELATIVE, "mcp.json"] {
+            let path = root.join(relative);
+            if path.is_file() {
+                return path;
+            }
+        }
+        root.join(MCP_CONFIG_RELATIVE)
+    }
+
     /// Load `.anuket/mcp.json` (or `mcp.json`) under `root`. Returns an empty
     /// config when neither file exists. Relative `cwd` entries resolve against
     /// `root`.
     pub fn load(root: &Path) -> anyhow::Result<Self> {
-        for relative in [MCP_CONFIG_RELATIVE, "mcp.json"] {
-            let path = root.join(relative);
-            if path.is_file() {
-                let text = std::fs::read_to_string(&path)
-                    .with_context(|| format!("read MCP config {}", path.display()))?;
-                let mut config = Self::parse(&text)
-                    .with_context(|| format!("parse MCP config {}", path.display()))?;
-                for server in &mut config.servers {
-                    if let Some(cwd) = &server.cwd {
-                        if cwd.is_relative() {
-                            server.cwd = Some(root.join(cwd));
-                        }
-                    }
+        let path = Self::config_path(root);
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("read MCP config {}", path.display()))?;
+        let mut config = Self::parse(&text)
+            .with_context(|| format!("parse MCP config {}", path.display()))?;
+        for server in &mut config.servers {
+            if let Some(cwd) = &server.cwd {
+                if cwd.is_relative() {
+                    server.cwd = Some(root.join(cwd));
                 }
-                return Ok(config);
             }
         }
-        Ok(Self::default())
+        Ok(config)
     }
 
     /// Parse the JSON `{ "mcpServers": { ... } }` configuration shape.
@@ -106,20 +161,149 @@ impl McpConfig {
                 .get("cwd")
                 .and_then(Value::as_str)
                 .map(PathBuf::from);
+            let disabled = entry
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let enabled = !disabled
+                && entry
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
             parsed.push(McpServerConfig {
                 name: name.clone(),
                 command: command.to_string(),
                 args,
                 env,
                 cwd,
+                enabled,
             });
         }
         parsed.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Self { servers: parsed })
     }
 
+    /// Persist this config to [`config_path`](Self::config_path), creating the
+    /// directory if needed. Unknown top-level and per-server JSON fields are
+    /// preserved; servers no longer present in `self.servers` are removed. An
+    /// existing unparseable config file is never overwritten.
+    pub fn save(&self, root: &Path) -> anyhow::Result<PathBuf> {
+        let path = Self::config_path(root);
+        let mut doc: Value = if path.is_file() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("read MCP config {}", path.display()))?;
+            let value: Value = serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "parse MCP config {} (refusing to overwrite invalid JSON)",
+                    path.display()
+                )
+            })?;
+            if !value.is_object() {
+                anyhow::bail!(
+                    "MCP config {} must be a JSON object (refusing to overwrite)",
+                    path.display()
+                );
+            }
+            value
+        } else {
+            json!({ "mcpServers": {} })
+        };
+        let root_obj = doc
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("MCP config must be a JSON object"))?;
+        let servers_val = root_obj
+            .entry("mcpServers".to_string())
+            .or_insert_with(|| json!({}));
+        let servers = servers_val
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("MCP config \"mcpServers\" must be a JSON object"))?;
+        servers.retain(|name, _| self.servers.iter().any(|server| &server.name == name));
+        for server in &self.servers {
+            if !servers.get(&server.name).is_some_and(Value::is_object) {
+                servers.insert(server.name.clone(), json!({}));
+            }
+            let entry = servers
+                .get_mut(&server.name)
+                .and_then(Value::as_object_mut)
+                .expect("inserted server object");
+            entry.insert("command".to_string(), json!(server.command));
+            if server.args.is_empty() {
+                entry.remove("args");
+            } else {
+                entry.insert("args".to_string(), json!(server.args));
+            }
+            if server.env.is_empty() {
+                entry.remove("env");
+            } else {
+                entry.insert("env".to_string(), json!(server.env));
+            }
+            match &server.cwd {
+                Some(cwd) => {
+                    entry.insert("cwd".to_string(), json!(serialize_cwd(root, cwd)));
+                }
+                None => {
+                    entry.remove("cwd");
+                }
+            }
+            if server.enabled {
+                entry.remove("disabled");
+                entry.remove("enabled");
+            } else {
+                entry.insert("disabled".to_string(), json!(true));
+                entry.remove("enabled");
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create MCP config directory {}", parent.display()))?;
+        }
+        let mut text = serde_json::to_string_pretty(&doc)?;
+        text.push('\n');
+        std::fs::write(&path, text)
+            .with_context(|| format!("write MCP config {}", path.display()))?;
+        Ok(path)
+    }
+
     pub fn server(&self, name: &str) -> Option<&McpServerConfig> {
         self.servers.iter().find(|server| server.name == name)
+    }
+
+    /// Add a validated server, keeping `servers` sorted by name.
+    pub fn add_server(&mut self, mut server: McpServerConfig) -> anyhow::Result<()> {
+        server.name = server.name.trim().to_string();
+        server.command = server.command.trim().to_string();
+        validate_server_name(&server.name).map_err(|message| anyhow::anyhow!("{message}"))?;
+        if server.command.trim().is_empty() {
+            anyhow::bail!("MCP server '{}' requires a non-empty command", server.name);
+        }
+        if self.servers.iter().any(|existing| existing.name == server.name) {
+            anyhow::bail!("MCP server '{}' already exists", server.name);
+        }
+        self.servers.push(server);
+        self.servers.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(())
+    }
+
+    /// Remove a server by name; returns `true` when one was removed.
+    pub fn remove_server(&mut self, name: &str) -> bool {
+        let before = self.servers.len();
+        self.servers.retain(|server| server.name != name);
+        self.servers.len() != before
+    }
+
+    /// Toggle a server's enabled flag; returns `true` when it changed.
+    pub fn set_server_enabled(&mut self, name: &str, enabled: bool) -> bool {
+        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
+            if server.enabled != enabled {
+                server.enabled = enabled;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.servers.iter().filter(|server| server.enabled).count()
     }
 }
 
@@ -476,6 +660,102 @@ impl McpClient {
     }
 }
 
+/// Default timeout (milliseconds) for `initialize` and `tools/list` during a
+/// probe.
+pub const MCP_PROBE_TIMEOUT_MS: u64 = 10_000;
+
+/// Successful handshake + tool inventory returned by a probe.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpProbeResult {
+    /// Configured server name (the `mcpServers` key).
+    pub server_name: String,
+    pub info: McpInitializeResult,
+    pub tools: Vec<McpTool>,
+    pub latency_ms: u64,
+}
+
+impl McpProbeResult {
+    /// `serverInfo.name` + optional `version`, falling back to the configured
+    /// server name.
+    pub fn server_label(&self) -> String {
+        let name = self
+            .info
+            .server_info
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.server_name);
+        let version = self
+            .info
+            .server_info
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|version| !version.is_empty());
+        match version {
+            Some(version) => format!("{name} {version}"),
+            None => name.to_string(),
+        }
+    }
+}
+
+async fn probe_with_timeout(
+    client: &mut McpClient,
+    timeout_ms: u64,
+) -> anyhow::Result<(McpInitializeResult, Vec<McpTool>)> {
+    let timeout = Duration::from_millis(timeout_ms);
+    let init = tokio::time::timeout(timeout, client.initialize())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "MCP server '{}' timed out after {timeout_ms} ms during initialize",
+                client.server_name()
+            )
+        })??;
+    let tools = tokio::time::timeout(timeout, client.list_tools())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "MCP server '{}' timed out after {timeout_ms} ms during tools/list",
+                client.server_name()
+            )
+        })??;
+    Ok((init, tools))
+}
+
+/// Probe an already-constructed client: handshake, list tools, close, and
+/// report latency. The transport is always closed, even when the probe fails.
+pub async fn probe_mcp_client(mut client: McpClient) -> anyhow::Result<McpProbeResult> {
+    let server_name = client.server_name().to_string();
+    let started = Instant::now();
+    let result = probe_with_timeout(&mut client, MCP_PROBE_TIMEOUT_MS).await;
+    let _ = client.close().await;
+    let (info, tools) = result?;
+    Ok(McpProbeResult {
+        server_name,
+        info,
+        tools,
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Spawn a configured stdio server, handshake, list its tools and close it.
+pub async fn probe_mcp_server(config: &McpServerConfig) -> anyhow::Result<McpProbeResult> {
+    let client = McpClient::spawn(config).await?;
+    probe_mcp_client(client).await
+}
+
+/// Blocking wrapper around [`probe_mcp_server`] for worker threads that are
+/// not part of an async runtime.
+pub fn probe_mcp_server_blocking(config: &McpServerConfig) -> anyhow::Result<McpProbeResult> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("start MCP probe runtime")?;
+    runtime.block_on(probe_mcp_server(config))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,5 +1002,256 @@ mod tests {
             assert_eq!(program, "npx");
             assert_eq!(wrapped, args);
         }
+    }
+
+    struct FailInitTransport {
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl McpTransport for FailInitTransport {
+        async fn send(&mut self, _message: Value) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> anyhow::Result<Option<Value>> {
+            Ok(Some(jsonrpc::error(
+                json!(1),
+                -32603,
+                "handshake exploded",
+            )))
+        }
+
+        async fn close(&mut self) -> anyhow::Result<()> {
+            self.closed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct StallTransport;
+
+    #[async_trait]
+    impl McpTransport for StallTransport {
+        async fn send(&mut self, _message: Value) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> anyhow::Result<Option<Value>> {
+            tokio::time::sleep(Duration::from_millis(2_000)).await;
+            Ok(None)
+        }
+
+        async fn close(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parses_enabled_and_disabled_flags() {
+        let config = McpConfig::parse(
+            r#"{
+                "mcpServers": {
+                    "defaulted": { "command": "a" },
+                    "disabled": { "command": "b", "disabled": true },
+                    "explicit-off": { "command": "c", "enabled": false },
+                    "disabled-wins": { "command": "d", "disabled": true, "enabled": true }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(config.server("defaulted").unwrap().enabled);
+        assert!(!config.server("disabled").unwrap().enabled);
+        assert!(!config.server("explicit-off").unwrap().enabled);
+        assert!(!config.server("disabled-wins").unwrap().enabled);
+        assert_eq!(config.enabled_count(), 1);
+    }
+
+    #[test]
+    fn saves_config_preserving_unknown_fields_and_mutations() {
+        let root = std::env::temp_dir().join(format!(
+            "anuket-mcp-save-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join(".anuket")).unwrap();
+        let path = root.join(".anuket/mcp.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "$schema": "https://example.invalid/mcp.schema.json",
+                "mcpServers": {
+                    "alpha": {
+                        "command": "alpha-server",
+                        "args": ["run", "mcp"],
+                        "cwd": "tools/alpha",
+                        "description": "keep me",
+                        "disabled": false
+                    },
+                    "beta": { "command": "beta-server", "disabled": true }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut config = McpConfig::load(&root).unwrap();
+        assert_eq!(config.enabled_count(), 1);
+        assert!(config.server("alpha").unwrap().enabled);
+        assert!(!config.server("beta").unwrap().enabled);
+
+        assert!(!config.set_server_enabled("alpha", true));
+        assert!(config.set_server_enabled("alpha", false));
+        assert!(config.set_server_enabled("beta", true));
+        assert!(!config.set_server_enabled("missing", true));
+        assert_eq!(McpConfig::config_path(&root), path);
+        assert_eq!(config.save(&root).unwrap(), path);
+
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["$schema"], "https://example.invalid/mcp.schema.json");
+        assert_eq!(raw["mcpServers"]["alpha"]["description"], "keep me");
+        assert_eq!(raw["mcpServers"]["alpha"]["cwd"], "tools/alpha");
+        assert_eq!(raw["mcpServers"]["alpha"]["disabled"], true);
+        assert!(raw["mcpServers"]["beta"].get("disabled").is_none());
+        assert!(raw["mcpServers"]["beta"].get("enabled").is_none());
+
+        let reloaded = McpConfig::load(&root).unwrap();
+        assert!(!reloaded.server("alpha").unwrap().enabled);
+        assert!(reloaded.server("beta").unwrap().enabled);
+        assert_eq!(
+            reloaded.server("alpha").unwrap().cwd.as_deref(),
+            Some(root.join("tools/alpha").as_path())
+        );
+
+        let gamma = McpServerConfig {
+            name: "gamma".to_string(),
+            command: "gamma-server".to_string(),
+            args: vec!["--stdio".to_string()],
+            env: BTreeMap::from([("GAMMA_TOKEN".to_string(), "x".to_string())]),
+            cwd: Some(root.join("tools/gamma")),
+            enabled: true,
+        };
+        config.add_server(gamma.clone()).unwrap();
+        assert!(config.add_server(gamma).is_err());
+        assert!(config.remove_server("alpha"));
+        assert!(!config.remove_server("missing"));
+        config.save(&root).unwrap();
+
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(raw["mcpServers"].get("alpha").is_none());
+        assert_eq!(raw["mcpServers"]["gamma"]["cwd"], "tools/gamma");
+        assert_eq!(raw["mcpServers"]["gamma"]["env"]["GAMMA_TOKEN"], "x");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A root-level legacy `mcp.json` is loaded and updated in place.
+        let legacy = std::env::temp_dir().join(format!(
+            "anuket-mcp-legacy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&legacy).unwrap();
+        let legacy_path = legacy.join("mcp.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"mcpServers":{"solo":{"command":"solo-server"}}}"#,
+        )
+        .unwrap();
+        let mut legacy_config = McpConfig::load(&legacy).unwrap();
+        assert_eq!(McpConfig::config_path(&legacy), legacy_path);
+        assert!(legacy_config.set_server_enabled("solo", false));
+        legacy_config.save(&legacy).unwrap();
+        assert!(!legacy.join(".anuket/mcp.json").exists());
+        assert!(
+            !McpConfig::load(&legacy).unwrap().server("solo").unwrap().enabled
+        );
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn validates_server_names_and_refuses_to_clobber_invalid_config() {
+        assert!(validate_server_name("filesystem").is_ok());
+        assert!(validate_server_name("my-server_1.0").is_ok());
+        assert!(validate_server_name("").is_err());
+        assert!(validate_server_name("-leading").is_err());
+        assert!(validate_server_name("has space").is_err());
+        assert!(validate_server_name(&"a".repeat(65)).is_err());
+
+        let mut config = McpConfig::default();
+        let bad_name = config.add_server(McpServerConfig {
+            name: "-bad".to_string(),
+            command: "server".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            enabled: true,
+        });
+        assert!(bad_name.is_err());
+        let empty_command = config.add_server(McpServerConfig {
+            name: "good".to_string(),
+            command: "   ".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            enabled: true,
+        });
+        assert!(empty_command.is_err());
+        assert!(config.servers.is_empty());
+
+        let root = std::env::temp_dir().join(format!(
+            "anuket-mcp-invalid-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join(".anuket")).unwrap();
+        let path = root.join(".anuket/mcp.json");
+        std::fs::write(&path, "{ this is not json").unwrap();
+        let error = config.save(&root).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("refusing to overwrite"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ this is not json");
+
+        std::fs::write(&path, r#"{"mcpServers": []}"#).unwrap();
+        let error = config.save(&root).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("mcpServers"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"mcpServers": []}"#);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn probe_mcp_client_returns_info_tools_and_label() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let probe = probe_mcp_client(mock_server(sent.clone())).await.unwrap();
+        assert_eq!(probe.server_name, "mock");
+        assert_eq!(probe.server_label(), "mock-mcp 0.1.0");
+        assert_eq!(probe.info.protocol_version, MCP_PROTOCOL_VERSION);
+        assert_eq!(probe.tools.len(), 2);
+        assert_eq!(probe.tools[0].name, "add");
+        assert_eq!(probe.tools[0].description.as_deref(), Some("Add two numbers"));
+        let sent = sent.lock().unwrap();
+        assert!(sent
+            .iter()
+            .any(|message| message.get("method") == Some(&json!("initialize"))));
+        assert!(sent
+            .iter()
+            .any(|message| message.get("method") == Some(&json!("tools/list"))));
+    }
+
+    #[tokio::test]
+    async fn probe_reports_initialize_error_and_times_out() {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client = McpClient::new(
+            "broken",
+            Box::new(FailInitTransport {
+                closed: closed.clone(),
+            }),
+        );
+        let error = probe_mcp_client(client).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("handshake exploded"), "{message}");
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut client = McpClient::new("sleepy", Box::new(StallTransport));
+        let started = Instant::now();
+        let error = probe_with_timeout(&mut client, 40).await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("timed out after 40 ms"), "{message}");
+        assert!(message.contains("initialize"), "{message}");
+        assert!(started.elapsed() < Duration::from_millis(1_500));
     }
 }

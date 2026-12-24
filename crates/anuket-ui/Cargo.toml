@@ -10,8 +10,11 @@ anuket-editor = { workspace = true, features = ["native-editor"] }
 anuket-events.workspace = true
 anuket-git = { workspace = true, optional = true }
 anuket-ide.workspace = true
+anuket-interop = { workspace = true, optional = true }
+anuket-project = { workspace = true, optional = true }
 anuket-terminal = { workspace = true, features = ["pty"], optional = true }
 anyhow.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -23,7 +26,7 @@ gpui_platform = { workspace = true, optional = true, features = ["x11", "wayland
 
 [features]
 default = []
-gpui-shell = ["dep:gpui", "dep:gpui_platform", "dep:anuket-git", "dep:anuket-terminal"]
+gpui-shell = ["dep:gpui", "dep:gpui_platform", "dep:anuket-git", "dep:anuket-terminal", "dep:anuket-project", "dep:anuket-interop"]
 
 [dev-dependencies]
 uuid.workspace = true

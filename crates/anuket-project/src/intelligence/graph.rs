@@ -855,6 +855,22 @@ pub struct SymbolGraphReport {
     pub dependents: Vec<GraphRelation>,
 }
 
+impl SymbolGraphReport {
+    /// Sum of all relation buckets.
+    pub fn total_relations(&self) -> usize {
+        self.callers.len()
+            + self.callees.len()
+            + self.tests.len()
+            + self.dependencies.len()
+            + self.dependents.len()
+    }
+
+    /// True when the symbol has no recorded relations at all.
+    pub fn is_empty(&self) -> bool {
+        self.total_relations() == 0
+    }
+}
+
 /// Resolve `query` to the best matching symbol and collect its relations.
 pub fn symbol_graph(index: &ProjectIndex, query: &str) -> Option<SymbolGraphReport> {
     let query = query.trim();
@@ -868,6 +884,20 @@ pub fn symbol_graph(index: &ProjectIndex, query: &str) -> Option<SymbolGraphRepo
         exact
     };
     let target = matches.first().copied()?;
+    Some(build_graph_report(index, query, target))
+}
+
+/// Collect relations for one exact indexed symbol id.
+pub fn symbol_graph_by_id(index: &ProjectIndex, symbol_id: &str) -> Option<SymbolGraphReport> {
+    let target = index.symbols.iter().find(|symbol| symbol.id == symbol_id)?;
+    Some(build_graph_report(index, &target.name, target))
+}
+
+fn build_graph_report(
+    index: &ProjectIndex,
+    query: &str,
+    target: &ProjectSymbol,
+) -> SymbolGraphReport {
     let target_node = symbol_node(&target.id);
     let target_file_node = file_node(&target.file);
     let symbol_by_node: HashMap<String, &ProjectSymbol> = index
@@ -934,7 +964,7 @@ pub fn symbol_graph(index: &ProjectIndex, query: &str) -> Option<SymbolGraphRepo
     sort_relations(&mut tests);
     sort_relations(&mut dependencies);
     sort_relations(&mut dependents);
-    Some(SymbolGraphReport {
+    SymbolGraphReport {
         query: query.to_string(),
         symbol: target.clone(),
         callers,
@@ -942,7 +972,7 @@ pub fn symbol_graph(index: &ProjectIndex, query: &str) -> Option<SymbolGraphRepo
         tests,
         dependencies,
         dependents,
-    })
+    }
 }
 
 fn symbol_relation(relation: &str, edge: EdgeKind, symbol: &ProjectSymbol) -> GraphRelation {

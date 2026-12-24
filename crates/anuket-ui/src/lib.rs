@@ -3,7 +3,7 @@
 //! The crate exposes a GPUI-independent view model (`UiModel`) that the
 //! application layer populates from persisted sessions, workspace scans and
 //! the event bus. Enabling the `gpui-shell` feature wires the real GPUI
-//! renderer over the seven surfaces plus the persistent activity panel,
+//! renderer over the ten surfaces plus the persistent activity panel,
 //! command palette and updater:
 //!
 //! 1. Development (Oboro-style workspace / explorer / preview / CLI cards)
@@ -13,6 +13,9 @@
 //! 5. IDE (editor, explorer, terminal, extensions, SDK, notifications)
 //! 6. Git Studio (changes, history, branches, stashes, tags, tree, workflows)
 //! 7. API Client (collections, environments, requests, history)
+//! 8. Orchestrator (parallel task board executed in isolated git worktrees)
+//! 9. Tests (test explorer: discovery, targeted runs, failures and output)
+//! 10. Workspace Health (aggregated score, checks and attention queue)
 
 use std::sync::Arc;
 
@@ -23,7 +26,11 @@ use anuket_ide::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod health;
+#[cfg(feature = "gpui-shell")]
+pub mod index_watch;
 pub mod intelligence;
+pub mod prefs;
 pub mod theme;
 
 #[cfg(feature = "gpui-shell")]
@@ -38,6 +45,9 @@ pub enum Surface {
     Ide,
     GitStudio,
     ApiClient,
+    TaskBoard,
+    TestExplorer,
+    WorkspaceHealth,
 }
 
 impl Default for Surface {
@@ -47,7 +57,7 @@ impl Default for Surface {
 }
 
 impl Surface {
-    pub const ALL: [Surface; 7] = [
+    pub const ALL: [Surface; 10] = [
         Surface::Development,
         Surface::AgentCommandCenter,
         Surface::ProjectIntelligence,
@@ -55,6 +65,9 @@ impl Surface {
         Surface::Ide,
         Surface::GitStudio,
         Surface::ApiClient,
+        Surface::TaskBoard,
+        Surface::TestExplorer,
+        Surface::WorkspaceHealth,
     ];
 
     pub fn label(self) -> &'static str {
@@ -66,6 +79,9 @@ impl Surface {
             Surface::Ide => "IDE",
             Surface::GitStudio => "Git Studio",
             Surface::ApiClient => "API Client",
+            Surface::TaskBoard => "Orchestrator",
+            Surface::TestExplorer => "Tests",
+            Surface::WorkspaceHealth => "Health",
         }
     }
 
@@ -79,6 +95,9 @@ impl Surface {
             Surface::Ide => "ide",
             Surface::GitStudio => "git",
             Surface::ApiClient => "api",
+            Surface::TaskBoard => "orchestrator",
+            Surface::TestExplorer => "tests",
+            Surface::WorkspaceHealth => "health",
         }
     }
 
@@ -91,6 +110,9 @@ impl Surface {
             "ide" | "editor" => Some(Surface::Ide),
             "git" | "git_studio" | "studio" => Some(Surface::GitStudio),
             "api" | "api_client" | "http" => Some(Surface::ApiClient),
+            "orchestrator" | "task_board" | "board" | "parallel" => Some(Surface::TaskBoard),
+            "tests" | "test" | "test_explorer" => Some(Surface::TestExplorer),
+            "health" | "workspace_health" | "workspace-health" => Some(Surface::WorkspaceHealth),
             _ => None,
         }
     }
@@ -394,6 +416,37 @@ pub struct TaskSummary {
     pub combined_diff: String,
     /// Conversation transcript projected from persisted messages.
     pub transcript: Vec<MessageView>,
+    /// Chronological execution trace for this task.
+    pub timeline: Vec<TimelineEntry>,
+}
+
+/// One entry in the run timeline (chronological execution trace).
+#[derive(Debug, Clone, Default)]
+pub struct TimelineEntry {
+    pub time: String,
+    pub ts_ms: i64,
+    /// Event type name (`ToolCallRequested`, `ApprovalRequired`, …).
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub tone: Tone,
+    /// Tool call id for tool entries so the UI can open the matching diff.
+    pub call_id: Option<String>,
+    /// Elapsed tool duration when both request and completion were recorded.
+    pub duration_ms: Option<i64>,
+}
+
+/// A captured workspace checkpoint shown in the rollback list.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointView {
+    pub id: String,
+    pub label: String,
+    /// `run` | `edit` | `manual`.
+    pub kind: String,
+    pub created_at: String,
+    pub time_ms: i64,
+    pub files: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -401,6 +454,19 @@ pub struct PendingApprovalView {
     pub tool: String,
     pub reason: String,
     pub call_preview: String,
+    /// Tool call id when known.
+    pub call_id: String,
+    /// Pretty-printed JSON arguments of the pending call.
+    pub arguments: String,
+    /// Workspace-relative files the call would change (diff-first preview).
+    pub target_files: Vec<String>,
+    /// Unified diff the call would produce (empty when the call is not a file
+    /// write or the edit cannot be simulated against current content).
+    pub proposed_diff: String,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Explanation shown when no diff could be produced (e.g. ambiguous edit).
+    pub preview_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -473,6 +539,218 @@ pub struct ProjectScan {
     pub selected_functions: Vec<FunctionInfo>,
 }
 
+/// One editable task in the Orchestrator task board (mirrors the TOML task
+/// file format without depending on core scheduler types).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskBoardSpec {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub depends_on: Vec<String>,
+    pub priority: i32,
+    pub max_steps: Option<usize>,
+}
+
+/// One task row with live scheduler state and run outcome details.
+#[derive(Debug, Clone, Default)]
+pub struct TaskBoardItem {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub depends_on: Vec<String>,
+    pub priority: i32,
+    pub max_steps: Option<usize>,
+    /// `pending` | `running` | `succeeded` | `failed` | `skipped` | `cancelled`
+    pub state: String,
+    pub error: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+    pub changed_files: Vec<String>,
+    pub result: String,
+    pub session_id: Option<String>,
+    pub isolated: bool,
+}
+
+impl TaskBoardItem {
+    pub fn spec(&self) -> TaskBoardSpec {
+        TaskBoardSpec {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            prompt: self.prompt.clone(),
+            depends_on: self.depends_on.clone(),
+            priority: self.priority,
+            max_steps: self.max_steps,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "succeeded" | "failed" | "skipped" | "cancelled"
+        )
+    }
+}
+
+/// Orchestrator task board view model.
+#[derive(Debug, Clone, Default)]
+pub struct TaskBoardView {
+    /// Display path of the task graph file (`.anuket/tasks.toml`).
+    pub tasks_file: String,
+    pub running: bool,
+    pub max_parallel: usize,
+    pub auto_approve: bool,
+    pub items: Vec<TaskBoardItem>,
+    pub elapsed_ms: Option<u64>,
+    /// True once the board has been loaded from disk at least once.
+    pub loaded: bool,
+    /// Parse / IO error from the last file load, when any.
+    pub load_error: Option<String>,
+    /// Outcome line from the most recent finished run.
+    pub last_summary: Option<String>,
+}
+
+impl TaskBoardView {
+    pub fn count(&self, state: &str) -> usize {
+        self.items.iter().filter(|item| item.state == state).count()
+    }
+
+    pub fn total(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn specs(&self) -> Vec<TaskBoardSpec> {
+        self.items.iter().map(TaskBoardItem::spec).collect()
+    }
+
+    pub fn progress_summary(&self) -> String {
+        format!(
+            "{} done · {} running · {} pending · {} failed · {} skipped",
+            self.count("succeeded"),
+            self.count("running"),
+            self.count("pending"),
+            self.count("failed"),
+            self.count("skipped") + self.count("cancelled"),
+        )
+    }
+}
+
+/// Selector for a Test Explorer run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TestRunSelector {
+    /// Run every detected runner.
+    All,
+    /// Run only the runner with this name.
+    Runner(String),
+    /// Run only the case with this id.
+    Case(String),
+}
+
+/// One discovered test case with its latest status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCaseView {
+    pub id: String,
+    pub runner: String,
+    pub framework: String,
+    pub suite: String,
+    pub name: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub filter: String,
+    /// `pending` | `running` | `passed` | `failed` | `ignored`
+    pub status: String,
+    pub duration_ms: Option<u64>,
+    pub message: Option<String>,
+}
+
+impl TestCaseView {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "passed" | "failed" | "ignored")
+    }
+}
+
+/// One detected test runner with latest run stats and console output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestRunnerView {
+    pub name: String,
+    pub language: String,
+    pub framework: String,
+    pub source: String,
+    pub command_line: String,
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
+    pub duration_ms: Option<u64>,
+    pub success: Option<bool>,
+    pub running: bool,
+    /// Bounded raw output from the most recent run.
+    pub output: String,
+}
+
+/// Test Explorer view model (static discovery + live run state).
+#[derive(Debug, Clone, Default)]
+pub struct TestExplorerView {
+    pub runners: Vec<TestRunnerView>,
+    pub cases: Vec<TestCaseView>,
+    pub running: bool,
+    pub active_runner: Option<String>,
+    pub elapsed_ms: Option<u64>,
+    /// Outcome line from the most recent finished run.
+    pub last_run: Option<String>,
+    /// Discovery or run error.
+    pub error: Option<String>,
+    /// True once discovery has run at least once.
+    pub loaded: bool,
+    /// True when discovery stopped at its case or file budget.
+    pub truncated: bool,
+}
+
+impl TestExplorerView {
+    pub fn count(&self, status: &str) -> usize {
+        self.cases.iter().filter(|case| case.status == status).count()
+    }
+
+    pub fn total(&self) -> usize {
+        self.cases.len()
+    }
+
+    pub fn runner(&self, name: &str) -> Option<&TestRunnerView> {
+        self.runners.iter().find(|runner| runner.name == name)
+    }
+
+    pub fn case(&self, id: &str) -> Option<&TestCaseView> {
+        self.cases.iter().find(|case| case.id == id)
+    }
+
+    pub fn cases_for_runner(&self, runner: &str) -> impl Iterator<Item = &TestCaseView> {
+        self.cases.iter().filter(move |case| case.runner == runner)
+    }
+
+    pub fn runner_counts(&self, runner: &str) -> (usize, usize, usize) {
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut ignored = 0usize;
+        for case in self.cases_for_runner(runner) {
+            match case.status.as_str() {
+                "passed" => passed += 1,
+                "failed" => failed += 1,
+                "ignored" => ignored += 1,
+                _ => {}
+            }
+        }
+        (passed, failed, ignored)
+    }
+
+    pub fn progress_summary(&self) -> String {
+        format!(
+            "{} passed · {} failed · {} ignored · {} pending",
+            self.count("passed"),
+            self.count("failed"),
+            self.count("ignored"),
+            self.count("pending"),
+        )
+    }
+}
+
 /// State the shell projects to the screen. The screen is a projection of this
 /// state, never the authoritative document itself (§19.3).
 #[derive(Debug, Clone, Default)]
@@ -516,6 +794,10 @@ pub struct UiModel {
     pub run_review: Option<RunReviewView>,
     pub combined_diff: String,
     pub transcript: Vec<MessageView>,
+    /// Run timeline (chronological execution trace) for the current session.
+    pub timeline: Vec<TimelineEntry>,
+    /// Captured workspace checkpoints for the open project, newest first.
+    pub checkpoints: Vec<CheckpointView>,
     /// BYOK / local provider catalog (separate from subscriptions).
     pub byok_providers: Vec<ProviderOption>,
     /// Account-tied subscription CLI catalog with risk disclosures.
@@ -530,6 +812,10 @@ pub struct UiModel {
     pub sdk: SdkSnapshot,
     /// Focus plan produced when switching from the Agent surface into the IDE.
     pub ide_focus: IdeFocusPlan,
+    /// Orchestrator task board (`.anuket/tasks.toml` + live parallel run state).
+    pub task_board: TaskBoardView,
+    /// Test Explorer (discovered cases, per-run statuses and console output).
+    pub test_explorer: TestExplorerView,
 }
 
 impl UiModel {
@@ -925,6 +1211,26 @@ pub fn activity_from_event(event: &Event) -> ActivityItem {
                 summary.clone(),
             )
         }
+        EventKind::CheckpointCreated {
+            checkpoint_id,
+            label,
+            kind,
+            files,
+        } => (
+            Tone::Info,
+            format!("Checkpoint saved · {kind}"),
+            format!("{label} ({files} file(s), {checkpoint_id})"),
+        ),
+        EventKind::CheckpointRestored {
+            checkpoint_id,
+            label,
+            restored,
+            removed,
+        } => (
+            Tone::Warning,
+            "Checkpoint restored".to_string(),
+            format!("{label}: {restored} restored, {removed} removed ({checkpoint_id})"),
+        ),
     };
     ActivityItem {
         time,
@@ -964,6 +1270,28 @@ pub enum ShellCommand {
     DenyPending,
     /// Cancel the in-flight run, if any.
     CancelRun,
+    /// Capture a manual workspace checkpoint with this label.
+    CreateCheckpoint(String),
+    /// Restore the workspace to the checkpoint with this id.
+    RestoreCheckpoint(String),
+    /// Reload the Orchestrator task graph from `.anuket/tasks.toml`.
+    RefreshTaskBoard,
+    /// Validate and persist an edited task graph to disk.
+    SaveTaskBoard(Vec<TaskBoardSpec>),
+    /// Start a worktree-isolated parallel run of the task graph.
+    StartParallelRun {
+        tasks: Vec<TaskBoardSpec>,
+        max_parallel: usize,
+        auto_approve: bool,
+    },
+    /// Cancel the in-flight parallel run, if any.
+    CancelParallelRun,
+    /// Rediscover test runners and cases for the Test Explorer.
+    RefreshTests,
+    /// Run tests through the Test Explorer engine.
+    RunTests(TestRunSelector),
+    /// Cancel the in-flight test run, if any.
+    CancelTests,
 }
 
 /// Messages pushed from the controller thread into the shell UI.
@@ -973,6 +1301,13 @@ pub enum ShellUpdate {
     Model(Box<UiModel>),
     /// Transient controller status or error line for the agent bar.
     Status(String),
+    /// Workspace files were rewritten on disk (checkpoint restore); open
+    /// editor tabs for these workspace-relative paths should reload.
+    ReloadFiles(Vec<String>),
+    /// Fresh Orchestrator task board snapshot (file load or parallel run).
+    TaskBoard(Box<TaskBoardView>),
+    /// Fresh Test Explorer snapshot (discovery or test run progress).
+    Tests(Box<TestExplorerView>),
 }
 
 /// Bridge between the GPUI shell and the agent runtime. Implemented in the

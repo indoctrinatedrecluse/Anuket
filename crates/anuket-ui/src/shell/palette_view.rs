@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::shell::Shell;
-use crate::shell::widgets::{mono_font, truncate, ui_font};
+use crate::shell::widgets::{mono_font, truncate, ui_font, with_focus_ring};
 use crate::theme;
 
 fn footer_hint(key: &str, label: &str) -> Div {
@@ -20,18 +20,18 @@ fn footer_hint(key: &str, label: &str) -> Div {
                 .px(px(4.))
                 .py(px(1.))
                 .rounded_sm()
-                .bg(rgb(theme::BG_CARD))
+                .bg(rgb(theme::bg_card()))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .font_family(mono_font())
                 .text_size(px(9.))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(key.to_string()),
         )
         .child(
             div()
                 .text_size(px(9.))
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(label.to_string()),
         )
 }
@@ -44,24 +44,26 @@ impl Shell {
         }
         let entries = &self.palette.entries;
         let filtered = &self.palette.filtered;
+        let files_only = self.palette.files_only;
         let total = filtered.len();
         let query = self.palette.query.clone();
         let selected = self.palette.selected;
         let recent = &self.palette.recent;
 
         // ------------------------------------------------------------- header
+        let placeholder = if files_only {
+            "Type a file name to open…"
+        } else {
+            "Type a command, file, tab, branch, API request, extension…"
+        };
         let input_text = if query.is_empty() {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(1.))
-                .child(div().text_color(rgb(theme::PURPLE)).child("▏"))
-                .child(
-                    div()
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .child("Type a command, file, tab, branch, API request, extension…"),
-                )
+                .child(div().text_color(rgb(theme::purple())).child("▏"))
+                .child(div().text_color(rgb(theme::text_dim())).child(placeholder))
         } else {
             div()
                 .flex()
@@ -72,11 +74,11 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_xs()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .whitespace_nowrap()
                         .child(truncate(&query, 78)),
                 )
-                .child(div().text_color(rgb(theme::PURPLE)).child("▏"))
+                .child(div().text_color(rgb(theme::purple())).child("▏"))
         };
 
         let count_chip = if total == 0 {
@@ -84,6 +86,22 @@ impl Shell {
         } else {
             format!("{} / {}", selected.min(total - 1) + 1, total)
         };
+        // The palette always owns keyboard focus while open, so the query box
+        // carries the shared focus ring.
+        let input_box = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .px_2()
+            .py(px(3.))
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme::border_soft()))
+            .child(input_text);
+        let input_box = with_focus_ring(input_box, true);
         let header = div()
             .flex()
             .flex_row()
@@ -92,41 +110,32 @@ impl Shell {
             .px_3()
             .py_2()
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex_none()
                     .font_family(mono_font())
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::PURPLE))
-                    .child(">"),
+                    .text_color(rgb(theme::purple()))
+                    .child(if files_only { "▤" } else { ">" }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(input_text),
-            )
+            .child(input_box)
             .child(
                 div()
                     .flex_none()
                     .px_2()
                     .py(px(1.))
                     .rounded_full()
-                    .bg(rgb(theme::BG_CARD))
+                    .bg(rgb(theme::bg_card()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .font_family(mono_font())
                     .text_size(px(9.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(count_chip),
             );
 
@@ -143,9 +152,18 @@ impl Shell {
 
         if filtered.is_empty() {
             let detail = if query.trim().is_empty() {
-                "The palette catalog is empty for this workspace.".to_string()
+                if files_only {
+                    "No workspace files are indexed yet.".to_string()
+                } else {
+                    "The palette catalog is empty for this workspace.".to_string()
+                }
             } else {
                 format!("Nothing matches \"{}\" — try another keyword", truncate(query.trim(), 40))
+            };
+            let empty_title = if files_only {
+                "No matching workspace files"
+            } else {
+                "No matching commands, files or actions"
             };
             list = list.child(
                 div()
@@ -157,20 +175,20 @@ impl Shell {
                     .child(
                         div()
                             .text_2xl()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("⌕"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
-                            .child("No matching commands, files or actions"),
+                            .text_color(rgb(theme::text_soft()))
+                            .child(empty_title),
                     )
                     .child(
                         div()
                             .text_size(px(10.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(detail),
                     ),
             );
@@ -197,21 +215,21 @@ impl Shell {
                 .rounded_md()
                 .cursor_pointer()
                 .bg(rgb(if is_selected {
-                    theme::PURPLE_SOFT
+                    theme::purple_soft()
                 } else {
-                    theme::BG_PANEL
+                    theme::bg_panel()
                 }))
                 .border_1()
                 .border_color(rgb(if is_selected {
-                    theme::PURPLE_BORDER
+                    theme::purple_border()
                 } else {
-                    theme::BG_PANEL
+                    theme::bg_panel()
                 }))
                 .hover(move |style| {
                     style.bg(rgb(if is_selected {
-                        theme::PURPLE_SOFT
+                        theme::purple_soft()
                     } else {
-                        theme::BG_CARD_HOVER
+                        theme::bg_card_hover()
                     }))
                 })
                 .child(
@@ -223,12 +241,12 @@ impl Shell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(rgb(theme::BG_CARD))
+                        .bg(rgb(theme::bg_card()))
                         .border_1()
                         .border_color(rgb(if is_selected {
                             accent
                         } else {
-                            theme::BORDER
+                            theme::border()
                         }))
                         .text_size(px(11.))
                         .text_color(rgb(accent))
@@ -256,9 +274,9 @@ impl Shell {
                                             FontWeight::MEDIUM
                                         })
                                         .text_color(rgb(if is_selected {
-                                            theme::TEXT
+                                            theme::text()
                                         } else {
-                                            theme::TEXT_SOFT
+                                            theme::text_soft()
                                         }))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
@@ -270,10 +288,10 @@ impl Shell {
                                             .flex_none()
                                             .px(px(4.))
                                             .rounded_sm()
-                                            .bg(rgb(theme::BG_CARD))
+                                            .bg(rgb(theme::bg_card()))
                                             .text_size(px(8.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .text_color(rgb(theme::text_muted()))
                                             .child("RECENT"),
                                     )
                                 }),
@@ -281,7 +299,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(truncate(&entry.subtitle, 98)),
@@ -293,9 +311,9 @@ impl Shell {
                         .px(px(5.))
                         .py(px(1.))
                         .rounded_sm()
-                        .bg(rgb(theme::BG_CARD))
+                        .bg(rgb(theme::bg_card()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::border()))
                         .text_size(px(8.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(accent))
@@ -309,12 +327,12 @@ impl Shell {
                         .px(px(5.))
                         .py(px(1.))
                         .rounded_sm()
-                        .bg(rgb(theme::BG_INPUT))
+                        .bg(rgb(theme::bg_input()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_STRONG))
+                        .border_color(rgb(theme::border_strong()))
                         .font_family(mono_font())
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(key),
                 );
             }
@@ -334,9 +352,9 @@ impl Shell {
             .px_3()
             .py(px(6.))
             .flex_none()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_t_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(
                 div()
                     .flex()
@@ -344,18 +362,19 @@ impl Shell {
                     .items_center()
                     .gap_3()
                     .child(footer_hint("↑↓", "navigate"))
-                    .child(footer_hint("Enter", "run"))
+                    .child(footer_hint("Enter", if files_only { "open" } else { "run" }))
                     .child(footer_hint("Esc", "close"))
                     .child(footer_hint("Ctrl+V", "paste")),
             )
             .child(
                 div()
                     .text_size(px(9.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!(
-                        "{} context · {} entries indexed",
+                        "{} context · {} {} indexed",
                         self.model.active.label(),
-                        entries.len()
+                        entries.len(),
+                        if files_only { "files" } else { "entries" }
                     )),
             );
 
@@ -368,9 +387,9 @@ impl Shell {
             .h(px(520.))
             .flex()
             .flex_col()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::PURPLE_BORDER))
+            .border_color(rgb(theme::purple_border()))
             .rounded_md()
             .overflow_hidden()
             .font_family(ui_font())

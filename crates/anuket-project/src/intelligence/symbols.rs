@@ -12,7 +12,7 @@ use anuket_editor::syntax::{self, OutlineSymbol};
 
 use super::{IndexedDocument, ProjectSymbol, SymbolKind};
 
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
     "node_modules",
@@ -31,10 +31,10 @@ const SKIP_DIRS: &[&str] = &[
     "coverage",
     ".tox",
 ];
-const MAX_FILES: usize = 4_000;
-const MAX_FILE_BYTES: u64 = 1_048_576;
+pub(crate) const MAX_FILES: usize = 4_000;
+pub(crate) const MAX_FILE_BYTES: u64 = 1_048_576;
 const MAX_TOTAL_BYTES: usize = 48 * 1024 * 1024;
-const MAX_DEPTH: usize = 16;
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// One collected source file before it becomes an [`IndexedDocument`].
 pub struct SourceFile {
@@ -142,6 +142,53 @@ fn walk(root: &Path, dir: &Path, depth: usize, files: &mut Vec<SourceFile>, tota
     }
 }
 
+/// Read one supported source file directly for incremental index updates.
+///
+/// Mirrors the walk's guards (hidden entries, skipped directories, extension
+/// filter and size cap) so a delta refresh never admits a file that a full
+/// build would skip, and rejects absolute or parent-traversing paths.
+pub fn read_source_file(root: &Path, relative: &str) -> Option<SourceFile> {
+    let rel = relative.replace('\\', "/");
+    let mut rel_ref = rel.as_str();
+    while let Some(stripped) = rel_ref.strip_prefix("./") {
+        rel_ref = stripped;
+    }
+    let rel = rel_ref;
+    if rel.is_empty() || rel.starts_with('/') || Path::new(rel).is_absolute() {
+        return None;
+    }
+    let segments: Vec<&str> = rel.split('/').collect();
+    for (idx, part) in segments.iter().enumerate() {
+        let is_file = idx + 1 == segments.len();
+        if part.is_empty() || *part == "." || *part == ".." || part.starts_with('.') {
+            return None;
+        }
+        if !is_file && SKIP_DIRS.contains(part) {
+            return None;
+        }
+    }
+    let file_name = *segments.last()?;
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())?;
+    let (language, is_code, is_doc) = language_for_ext(&ext)?;
+    let path = root.join(rel);
+    let metadata = fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+    Some(SourceFile {
+        relative: rel.to_string(),
+        language: language.to_string(),
+        is_code,
+        is_doc,
+        text,
+        lines,
+    })
+}
+
 /// Language metadata for a workspace-relative path: (language, is_code, is_doc).
 pub fn language_for_relative(relative: &str) -> Option<(&'static str, bool, bool)> {
     let file_name = relative.rsplit('/').next().unwrap_or(relative);
@@ -156,7 +203,7 @@ pub fn language_for_relative(relative: &str) -> Option<(&'static str, bool, bool
     language_for_ext(&ext)
 }
 
-fn language_for_ext(ext: &str) -> Option<(&'static str, bool, bool)> {
+pub(crate) fn language_for_ext(ext: &str) -> Option<(&'static str, bool, bool)> {
     Some(match ext {
         "rs" => ("rust", true, false),
         "ts" | "tsx" => ("typescript", true, false),

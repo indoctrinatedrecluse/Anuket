@@ -19,7 +19,7 @@ use anuket_models::{
     ChatMessage, ModelError, ModelProvider, ModelRequest, ModelStreamEvent, RunGuardrails,
     ToolCallRequest,
 };
-use anuket_policy::PolicyEngine;
+use anuket_policy::{Decision, PolicyEngine};
 use anuket_storage::{CompactionRow, PendingApprovalRow, RunReviewRow, Storage};
 use anuket_tools::{ToolCall, ToolExecutor, ToolOutcome};
 use tokio_util::sync::CancellationToken;
@@ -327,6 +327,49 @@ impl Agent {
         self.events.publish(event);
     }
 
+    /// Snapshot the workspace before a run starts so the whole run can be
+    /// rolled back to this point later.
+    fn capture_run_checkpoint(&mut self, label: &str) {
+        let title: String = label
+            .lines()
+            .next()
+            .unwrap_or("run")
+            .chars()
+            .take(60)
+            .collect();
+        let label = format!("Before run: {title}");
+        match self
+            .tools
+            .checkpoint_workspace(&label, "run", Some(&self.session_id.to_string()))
+        {
+            Ok(meta) => self.emit(EventKind::CheckpointCreated {
+                checkpoint_id: meta.id,
+                label: meta.label,
+                kind: meta.kind,
+                files: meta.files.len(),
+            }),
+            Err(err) => tracing::warn!(error = %err, "failed to capture run checkpoint"),
+        }
+    }
+
+    /// Snapshot the target file of a mutating tool call before it executes.
+    fn capture_edit_checkpoint(&mut self, call: &ToolCall, call_id: Uuid) {
+        let session = self.session_id.to_string();
+        match self
+            .tools
+            .checkpoint_before_call(call, Some(&session), &call_id.to_string())
+        {
+            Ok(Some(meta)) => self.emit(EventKind::CheckpointCreated {
+                checkpoint_id: meta.id,
+                label: meta.label,
+                kind: meta.kind,
+                files: meta.files.len(),
+            }),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "failed to capture edit checkpoint"),
+        }
+    }
+
     fn persist_message(&mut self, message: ChatMessage) {
         if let Err(err) = self.storage.append_next_message(self.session_id, &message) {
             tracing::warn!(error = %err, "failed to persist message");
@@ -381,6 +424,8 @@ impl Agent {
             session_id: self.session_id,
         });
 
+        self.capture_run_checkpoint(title);
+
         self.persist_message(ChatMessage::user(prompt));
         self.emit(EventKind::UserMessageAdded {
             session_id: self.session_id,
@@ -426,6 +471,8 @@ impl Agent {
             let _ = self.storage.set_session_status(self.session_id, "running");
         }
 
+        self.capture_run_checkpoint(prompt);
+
         self.persist_message(ChatMessage::user(prompt));
         self.emit(EventKind::UserMessageAdded {
             session_id: self.session_id,
@@ -470,6 +517,15 @@ impl Agent {
                 "tool_calls",
                 format!("{} of {max_tools} tool calls used", self.tool_calls),
             );
+        }
+
+        // Capture a per-edit checkpoint before executing an approved write so
+        // the single file change can be rolled back from the checkpoint list.
+        if matches!(
+            pending.call,
+            ToolCall::WriteFile { .. } | ToolCall::EditFile { .. }
+        ) {
+            self.capture_edit_checkpoint(&pending.call, call_id);
         }
 
         let tools = self.tools.clone();
@@ -836,6 +892,16 @@ impl Agent {
             summary: call.summary(),
             arguments: Some(call.to_arguments()),
         });
+
+        // Capture a per-edit checkpoint before an auto-approved write so the
+        // single file change can be rolled back individually.
+        if matches!(
+            call,
+            ToolCall::WriteFile { .. } | ToolCall::EditFile { .. }
+        ) && self.policy.decide(call.capability(), call.risk()) == Decision::Allow
+        {
+            self.capture_edit_checkpoint(&call, call_id);
+        }
 
         let tools = self.tools.clone();
         let execute_cancel = cancel.child_token();

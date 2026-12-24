@@ -1068,50 +1068,6 @@ async fn settle_approvals(
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct TasksFile {
-    #[serde(default)]
-    tasks: Vec<TaskEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TaskEntry {
-    id: String,
-    #[serde(default)]
-    title: Option<String>,
-    prompt: String,
-    #[serde(default)]
-    depends_on: Vec<String>,
-    #[serde(default)]
-    priority: i32,
-    #[serde(default)]
-    max_steps: Option<usize>,
-}
-
-fn load_tasks_file(path: &Path) -> Result<Vec<anuket_core::scheduler::TaskSpec>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read tasks file {}", path.display()))?;
-    let file: TasksFile = toml::from_str(&text)
-        .with_context(|| format!("parse tasks file {}", path.display()))?;
-    if file.tasks.is_empty() {
-        anyhow::bail!("tasks file {} defines no [[tasks]] entries", path.display());
-    }
-    Ok(file
-        .tasks
-        .into_iter()
-        .map(|entry| {
-            let mut spec = anuket_core::scheduler::TaskSpec::new(entry.id, entry.prompt);
-            if let Some(title) = entry.title {
-                spec.title = title;
-            }
-            spec.depends_on = entry.depends_on;
-            spec.priority = entry.priority;
-            spec.max_steps = entry.max_steps;
-            spec
-        })
-        .collect())
-}
-
 fn print_parallel_report(report: &anuket_core::scheduler::ParallelRunReport) {
     println!(
         "\nParallel run finished in {} ms: {} succeeded, {} failed, {} skipped, {} cancelled",
@@ -1498,9 +1454,20 @@ async fn run_mcp_command(cli: &Cli) -> Result<()> {
         );
     }
     if cli.mcp_list {
+        let enabled: Vec<_> = config
+            .servers
+            .iter()
+            .filter(|server| server.enabled)
+            .collect();
+        if enabled.is_empty() {
+            anyhow::bail!(
+                "all {} configured MCP server(s) are disabled (remove \"disabled\" or set \"enabled\": true)",
+                config.servers.len()
+            );
+        }
         let mut listed = 0usize;
         let mut failed = 0usize;
-        for server in &config.servers {
+        for server in enabled {
             match list_mcp_server(server).await {
                 Ok(()) => listed += 1,
                 Err(error) => {
@@ -1510,7 +1477,7 @@ async fn run_mcp_command(cli: &Cli) -> Result<()> {
             }
         }
         if listed == 0 {
-            anyhow::bail!("all {failed} configured MCP server(s) failed");
+            anyhow::bail!("all {failed} enabled MCP server(s) failed");
         }
         return Ok(());
     }
@@ -1524,6 +1491,12 @@ async fn run_mcp_command(cli: &Cli) -> Result<()> {
     let server = config
         .server(server_name)
         .ok_or_else(|| anyhow::anyhow!("unknown MCP server '{server_name}'"))?;
+    if !server.enabled {
+        anyhow::bail!(
+            "MCP server '{server_name}' is disabled in {}",
+            anuket_interop::mcp::McpConfig::config_path(&cli.root).display()
+        );
+    }
     let arguments: serde_json::Value = match &cli.mcp_input {
         Some(input) => serde_json::from_str(input)
             .with_context(|| format!("--mcp-input is not valid JSON: {input}"))?,
@@ -2392,7 +2365,7 @@ async fn main() -> Result<()> {
 
     // ---- Parallel agent path (worktree-isolated tasks) ----
     if let Some(tasks_path) = &cli.tasks {
-        let tasks = load_tasks_file(tasks_path)?;
+        let tasks = anuket_core::scheduler::load_tasks_file(tasks_path)?;
         let config = anuket_core::scheduler::SchedulerConfig {
             max_parallel: cli
                 .parallel

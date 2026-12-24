@@ -16,12 +16,12 @@ fn capability_pill(label: &str, on: bool) -> Div {
         .px_1()
         .py(px(1.))
         .rounded_sm()
-        .bg(rgb(if on { theme::GREEN_SOFT } else { theme::BG_DEEP }))
+        .bg(rgb(if on { theme::green_soft() } else { theme::bg_deep() }))
         .border_1()
-        .border_color(rgb(if on { theme::GREEN_BORDER } else { theme::BORDER_SOFT }))
+        .border_color(rgb(if on { theme::green_border() } else { theme::border_soft() }))
         .text_size(px(9.))
         .font_family(mono_font())
-        .text_color(rgb(if on { theme::GREEN } else { theme::TEXT_DIM }))
+        .text_color(rgb(if on { theme::green() } else { theme::text_dim() }))
         .child(format!("{}{label}", if on { "+" } else { "-" }))
 }
 
@@ -55,22 +55,22 @@ fn capability_pills(caps: &CapabilityBadges) -> Div {
         .child(capability_pill("parallel", caps.parallel_execution))
         .child(capability_chip(
             caps.bridge_badge(),
-            theme::BLUE,
-            theme::BLUE_SOFT,
-            theme::BORDER,
+            theme::blue(),
+            theme::blue_soft(),
+            theme::border(),
         ))
         .child(capability_chip(
             caps.schema_badge(),
-            theme::PURPLE,
-            theme::BG_DEEP,
-            theme::BORDER_SOFT,
+            theme::purple(),
+            theme::bg_deep(),
+            theme::border_soft(),
         ));
     if let Some(window) = caps.context_label() {
         row = row.child(capability_chip(
             format!("ctx:{window}"),
-            theme::CYAN,
-            theme::BG_DEEP,
-            theme::BORDER_SOFT,
+            theme::cyan(),
+            theme::bg_deep(),
+            theme::border_soft(),
         ));
     }
     row
@@ -80,7 +80,7 @@ fn matrix_header_cell(label: &'static str, width: f32) -> Div {
     div()
         .w(px(width))
         .text_center()
-        .text_color(rgb(theme::TEXT_DIM))
+        .text_color(rgb(theme::text_dim()))
         .child(label)
 }
 
@@ -88,7 +88,7 @@ fn matrix_flag_cell(on: bool, width: f32) -> Div {
     div()
         .w(px(width))
         .text_center()
-        .text_color(rgb(if on { theme::GREEN } else { theme::TEXT_DIM }))
+        .text_color(rgb(if on { theme::green() } else { theme::text_dim() }))
         .child(if on { "●" } else { "·" })
 }
 
@@ -104,7 +104,7 @@ fn matrix_row(id: &str, active: bool, active_color: u32, caps: &CapabilityBadges
             div()
                 .flex_1()
                 .min_w_0()
-                .text_color(rgb(if active { active_color } else { theme::TEXT_MUTED }))
+                .text_color(rgb(if active { active_color } else { theme::text_muted() }))
                 .child(truncate(id, 22)),
         )
         .child(matrix_flag_cell(caps.streaming, 18.))
@@ -117,14 +117,14 @@ fn matrix_row(id: &str, active: bool, active_color: u32, caps: &CapabilityBadges
             div()
                 .w(px(30.))
                 .text_center()
-                .text_color(rgb(theme::CYAN))
+                .text_color(rgb(theme::cyan()))
                 .child(caps.bridge_short()),
         )
         .child(
             div()
                 .w(px(26.))
                 .text_center()
-                .text_color(rgb(theme::PURPLE))
+                .text_color(rgb(theme::purple()))
                 .child(caps.schema_short()),
         )
         .child(
@@ -132,9 +132,9 @@ fn matrix_row(id: &str, active: bool, active_color: u32, caps: &CapabilityBadges
                 .w(px(28.))
                 .text_center()
                 .text_color(rgb(if caps.context_window.is_some() {
-                    theme::CYAN
+                    theme::cyan()
                 } else {
-                    theme::TEXT_DIM
+                    theme::text_dim()
                 }))
                 .child(caps.context_label().unwrap_or_else(|| "-".to_string())),
         )
@@ -152,7 +152,7 @@ impl Shell {
             .px_3()
             .py_2()
             .border_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(
                 div()
                     .flex()
@@ -165,7 +165,7 @@ impl Shell {
                             .text_xs()
                             .font_family(ui_font())
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("MODELS"),
                     ),
             )
@@ -173,7 +173,7 @@ impl Shell {
                 div()
                     .text_xs()
                     .font_family(mono_font())
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!(
                         "{} BYOK · {} subs",
                         self.model.byok_providers.len(),
@@ -200,24 +200,24 @@ impl Shell {
                 .p_2()
                 .rounded_md()
                 .bg(rgb(if is_subscription {
-                    theme::AMBER_SOFT
+                    theme::amber_soft()
                 } else {
-                    theme::BG_CARD
+                    theme::bg_card()
                 }))
                 .border_1()
                 .border_color(rgb(if is_subscription {
-                    theme::AMBER_BORDER
+                    theme::amber_border()
                 } else {
-                    theme::BORDER
+                    theme::border()
                 }))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(if is_subscription {
-                            theme::AMBER
+                            theme::amber()
                         } else {
-                            theme::TEXT
+                            theme::text()
                         }))
                         .child(if is_subscription {
                             "ACTIVE · SUBSCRIPTION CLI (account-tied)"
@@ -229,7 +229,7 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(truncate(
                             &format!("{} · {}", self.model.provider, self.model.model),
                             40,
@@ -255,7 +255,7 @@ impl Shell {
                             .pt_1()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("capabilities unavailable for custom provider"),
                     }
                 }),
@@ -274,19 +274,19 @@ impl Shell {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(dot(theme::ACCENT_GREEN, 6.))
+                        .child(dot(theme::accent_green(), 6.))
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(theme::text_soft()))
                                 .child("BYOK / LOCAL PROVIDERS"),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child("API-key or local endpoints. Select with --provider <ID> or [provider] in anuket.toml."),
                 ),
         );
@@ -314,15 +314,15 @@ impl Shell {
                     .p_2()
                     .rounded_md()
                     .bg(rgb(if option.active {
-                        theme::BG_CARD_HOVER
+                        theme::bg_card_hover()
                     } else {
-                        theme::BG_CARD
+                        theme::bg_card()
                     }))
                     .border_1()
                     .border_color(rgb(if option.active {
-                        theme::ACCENT_GREEN
+                        theme::accent_green()
                     } else {
-                        theme::BORDER_SOFT
+                        theme::border_soft()
                     }))
                     .child(
                         div()
@@ -335,7 +335,7 @@ impl Shell {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::text()))
                                     .child(truncate(&option.id, 28)),
                             )
                             .child(
@@ -343,9 +343,9 @@ impl Shell {
                                     .font_family(mono_font())
                                     .text_xs()
                                     .text_color(rgb(if option.active {
-                                        theme::ACCENT_GREEN
+                                        theme::accent_green()
                                     } else {
-                                        theme::TEXT_DIM
+                                        theme::text_dim()
                                     }))
                                     .child(badges.join(" · ")),
                             ),
@@ -353,14 +353,14 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(truncate(&option.label, 40)),
                     )
                     .child(
                         div()
                             .font_family(mono_font())
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(truncate(
                                 &format!("{} · {}", option.protocol, option.endpoint),
                                 44,
@@ -370,7 +370,7 @@ impl Shell {
                         div()
                             .font_family(mono_font())
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(truncate(&format!("model: {}", option.default_model), 44)),
                     )
                     .child(capability_pills(&option.capabilities)),
@@ -386,56 +386,56 @@ impl Shell {
                 .mt_2()
                 .pt_2()
                 .border_1()
-                .border_color(rgb(theme::AMBER_BORDER))
+                .border_color(rgb(theme::amber_border()))
                 .rounded_md()
                 .p_2()
-                .bg(rgb(theme::AMBER_SOFT))
+                .bg(rgb(theme::amber_soft()))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(dot(theme::AMBER, 6.))
+                        .child(dot(theme::amber(), 6.))
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::AMBER))
+                                .text_color(rgb(theme::amber()))
                                 .child("SUBSCRIPTIONS · ACCOUNT-TIED CLIs"),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child("Separate from BYOK. These wrap official CLI binaries you installed and signed into with your own account, using only documented ACP/headless entry points. Anuket never reads, extracts or replays credentials."),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("Terms and rate limits vary by provider and plan. Read each risk notice below before running; high-risk approaches are intentionally not shipped."),
                 ),
         );
         for option in &self.model.subscriptions {
             let (risk_fg, risk_bg, risk_border) = if option.risk_level == "low" {
                 (
-                    theme::ACCENT_GREEN,
-                    theme::GREEN_SOFT,
-                    theme::ACCENT_GREEN,
+                    theme::accent_green(),
+                    theme::green_soft(),
+                    theme::accent_green(),
                 )
             } else {
-                (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+                (theme::amber(), theme::amber_soft(), theme::amber_border())
             };
             let (ack_fg, ack_bg, ack_border) = if option.ack_accepted {
                 (
-                    theme::ACCENT_GREEN,
-                    theme::GREEN_SOFT,
-                    theme::ACCENT_GREEN,
+                    theme::accent_green(),
+                    theme::green_soft(),
+                    theme::accent_green(),
                 )
             } else {
-                (theme::AMBER, theme::AMBER_SOFT, theme::AMBER_BORDER)
+                (theme::amber(), theme::amber_soft(), theme::amber_border())
             };
             body = body.child(
                 div()
@@ -445,15 +445,15 @@ impl Shell {
                     .p_2()
                     .rounded_md()
                     .bg(rgb(if option.active {
-                        theme::BG_CARD_HOVER
+                        theme::bg_card_hover()
                     } else {
-                        theme::BG_CARD
+                        theme::bg_card()
                     }))
                     .border_1()
                     .border_color(rgb(if option.active {
-                        theme::AMBER
+                        theme::amber()
                     } else {
-                        theme::BORDER_SOFT
+                        theme::border_soft()
                     }))
                     .child(
                         div()
@@ -466,7 +466,7 @@ impl Shell {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::text()))
                                     .child(truncate(&option.id, 22)),
                             )
                             .child(
@@ -494,10 +494,10 @@ impl Shell {
                                                 .px_2()
                                                 .py(px(2.))
                                                 .rounded_sm()
-                                                .bg(rgb(theme::BG_DEEP))
+                                                .bg(rgb(theme::bg_deep()))
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(theme::TEXT))
+                                                .text_color(rgb(theme::text()))
                                                 .child("ACTIVE"),
                                         )
                                     }),
@@ -506,7 +506,7 @@ impl Shell {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(truncate(&option.label, 40)),
                     )
                     .child(
@@ -531,7 +531,7 @@ impl Shell {
                                 div()
                                     .font_family(mono_font())
                                     .text_xs()
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(format!("mode: {}", option.mode)),
                             ),
                     )
@@ -539,26 +539,26 @@ impl Shell {
                         div()
                             .font_family(mono_font())
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(truncate(&format!("binaries: {}", option.commands), 44)),
                     )
                     .child(
                         div()
                             .text_xs()
                             .line_height(px(16.))
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(option.risk_notice.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(truncate(&format!("install: {}", option.install_hint), 90)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(truncate(&format!("auth: {}", option.auth_hint), 90)),
                     )
                     .child(capability_pills(&option.capabilities).pt_1()),
@@ -586,9 +586,9 @@ impl Shell {
             .gap_1()
             .p_2()
             .rounded_md()
-            .bg(rgb(theme::BG_DEEP))
+            .bg(rgb(theme::bg_deep()))
             .border_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(
                 div()
                     .flex()
@@ -599,14 +599,14 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("Capability Matrix"),
                     )
                     .child(
                         div()
                             .font_family(mono_font())
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(format!(
                                 "{byok_tools}/{byok_total} tools · {sub_stream}/{sub_total} stream"
                             )),
@@ -635,14 +635,14 @@ impl Shell {
                     .pt_1()
                     .text_size(px(9.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child("BYOK / LOCAL"),
             );
         for opt in &self.model.byok_providers {
             matrix = matrix.child(matrix_row(
                 &opt.id,
                 opt.active,
-                theme::PURPLE,
+                theme::purple(),
                 &opt.capabilities,
             ));
         }
@@ -651,14 +651,14 @@ impl Shell {
                 .pt_1()
                 .text_size(px(9.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::AMBER))
+                .text_color(rgb(theme::amber()))
                 .child("SUBSCRIPTIONS"),
         );
         for sub in &self.model.subscriptions {
             matrix = matrix.child(matrix_row(
                 &sub.id,
                 sub.active,
-                theme::AMBER,
+                theme::amber(),
                 &sub.capabilities,
             ));
         }
@@ -671,26 +671,26 @@ impl Shell {
                 .gap_1()
                 .p_2()
                 .rounded_md()
-                .bg(rgb(theme::BG_DEEP))
+                .bg(rgb(theme::bg_deep()))
                 .border_1()
-                .border_color(rgb(theme::BORDER_SOFT))
+                .border_color(rgb(theme::border_soft()))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child("Subscription safety"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("First use requires acknowledging the risk notice (anuket --subscription <id> --accept-subscription-risk). Acknowledgements are stored per kind and version in the local database."),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("Tool writes are rejected unless --allow-subscription-writes or --auto-approve is passed. Usage guardrails (call/tool/time/token budgets) apply per run."),
                 ),
         );
@@ -701,9 +701,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .font_family(ui_font())
             .child(header)
             .child(body)

@@ -33,10 +33,48 @@ impl GitService {
     /// Run git capturing success, stdout and stderr without failing on a
     /// non-zero exit code.
     pub(crate) fn git_output(&self, args: &[&str]) -> anyhow::Result<(bool, String, String)> {
-        let out = Command::new("git")
+        self.git_env_output(args, &[])
+    }
+
+    /// Like [`Self::git_output`] but with extra environment variables.
+    pub(crate) fn git_env_output(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> anyhow::Result<(bool, String, String)> {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(&self.root);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        let out = cmd.output()?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+
+    /// Run git with `input` piped to stdin (used for `git apply`).
+    pub(crate) fn git_with_input(
+        &self,
+        args: &[&str],
+        input: &str,
+    ) -> anyhow::Result<(bool, String, String)> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut child = Command::new("git")
             .args(args)
             .current_dir(&self.root)
-            .output()?;
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let out = child.wait_with_output()?;
         Ok((
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).into_owned(),

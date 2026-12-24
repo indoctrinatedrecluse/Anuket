@@ -19,7 +19,7 @@ impl Shell {
             .px_3()
             .py_2()
             .border_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .child(
                 div()
                     .flex()
@@ -32,7 +32,7 @@ impl Shell {
                             .text_xs()
                             .font_family(ui_font())
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child("ACTIVITY"),
                     ),
             )
@@ -50,8 +50,8 @@ impl Shell {
                             .cursor_pointer()
                             .font_family(mono_font())
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_DIM))
-                            .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                            .text_color(rgb(theme::text_dim()))
+                            .hover(|s| s.bg(rgb(theme::bg_card())).text_color(rgb(theme::text())))
                             .child("−")
                             .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                                 this.layout.activity_width -= 36.0;
@@ -68,8 +68,8 @@ impl Shell {
                             .cursor_pointer()
                             .font_family(mono_font())
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_DIM))
-                            .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                            .text_color(rgb(theme::text_dim()))
+                            .hover(|s| s.bg(rgb(theme::bg_card())).text_color(rgb(theme::text())))
                             .child("+")
                             .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                                 this.layout.activity_width += 36.0;
@@ -82,7 +82,7 @@ impl Shell {
                         div()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(format!("{} events", self.model.activity_items.len())),
                     ),
             );
@@ -105,33 +105,33 @@ impl Shell {
                     .gap_1()
                     .p_2()
                     .rounded_md()
-                    .bg(rgb(theme::AMBER_SOFT))
+                    .bg(rgb(theme::amber_soft()))
                     .border_1()
-                    .border_color(rgb(theme::AMBER_BORDER))
+                    .border_color(rgb(theme::amber_border()))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::AMBER))
+                            .text_color(rgb(theme::amber()))
                             .child(format!("APPROVAL REQUIRED · {}", pending.tool.to_uppercase())),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(truncate(&pending.reason, 160)),
                     )
                     .child(
                         div()
                             .font_family(MONO_FONT)
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(truncate(&pending.call_preview, 150)),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child("Awaiting decision — resume the session with --auto-approve to grant (otherwise denied)."),
                     ),
             );
@@ -142,7 +142,7 @@ impl Shell {
                 div()
                     .p_3()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("No events yet. Run a task to stream durable events here."),
             );
         }
@@ -177,7 +177,7 @@ impl Shell {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT))
+                                            .text_color(rgb(theme::text()))
                                             .child(truncate(&item.title, 30)),
                                     ),
                             )
@@ -185,21 +185,21 @@ impl Shell {
                                 div()
                                     .text_xs()
                                     .font_family(mono_font())
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(item.time.clone()),
                             ),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(truncate(&item.detail, 110)),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(format!("#{:<2} {}", idx + 1, item.kind)),
                     ),
             );
@@ -211,9 +211,9 @@ impl Shell {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .font_family(ui_font())
             .child(header)
             .child(body)

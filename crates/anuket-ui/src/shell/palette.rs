@@ -15,16 +15,17 @@ use gpui::{Context, KeyDownEvent, ScrollHandle, point, px};
 
 use crate::Surface;
 use crate::shell::Shell;
-use crate::shell::git_studio::{GitTab, git_age};
-use crate::shell::ide::{IdeFocus, IdePanel, char_input};
+use crate::shell::git_studio::{GitFocus, GitTab, git_age};
+use crate::shell::ide::{IdePanel, char_input};
 use crate::shell::widgets::truncate;
 use crate::theme;
 
 const MAX_RESULTS: usize = 250;
 const MAX_RECENT: usize = 12;
 
-const SURFACE_KEYS: [&str; 7] = [
-    "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7",
+const SURFACE_KEYS: [&str; 10] = [
+    "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6", "Ctrl+7", "Ctrl+8", "Ctrl+9",
+    "Ctrl+0",
 ];
 
 const NOTIFICATION_CATEGORIES: [NotificationCategory; 13] = [
@@ -93,6 +94,8 @@ impl PaletteEntry {
 
 pub(crate) struct PaletteState {
     pub(crate) open: bool,
+    /// Quick-open mode: catalog contains only workspace files.
+    pub(crate) files_only: bool,
     pub(crate) query: String,
     pub(crate) selected: usize,
     pub(crate) entries: Vec<PaletteEntry>,
@@ -105,6 +108,7 @@ impl PaletteState {
     pub(crate) fn new() -> Self {
         Self {
             open: false,
+            files_only: false,
             query: String::new(),
             selected: 0,
             entries: Vec::new(),
@@ -242,12 +246,12 @@ fn command_entry(
     key: Option<&'static str>,
     keywords: &str,
 ) -> PaletteEntry {
-    PaletteEntry::new(id, title, subtitle, "Command", key, "⌘", theme::PURPLE)
+    PaletteEntry::new(id, title, subtitle, "Command", key, "⌘", theme::purple())
         .keywords(format!("command action {keywords}"))
 }
 
 fn git_entry(id: String, title: String, subtitle: String, keywords: String) -> PaletteEntry {
-    PaletteEntry::new(id, title, subtitle, "Git", None, "◈", theme::ORANGE)
+    PaletteEntry::new(id, title, subtitle, "Git", None, "◈", theme::orange())
         .keywords(format!("git {keywords}"))
 }
 
@@ -258,18 +262,23 @@ fn api_entry(
     key: Option<&'static str>,
     keywords: String,
 ) -> PaletteEntry {
-    PaletteEntry::new(id, title, subtitle, "API", key, "⇢", theme::CYAN)
+    PaletteEntry::new(id, title, subtitle, "API", key, "⇢", theme::cyan())
         .keywords(format!("api http rest {keywords}"))
 }
 
 fn extension_entry(id: String, title: String, subtitle: String, keywords: String) -> PaletteEntry {
-    PaletteEntry::new(id, title, subtitle, "Extension", None, "⊞", theme::PURPLE)
+    PaletteEntry::new(id, title, subtitle, "Extension", None, "⊞", theme::purple())
         .keywords(format!("extension plugin {keywords}"))
 }
 
 fn sdk_entry(id: String, title: String, subtitle: String, keywords: String) -> PaletteEntry {
-    PaletteEntry::new(id, title, subtitle, "SDK", None, "⚙", theme::GREEN)
+    PaletteEntry::new(id, title, subtitle, "SDK", None, "⚙", theme::green())
         .keywords(format!("sdk toolchain compiler runtime {keywords}"))
+}
+
+fn mcp_entry(id: String, title: String, subtitle: String, keywords: String) -> PaletteEntry {
+    PaletteEntry::new(id, title, subtitle, "MCP", None, "◈", theme::cyan())
+        .keywords(format!("mcp model context protocol server tools {keywords}"))
 }
 
 fn notification_entry(
@@ -279,7 +288,7 @@ fn notification_entry(
     glyph: &'static str,
     keywords: String,
 ) -> PaletteEntry {
-    PaletteEntry::new(id, title, subtitle, "Alerts", None, glyph, theme::AMBER)
+    PaletteEntry::new(id, title, subtitle, "Alerts", None, glyph, theme::amber())
         .keywords(format!("notification alert bell {keywords}"))
 }
 
@@ -292,6 +301,9 @@ fn surface_description(surface: Surface) -> &'static str {
         Surface::Ide => "Editor, explorer, search, problems, terminal, extensions and SDK",
         Surface::GitStudio => "Changes, staging, commits, branches, stashes, tags, tree and workflows",
         Surface::ApiClient => "HTTP collections, environments, history and responses",
+        Surface::TaskBoard => "Parallel task board with worktree-isolated agents",
+        Surface::TestExplorer => "Test discovery, targeted runs, failures and output",
+        Surface::WorkspaceHealth => "Aggregated workspace health score, checks and attention queue",
     }
 }
 
@@ -309,14 +321,49 @@ impl Shell {
     }
 
     pub(crate) fn palette_open(&mut self, cx: &mut Context<Self>) {
+        self.palette_open_with_mode(false, cx);
+    }
+
+    /// Open the palette in quick-open (files only) mode. When the palette is
+    /// already open this switches into file mode, or closes it when it is
+    /// already showing files.
+    pub(crate) fn palette_open_files(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open {
+            if self.palette.files_only {
+                self.palette_close(cx);
+            } else {
+                self.palette_set_mode(true, cx);
+            }
+            return;
+        }
+        self.palette_open_with_mode(true, cx);
+    }
+
+    fn palette_open_with_mode(&mut self, files_only: bool, cx: &mut Context<Self>) {
         if self.palette.open {
             return;
         }
         self.show_notifications = false;
-        // Make sure dynamic Git / API entries reflect the live workspace even
-        // when those surfaces have not been visited yet.
-        self.prepare_git_surface(cx);
-        self.prepare_api_surface(cx);
+        if !files_only {
+            // Make sure dynamic Git / API entries reflect the live workspace even
+            // when those surfaces have not been visited yet.
+            self.prepare_git_surface(cx);
+            self.prepare_api_surface(cx);
+            self.ide_mcp_ensure_loaded();
+        }
+        self.palette.files_only = files_only;
+        self.palette.entries = self.palette_build_entries();
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.palette.open = true;
+        self.palette.refilter();
+        cx.notify();
+    }
+
+    /// Switch the catalog between quick-open files and the full command catalog
+    /// while the palette is open.
+    fn palette_set_mode(&mut self, files_only: bool, cx: &mut Context<Self>) {
+        self.palette.files_only = files_only;
         self.palette.entries = self.palette_build_entries();
         self.palette.query.clear();
         self.palette.selected = 0;
@@ -328,6 +375,7 @@ impl Shell {
     pub(crate) fn palette_close(&mut self, cx: &mut Context<Self>) {
         if self.palette.open {
             self.palette.open = false;
+            self.palette.files_only = false;
             self.palette.query.clear();
             self.palette.entries.clear();
             self.palette.filtered.clear();
@@ -346,6 +394,7 @@ impl Shell {
         let id = id.to_string();
         self.palette.record_recent(&id);
         self.palette.open = false;
+        self.palette.files_only = false;
         self.palette.query.clear();
         self.palette.entries.clear();
         self.palette.filtered.clear();
@@ -461,6 +510,9 @@ impl Shell {
     // -----------------------------------------------------------------------
 
     fn palette_build_entries(&self) -> Vec<PaletteEntry> {
+        if self.palette.files_only {
+            return self.palette_file_entries();
+        }
         let cmds = self.palette_command_entries();
         let tabs = self.palette_tab_entries();
         let files = self.palette_file_entries();
@@ -468,6 +520,7 @@ impl Shell {
         let git = self.palette_git_entries();
         let api = self.palette_api_entries();
         let exts = self.palette_extension_entries();
+        let mcp = self.palette_mcp_entries();
         let sdk = self.palette_sdk_entries();
         let notes = self.palette_notification_entries();
 
@@ -482,6 +535,7 @@ impl Shell {
                 extend(files);
                 extend(surfaces);
                 extend(exts);
+                extend(mcp);
                 extend(sdk);
                 extend(notes);
             }
@@ -493,6 +547,7 @@ impl Shell {
                 extend(files);
                 extend(surfaces);
                 extend(exts);
+                extend(mcp);
                 extend(sdk);
                 extend(notes);
             }
@@ -504,6 +559,7 @@ impl Shell {
                 extend(git);
                 extend(api);
                 extend(exts);
+                extend(mcp);
                 extend(sdk);
                 extend(notes);
             }
@@ -515,6 +571,7 @@ impl Shell {
                 extend(git);
                 extend(api);
                 extend(exts);
+                extend(mcp);
                 extend(sdk);
                 extend(notes);
             }
@@ -544,6 +601,90 @@ impl Shell {
                 "Reapply the last undone edit",
                 Some("Ctrl+Y"),
                 "reapply history",
+            ),
+            command_entry(
+                "cmd:quick-open",
+                "Quick Open File",
+                "Jump to a workspace file by name",
+                Some("Ctrl+P"),
+                "quick open file goto switch jump",
+            ),
+            command_entry(
+                "cmd:find-in-file",
+                "Find in File",
+                "Search within the active editor buffer",
+                Some("Ctrl+F"),
+                "find search in file buffer locate",
+            ),
+            command_entry(
+                "cmd:replace-in-file",
+                "Replace in File",
+                "Find and replace within the active editor buffer",
+                Some("Ctrl+H"),
+                "replace find in file buffer substitute",
+            ),
+            command_entry(
+                "cmd:inline-edit",
+                "Inline Agent Edit",
+                "Ask the agent to rewrite the current line or selection",
+                Some("Ctrl+K"),
+                "agent inline edit rewrite refactor selection ai",
+            ),
+            command_entry(
+                "cmd:create-checkpoint",
+                "Create Checkpoint",
+                "Snapshot the workspace so you can roll back agent edits",
+                None,
+                "checkpoint snapshot rollback save workspace",
+            ),
+            command_entry(
+                "cmd:restore-last-checkpoint",
+                "Restore Latest Checkpoint",
+                "Roll the workspace back to the newest checkpoint",
+                None,
+                "checkpoint restore rollback undo workspace",
+            ),
+            command_entry(
+                "cmd:select-next-occurrence",
+                "Select Next Occurrence",
+                "Add a cursor at the next match of the selection or word",
+                Some("Ctrl+D"),
+                "multi cursor occurrence selection word",
+            ),
+            command_entry(
+                "cmd:cursor-above",
+                "Add Cursor Above",
+                "Add a secondary cursor on the line above",
+                Some("Ctrl+Alt+Up"),
+                "multi cursor above add line",
+            ),
+            command_entry(
+                "cmd:cursor-below",
+                "Add Cursor Below",
+                "Add a secondary cursor on the line below",
+                Some("Ctrl+Alt+Down"),
+                "multi cursor below add line",
+            ),
+            command_entry(
+                "cmd:split-editor",
+                "Toggle Split Editor",
+                "Split the editor into two side-by-side panes",
+                Some("Ctrl+\\"),
+                "split pane editor group dual side by side",
+            ),
+            command_entry(
+                "cmd:move-tab-left",
+                "Move Tab Left",
+                "Reorder the focused editor tab one position left",
+                Some("Ctrl+Alt+Left"),
+                "tab reorder move left",
+            ),
+            command_entry(
+                "cmd:move-tab-right",
+                "Move Tab Right",
+                "Reorder the focused editor tab one position right",
+                Some("Ctrl+Alt+Right"),
+                "tab reorder move right",
             ),
             command_entry(
                 "cmd:completions",
@@ -579,6 +720,34 @@ impl Shell {
                 "Probe compilers, runtimes, package managers and frameworks",
                 None,
                 "sdk toolchain compiler runtime detect",
+            ),
+            command_entry(
+                "cmd:reload-extensions",
+                "Reload Extension Manifests",
+                "Re-scan and validate .anuket/extensions/*.json manifests",
+                None,
+                "extensions manifests reload validate plugins",
+            ),
+            command_entry(
+                "cmd:mcp-reload",
+                "Reload MCP Servers",
+                "Re-read .anuket/mcp.json from disk and refresh the MCP panel",
+                None,
+                "mcp model context protocol servers reload",
+            ),
+            command_entry(
+                "cmd:mcp-add",
+                "Add MCP Server",
+                "Open the MCP panel and draft a new stdio server in .anuket/mcp.json",
+                None,
+                "mcp model context protocol servers add new create",
+            ),
+            command_entry(
+                "cmd:mcp-test-all",
+                "Test All MCP Servers",
+                "Probe every enabled MCP server with an initialize + tools/list handshake",
+                None,
+                "mcp model context protocol servers test probe handshake tools",
             ),
             command_entry(
                 "cmd:pin-context",
@@ -665,6 +834,13 @@ impl Shell {
                 "plugins language framework extensions",
             ),
             command_entry(
+                "cmd:panel:mcp",
+                "Focus MCP Servers",
+                "Manage stdio MCP servers configured in .anuket/mcp.json",
+                Some("Ctrl+Shift+L"),
+                "mcp model context protocol servers panel tools",
+            ),
+            command_entry(
                 "cmd:panel:sdk",
                 "Focus SDK & Toolchains",
                 "Inspect detected compilers, runtimes and frameworks",
@@ -698,6 +874,55 @@ impl Shell {
                 "Ask the language server for code actions at the cursor and apply one",
                 None,
                 "lsp code action quick fix refactor organize import",
+            ),
+            command_entry(
+                "cmd:lsp-references",
+                "Find References",
+                "List language-server references to the symbol under the cursor",
+                Some("Shift+F12"),
+                "lsp references usages find symbol callers",
+            ),
+            command_entry(
+                "cmd:lsp-rename",
+                "Rename Symbol",
+                "Rename the symbol under the cursor across the workspace",
+                Some("F2"),
+                "lsp rename refactor symbol identifier",
+            ),
+            command_entry(
+                "cmd:lsp-document-symbols",
+                "Document Symbols",
+                "Jump to a symbol in the active editor",
+                Some("Ctrl+Shift+O"),
+                "lsp symbols outline document jump goto",
+            ),
+            command_entry(
+                "cmd:lsp-workspace-symbols",
+                "Workspace Symbols",
+                "Search symbols across the workspace via the language server",
+                Some("Ctrl+T"),
+                "lsp symbols workspace search navigate",
+            ),
+            command_entry(
+                "cmd:lsp-signature",
+                "Signature Help",
+                "Show parameter hints for the call at the cursor",
+                Some("Ctrl+Shift+Space"),
+                "lsp signature parameter hint arguments",
+            ),
+            command_entry(
+                "cmd:lsp-format",
+                "Format Document",
+                "Format the active buffer with its language server",
+                Some("Ctrl+Alt+Shift+F"),
+                "lsp format pretty indent document",
+            ),
+            command_entry(
+                "cmd:format-on-save",
+                "Toggle Format on Save",
+                "Run language-server formatting before saving the active buffer",
+                None,
+                "format on save toggle lsp options",
             ),
             command_entry(
                 "cmd:notifications",
@@ -755,6 +980,174 @@ impl Shell {
                 Some("Ctrl+Shift+Tab"),
                 "surface switch cycle",
             ),
+            command_entry(
+                "cmd:tests-refresh",
+                "Rediscover Tests",
+                "Scan the workspace for test runners and test cases",
+                None,
+                "tests test explorer discover refresh cases pytest cargo go jest vitest",
+            ),
+            command_entry(
+                "cmd:tests-run-all",
+                "Run All Tests",
+                "Execute every detected test runner through the Test Explorer",
+                Some("Ctrl+9"),
+                "tests test explorer run all verify check suite",
+            ),
+            command_entry(
+                "cmd:tests-cancel",
+                "Cancel Test Run",
+                "Stop the active Test Explorer run",
+                None,
+                "tests test explorer cancel stop run",
+            ),
+            command_entry(
+                "cmd:orchestrator-run",
+                "Run Task Board",
+                "Launch ready tasks in parallel worktree-isolated agent runs",
+                Some("Ctrl+8"),
+                "orchestrator task board parallel run agent worktree dispatch",
+            ),
+            command_entry(
+                "cmd:orchestrator-cancel",
+                "Cancel Parallel Run",
+                "Stop the active parallel task run",
+                None,
+                "orchestrator task board parallel cancel stop",
+            ),
+            command_entry(
+                "cmd:orchestrator-reload",
+                "Reload Task Board",
+                "Reload .anuket/tasks.toml from disk",
+                None,
+                "orchestrator task board reload tasks toml",
+            ),
+            command_entry(
+                "cmd:debug-console",
+                "Focus Debug Console",
+                "Evaluate expressions against the paused debug frame",
+                None,
+                "debug dap console repl evaluate expression watch inspect",
+            ),
+            command_entry(
+                "cmd:debug-watch-selection",
+                "Add Selection to Watch",
+                "Watch the selected expression or identifier under the cursor",
+                None,
+                "debug dap watch expression selection variable inspect",
+            ),
+            command_entry(
+                "cmd:debug-evaluate-selection",
+                "Evaluate Selection in Debug Console",
+                "Run the selected expression through the live debug adapter",
+                None,
+                "debug dap console evaluate expression selection repl",
+            ),
+            command_entry(
+                "cmd:debug-dap-launch",
+                "Launch Debugger",
+                "Start the detected debug adapter for the active file or binary",
+                None,
+                "debug dap launch start lldb debugpy dlv gdb adapter",
+            ),
+            command_entry(
+                "cmd:debug-dap-stop",
+                "Stop Debugger",
+                "Disconnect the active debug adapter session",
+                None,
+                "debug dap stop disconnect terminate adapter",
+            ),
+            command_entry(
+                "cmd:symbol-graph",
+                "Open Symbol Graph",
+                "Jump to the symbol graph in Project Intelligence and focus symbol search",
+                None,
+                "symbol graph callers callees tests dependencies intelligence index",
+            ),
+            command_entry(
+                "cmd:symbol-reindex",
+                "Rebuild Symbol Index",
+                "Re-index workspace symbols and edges in the background",
+                None,
+                "symbol index reindex rebuild intelligence graph",
+            ),
+            command_entry(
+                "cmd:index-watch-toggle",
+                "Toggle Live Index Refresh",
+                "Enable or pause the workspace file watcher that incrementally refreshes the symbol index",
+                None,
+                "index watch live refresh watcher incremental file changes auto",
+            ),
+            command_entry(
+                "cmd:index-watch-now",
+                "Check Workspace Changes Now",
+                "Poll the file watcher immediately and apply pending index changes",
+                None,
+                "index watch poll check now refresh changed files incremental",
+            ),
+            command_entry(
+                "cmd:health-refresh",
+                "Refresh Workspace Health",
+                "Rescan the workspace, SDK, git, tests, symbol index and task board, then recompute workspace health",
+                None,
+                "health refresh rescan diagnostics git tests sdk extensions symbols orchestrator",
+            ),
+            command_entry(
+                "cmd:theme-cycle",
+                "Cycle Colour Theme",
+                "Switch between Anuket Dark, Anuket Light and High Contrast themes",
+                Some("Ctrl+Alt+T"),
+                "theme appearance colour color dark light contrast palette toggle",
+            ),
+            command_entry(
+                "cmd:theme-dark",
+                "Theme: Anuket Dark",
+                "Use the default low-glare dark palette",
+                None,
+                "theme appearance colour color dark palette",
+            ),
+            command_entry(
+                "cmd:theme-light",
+                "Theme: Anuket Light",
+                "Use the bright daylight palette",
+                None,
+                "theme appearance colour color light bright daylight palette",
+            ),
+            command_entry(
+                "cmd:theme-hc",
+                "Theme: High Contrast",
+                "Use the maximum-contrast accessibility palette",
+                None,
+                "theme appearance colour color high contrast accessibility palette",
+            ),
+            command_entry(
+                "cmd:zoom-in",
+                "Zoom In",
+                "Scale the interface up one step",
+                Some("Ctrl+="),
+                "zoom scale ui font size larger bigger accessibility",
+            ),
+            command_entry(
+                "cmd:zoom-out",
+                "Zoom Out",
+                "Scale the interface down one step",
+                Some("Ctrl+-"),
+                "zoom scale ui font size smaller accessibility",
+            ),
+            command_entry(
+                "cmd:zoom-reset",
+                "Reset UI Zoom",
+                "Restore the interface to 100% zoom",
+                Some("Ctrl+Shift+0"),
+                "zoom reset scale ui font size default 100 accessibility",
+            ),
+            command_entry(
+                "cmd:focus-rings",
+                "Toggle Keyboard Focus Rings",
+                "Show or hide the high-visibility focus ring on focused inputs and panes",
+                Some("Ctrl+Alt+F"),
+                "focus ring accessibility keyboard outline indicator toggle",
+            ),
         ]
     }
 
@@ -772,7 +1165,7 @@ impl Shell {
                     "Surface",
                     Some(SURFACE_KEYS[idx]),
                     "⇄",
-                    theme::BLUE,
+                    theme::blue(),
                 )
                 .keywords(format!(
                     "surface switch navigate {} {}",
@@ -810,7 +1203,7 @@ impl Shell {
                     "Tab",
                     None,
                     "▭",
-                    theme::GREEN,
+                    theme::green(),
                 )
                 .keywords(format!("tab switch open editor {}", tab.path))
             })
@@ -842,10 +1235,22 @@ impl Shell {
                     "File",
                     None,
                     "▤",
-                    theme::CYAN,
+                    theme::cyan(),
                 )
                 .keywords(format!("open file goto source {}", entry.relative)),
             );
+        }
+        // Recently opened files float to the top of quick-open, most recent
+        // first; everything else keeps the explorer order (stable sort).
+        let recent = &self.ide.recent_files;
+        if !recent.is_empty() {
+            out.sort_by_key(|entry| {
+                let rel = entry.id.strip_prefix("file:").unwrap_or(&entry.id);
+                recent
+                    .iter()
+                    .position(|path| path == rel)
+                    .unwrap_or(usize::MAX)
+            });
         }
         out
     }
@@ -925,6 +1330,74 @@ impl Shell {
                 format!("Save as \"{}\"", truncate(self.git.stash_message.trim(), 40))
             },
             "stash save wip".into(),
+        ));
+        out.push(git_entry(
+            "git:fetch".into(),
+            "Fetch from Remote".into(),
+            "Update remote-tracking branches without merging".into(),
+            "fetch remote origin sync".into(),
+        ));
+        out.push(git_entry(
+            "git:pull".into(),
+            "Pull from Remote".into(),
+            "Fetch and integrate the upstream branch".into(),
+            "pull remote sync merge".into(),
+        ));
+        out.push(git_entry(
+            "git:push".into(),
+            "Push to Remote".into(),
+            "Publish the current branch to its upstream remote".into(),
+            "push remote publish sync".into(),
+        ));
+        out.push(git_entry(
+            "git:amend-toggle".into(),
+            format!(
+                "{} Amend Last Commit",
+                if self.git.amend { "☑" } else { "☐" }
+            ),
+            if self.git.amend {
+                "The next commit will amend HEAD".to_string()
+            } else {
+                "Toggle whether the next commit amends HEAD".to_string()
+            },
+            "amend fixup rewrite head".into(),
+        ));
+        if let Some(operation) = &self.git.status.operation {
+            let operation = operation.clone();
+            out.push(git_entry(
+                "git:op-abort".into(),
+                format!("Abort {operation}"),
+                "Abort the in-progress git operation".into(),
+                "abort cancel merge rebase cherry-pick revert".into(),
+            ));
+            out.push(git_entry(
+                "git:op-continue".into(),
+                format!("Continue {operation}"),
+                "Continue the in-progress git operation".into(),
+                "continue resume merge rebase cherry-pick revert".into(),
+            ));
+        }
+        out.push(git_entry(
+            "git:refresh-prs".into(),
+            "Refresh Pull Requests".into(),
+            format!(
+                "Query GitHub pull requests via gh · {} loaded",
+                self.git.prs.len()
+            ),
+            "pr pull request github gh refresh".into(),
+        ));
+        out.push(git_entry(
+            "git:create-pr".into(),
+            "Create Pull Request".into(),
+            if self.git.pr_title.trim().is_empty() {
+                "Set a PR title in Git Studio · Pull Requests first".to_string()
+            } else {
+                format!(
+                    "Create PR \"{}\" via gh",
+                    truncate(self.git.pr_title.trim(), 40)
+                )
+            },
+            "pr create pull request github gh".into(),
         ));
         out.push(git_entry(
             "git:refresh-runs".into(),
@@ -1120,6 +1593,35 @@ impl Shell {
         out
     }
 
+    fn palette_mcp_entries(&self) -> Vec<PaletteEntry> {
+        let mut out = Vec::new();
+        for server in &self.ide.mcp.config.servers {
+            let state = if server.enabled { "Enabled" } else { "Disabled" };
+            let command = if server.args.is_empty() {
+                server.command.clone()
+            } else {
+                format!("{} {}", server.command, server.args.join(" "))
+            };
+            out.push(mcp_entry(
+                format!("mcp:test:{}", server.name),
+                format!("Test MCP Server: {}", server.name),
+                format!(
+                    "{state} · {} · run initialize + tools/list handshake",
+                    truncate(&command, 56)
+                ),
+                format!("{} test probe handshake tools", server.name),
+            ));
+            let action = if server.enabled { "Disable" } else { "Enable" };
+            out.push(mcp_entry(
+                format!("mcp:toggle:{}", server.name),
+                format!("{action} MCP Server: {}", server.name),
+                format!("{state} · {}", truncate(&command, 64)),
+                format!("{} toggle {action} enable disable", server.name),
+            ));
+        }
+        out
+    }
+
     fn palette_sdk_entries(&self) -> Vec<PaletteEntry> {
         self.model
             .sdk
@@ -1198,15 +1700,7 @@ impl Shell {
             "tab" => {
                 if let Ok(idx) = rest.parse::<usize>() {
                     self.palette_ensure_ide(cx);
-                    if idx < self.ide.tabs.len() {
-                        self.ide.active_tab = Some(idx);
-                        self.ide.focus = IdeFocus::Editor;
-                        self.ide.completions.visible = false;
-                        let row = self.ide.tabs[idx].cursor_row;
-                        self.ide.editor_scroll.scroll_to_item(row);
-                        self.ide_sync_model_document();
-                        cx.notify();
-                    }
+                    self.ide_select_tab(idx, cx);
                 }
             }
             "file" => {
@@ -1224,6 +1718,7 @@ impl Shell {
                     self.ide_toggle_extension(ext_id, cx);
                 }
             }
+            "mcp" => self.palette_run_mcp(rest, cx),
             "sdk" => {
                 if let Some(tool_id) = rest.strip_prefix("tool:") {
                     let info = self
@@ -1279,6 +1774,49 @@ impl Shell {
                 self.palette_ensure_ide(cx);
                 self.ide_redo(cx);
             }
+            "quick-open" => {
+                self.palette_open_files(cx);
+            }
+            "find-in-file" => {
+                self.ide_find_open(false, cx);
+            }
+            "replace-in-file" => {
+                self.ide_find_open(true, cx);
+            }
+            "inline-edit" => {
+                self.palette_ensure_ide(cx);
+                self.ide_inline_toggle(cx);
+            }
+            "create-checkpoint" => {
+                self.create_checkpoint(cx);
+            }
+            "restore-last-checkpoint" => {
+                self.restore_latest_checkpoint(cx);
+            }
+            "select-next-occurrence" => {
+                self.palette_ensure_ide(cx);
+                self.ide_select_next_occurrence(cx);
+            }
+            "cursor-above" => {
+                self.palette_ensure_ide(cx);
+                self.ide_add_cursor_vertical(-1, cx);
+            }
+            "cursor-below" => {
+                self.palette_ensure_ide(cx);
+                self.ide_add_cursor_vertical(1, cx);
+            }
+            "split-editor" => {
+                self.palette_ensure_ide(cx);
+                self.ide_toggle_split(cx);
+            }
+            "move-tab-left" => {
+                self.palette_ensure_ide(cx);
+                self.ide_move_active_tab(-1, cx);
+            }
+            "move-tab-right" => {
+                self.palette_ensure_ide(cx);
+                self.ide_move_active_tab(1, cx);
+            }
             "completions" => {
                 self.palette_ensure_ide(cx);
                 self.ide_trigger_completions(cx);
@@ -1295,6 +1833,38 @@ impl Shell {
                 self.palette_ensure_ide(cx);
                 self.ide_lsp_code_actions(cx);
             }
+            "lsp-references" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_references(cx);
+            }
+            "lsp-rename" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_rename(cx);
+            }
+            "lsp-document-symbols" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_document_symbols(cx);
+            }
+            "lsp-workspace-symbols" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_workspace_symbols(cx);
+            }
+            "lsp-signature" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_signature_help(cx);
+            }
+            "lsp-format" => {
+                self.palette_ensure_ide(cx);
+                self.ide_lsp_format(cx);
+            }
+            "format-on-save" => {
+                self.ide.format_on_save = !self.ide.format_on_save;
+                self.ide.status_flash = Some(format!(
+                    "Format on save: {}",
+                    if self.ide.format_on_save { "on" } else { "off" }
+                ));
+                cx.notify();
+            }
             "external-check" => {
                 self.palette_ensure_ide(cx);
                 self.ide_check_active_external(cx);
@@ -1310,6 +1880,22 @@ impl Shell {
             "redetect-sdk" => {
                 self.palette_ensure_ide(cx);
                 self.ide_redetect_sdk(true, cx);
+            }
+            "reload-extensions" => {
+                self.palette_ensure_ide(cx);
+                self.ide_focus_panel(IdePanel::Extensions, cx);
+                self.ide_reload_manifests(cx);
+            },
+            "mcp-reload" => {
+                self.ide_mcp_reload(cx);
+            }
+            "mcp-add" => {
+                self.ide_mcp_open_add(cx);
+            }
+            "mcp-test-all" => {
+                self.palette_ensure_ide(cx);
+                self.ide_focus_panel(IdePanel::Mcp, cx);
+                self.ide_mcp_test_all(cx);
             }
             "pin-context" => {
                 self.palette_ensure_ide(cx);
@@ -1373,7 +1959,89 @@ impl Shell {
             }
             "surface-next" => self.cycle_surface(1, cx),
             "surface-prev" => self.cycle_surface(-1, cx),
+            "orchestrator-run" => {
+                self.switch_surface(Surface::TaskBoard, cx);
+                self.orchestrator_run(cx);
+            }
+            "tests-refresh" => {
+                self.switch_surface(Surface::TestExplorer, cx);
+                self.tests_refresh(cx);
+            }
+            "tests-run-all" => {
+                self.switch_surface(Surface::TestExplorer, cx);
+                self.tests_run_all(cx);
+            }
+            "tests-cancel" => {
+                self.tests_cancel(cx);
+            }
+            "orchestrator-cancel" => {
+                self.orchestrator_cancel(cx);
+            }
+            "orchestrator-reload" => {
+                self.switch_surface(Surface::TaskBoard, cx);
+                self.orchestrator_reload(cx);
+            }
+            "debug-console" => {
+                self.ide_debug_focus_console(cx);
+            }
+            "debug-watch-selection" => {
+                self.palette_ensure_ide(cx);
+                self.ide_debug_watch_from_selection(cx);
+            }
+            "debug-evaluate-selection" => {
+                self.palette_ensure_ide(cx);
+                self.ide_debug_console_from_selection(cx);
+            }
+            "debug-dap-launch" => {
+                self.palette_ensure_ide(cx);
+                self.ide_focus_panel(IdePanel::Debug, cx);
+                self.ide_dap_launch_active(cx);
+            }
+            "debug-dap-stop" => {
+                self.palette_ensure_ide(cx);
+                self.ide_dap_action("disconnect", cx);
+            }
+            "symbol-graph" => {
+                self.switch_surface_with_handoff(Surface::ProjectIntelligence, cx);
+                self.intelligence_view = 4;
+                self.symbol_graph_ensure_index(cx);
+                self.symbol_graph_focus_symbol(cx);
+            }
+            "symbol-reindex" => {
+                self.switch_surface_with_handoff(Surface::ProjectIntelligence, cx);
+                self.intelligence_view = 4;
+                self.symbol_graph_rebuild(cx);
+            }
+            "index-watch-toggle" => self.prefs_toggle_index_watch(cx),
+            "index-watch-now" => self.index_watch_check_now(cx),
+            "health-refresh" => {
+                self.switch_surface_with_handoff(Surface::WorkspaceHealth, cx);
+                self.health_refresh(cx);
+            }
+            "theme-cycle" => self.prefs_cycle_theme(cx),
+            "theme-dark" => self.prefs_set_theme(crate::theme::ThemeKind::Dark, cx),
+            "theme-light" => self.prefs_set_theme(crate::theme::ThemeKind::Light, cx),
+            "theme-hc" => {
+                self.prefs_set_theme(crate::theme::ThemeKind::HighContrast, cx)
+            }
+            "zoom-in" => self.prefs_zoom_in(cx),
+            "zoom-out" => self.prefs_zoom_out(cx),
+            "zoom-reset" => self.prefs_zoom_reset(cx),
+            "focus-rings" => self.prefs_toggle_focus_rings(cx),
             _ => {}
+        }
+    }
+
+    fn palette_run_mcp(&mut self, rest: &str, cx: &mut Context<Self>) {
+        if let Some(name) = rest.strip_prefix("test:") {
+            self.palette_ensure_ide(cx);
+            let name = name.to_string();
+            self.ide_focus_panel(IdePanel::Mcp, cx);
+            self.ide_mcp_test(&name, cx);
+        } else if let Some(name) = rest.strip_prefix("toggle:") {
+            self.palette_ensure_ide(cx);
+            let name = name.to_string();
+            self.ide_mcp_toggle(&name, cx);
         }
     }
 
@@ -1442,6 +2110,34 @@ impl Shell {
                 self.git_set_tab(GitTab::Stashes, cx);
                 self.git_stash_push(cx);
             }
+            "fetch" | "pull" | "push" => {
+                self.switch_surface_with_handoff(Surface::GitStudio, cx);
+                self.git_sync(rest, cx);
+            }
+            "amend-toggle" => {
+                self.switch_surface_with_handoff(Surface::GitStudio, cx);
+                self.git_set_tab(GitTab::Changes, cx);
+                self.git_amend_toggle(cx);
+            }
+            "op-abort" => {
+                self.switch_surface_with_handoff(Surface::GitStudio, cx);
+                self.git_abort_operation(cx);
+            }
+            "op-continue" => {
+                self.switch_surface_with_handoff(Surface::GitStudio, cx);
+                self.git_continue_operation(cx);
+            }
+            "refresh-prs" => {
+                self.switch_surface_with_handoff(Surface::GitStudio, cx);
+                self.git.tab = GitTab::Pulls;
+                self.git.focus = GitFocus::None;
+                self.git_refresh_prs(cx);
+            }
+            "create-pr" => {
+                self.switch_surface_with_handoff(Surface::GitStudio, cx);
+                self.git_set_tab(GitTab::Pulls, cx);
+                self.git_create_pr(cx);
+            }
             "refresh-runs" => {
                 self.switch_surface_with_handoff(Surface::GitStudio, cx);
                 self.git_set_tab(GitTab::Workflows, cx);
@@ -1499,7 +2195,7 @@ mod tests {
     use super::*;
 
     fn sample(id: &str, title: &str, subtitle: &str, keywords: &str) -> PaletteEntry {
-        PaletteEntry::new(id, title, subtitle, "Command", None, "\u{2318}", theme::PURPLE)
+        PaletteEntry::new(id, title, subtitle, "Command", None, "\u{2318}", theme::purple())
             .keywords(keywords)
     }
 

@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use anuket_editor::DocumentService;
-use anuket_git::{GitService, unified_diff};
+use anuket_git::{GitService, unified_diff, unified_diff_named};
 use anuket_ide::bridge::{IdeIntelligenceSnapshot, bridge_tool_schemas};
 use anuket_models::ToolSchema;
 use anuket_policy::{Capability, Decision, PolicyEngine, RiskLevel};
@@ -19,11 +19,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+pub mod checkpoint;
+
+pub use checkpoint::{CheckpointMeta, CheckpointStore, RestoreSummary};
+
 /// Maximum characters of file / command output returned to the model.
 const MAX_TOOL_OUTPUT_CHARS: usize = 200_000;
 /// Directories skipped by `search_files` (VCS, build output, dependencies).
 const SEARCH_IGNORED_DIRS: &[&str] = &[
     ".git",
+    ".anuket",
     "target",
     "node_modules",
     "dist",
@@ -619,6 +624,130 @@ pub struct FileChange {
     pub bytes_written: usize,
 }
 
+/// Read-only simulation of a mutating tool call, used to show a diff before a
+/// human approves the call. Mirrors the write paths in `execute_approved`
+/// without touching disk or the shared `DocumentService`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedChange {
+    /// Workspace-relative path the call would write.
+    pub path: String,
+    /// Unified diff between current and proposed content (empty when the call
+    /// cannot be simulated).
+    pub diff: String,
+    /// True when the target file already exists in the workspace.
+    pub existed: bool,
+    /// Byte length of the proposed content.
+    pub written_bytes: usize,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Explains why no diff could be produced (e.g. ambiguous `edit_file` match).
+    pub note: Option<String>,
+}
+
+/// Simulate a mutating tool call against the current workspace content and
+/// return the diff it would produce. Returns `Ok(None)` for calls that do not
+/// modify files.
+pub fn preview_tool_call(
+    workspace: &Workspace,
+    editor: &DocumentService,
+    call: &ToolCall,
+) -> anyhow::Result<Option<ProposedChange>> {
+    let (path, old_text, new_text, existed, note) = match call {
+        ToolCall::WriteFile { path, content } => {
+            let abs = workspace.resolve(path)?;
+            let existed = abs.is_file();
+            let old_text = editor.read(workspace, path).unwrap_or_default();
+            (
+                path.as_str(),
+                old_text,
+                content.clone(),
+                existed,
+                None,
+            )
+        }
+        ToolCall::EditFile {
+            path,
+            old_text,
+            new_text,
+        } => {
+            let abs = workspace.resolve(path)?;
+            let existed = abs.is_file();
+            let hint = |note: String| {
+                Ok(Some(ProposedChange {
+                    path: path.clone(),
+                    diff: String::new(),
+                    existed,
+                    written_bytes: 0,
+                    additions: 0,
+                    deletions: 0,
+                    note: Some(note),
+                }))
+            };
+            let existing = match editor.read(workspace, path) {
+                Ok(text) => text,
+                Err(_) => {
+                    return hint(format!("{path} does not exist yet; edit_file will fail"));
+                }
+            };
+            if old_text.is_empty() {
+                return hint("old_text is empty; edit_file will fail".to_string());
+            }
+            let occurrences = existing.matches(old_text.as_str()).count();
+            if occurrences == 0 {
+                return hint(format!("old_text was not found in {path}; edit_file will fail"));
+            }
+            if occurrences > 1 {
+                return hint(format!(
+                    "old_text appears {occurrences} times in {path}; edit_file needs a unique match"
+                ));
+            }
+            let updated = existing.replacen(old_text.as_str(), new_text, 1);
+            (path.as_str(), existing, updated, existed, None)
+        }
+        _ => return Ok(None),
+    };
+    let diff = if old_text == new_text {
+        String::new()
+    } else {
+        unified_diff_named(
+            &old_text,
+            &new_text,
+            &format!("a/{path}"),
+            &format!("b/{path}"),
+        )
+    };
+    let (additions, deletions) = diff_counts(&diff);
+    let note = note.or_else(|| {
+        (old_text == new_text)
+            .then(|| "no changes — the file already has this content".to_string())
+    });
+    Ok(Some(ProposedChange {
+        path: path.to_string(),
+        diff,
+        existed,
+        written_bytes: new_text.len(),
+        additions,
+        deletions,
+        note,
+    }))
+}
+
+fn diff_counts(diff: &str) -> (u32, u32) {
+    let mut additions = 0u32;
+    let mut deletions = 0u32;
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            additions += 1;
+        } else if line.starts_with('-') {
+            deletions += 1;
+        }
+    }
+    (additions, deletions)
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {
     pub decision: Decision,
@@ -667,6 +796,58 @@ impl ToolExecutor {
     ) -> Self {
         self.sandbox = sandbox;
         self
+    }
+
+    /// Read-only preview of a mutating call (diff-first approvals).
+    pub fn preview(&self, call: &ToolCall) -> anyhow::Result<Option<ProposedChange>> {
+        preview_tool_call(&self.workspace, &self.editor, call)
+    }
+
+    /// Capture a checkpoint of the target file of a mutating call before it
+    /// runs. Returns `Ok(None)` for calls that do not write files.
+    pub fn checkpoint_before_call(
+        &self,
+        call: &ToolCall,
+        session_id: Option<&str>,
+        call_id: &str,
+    ) -> anyhow::Result<Option<CheckpointMeta>> {
+        let path = match call {
+            ToolCall::WriteFile { path, .. } | ToolCall::EditFile { path, .. } => path.clone(),
+            _ => return Ok(None),
+        };
+        let label = format!("Before {} {path}", call.name());
+        let store = CheckpointStore::new(&self.workspace.root);
+        store
+            .create_from_paths(&label, "edit", session_id, Some(call_id), &[path])
+            .map(Some)
+    }
+
+    /// Snapshot every eligible workspace file under a human/run label.
+    pub fn checkpoint_workspace(
+        &self,
+        label: &str,
+        kind: &str,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<CheckpointMeta> {
+        CheckpointStore::new(&self.workspace.root).create_workspace(label, kind, session_id, None)
+    }
+
+    /// All checkpoints for this workspace, newest first.
+    pub fn list_checkpoints(&self) -> Vec<CheckpointMeta> {
+        CheckpointStore::new(&self.workspace.root).list()
+    }
+
+    /// Restore the workspace to a checkpoint, resync cached editor documents
+    /// and invalidate derived caches.
+    pub fn restore_checkpoint(&self, id: &str) -> anyhow::Result<RestoreSummary> {
+        let store = CheckpointStore::new(&self.workspace.root);
+        let summary = store.restore(id)?;
+        for path in summary.restored.iter().chain(summary.removed.iter()) {
+            let _ = self.editor.sync_from_disk(&self.workspace, path);
+            self.mark_diagnostics_stale(path);
+        }
+        self.invalidate_index();
+        Ok(summary)
     }
 
     /// Policy-gated execution: Deny -> refused, RequireApproval -> returns
@@ -1531,5 +1712,174 @@ mod tests {
         assert_eq!(classify_command("/bin/rm", &args(&["-rf", "."])), RiskLevel::High);
         assert_eq!(classify_command("powershell.exe", &args(&["-c", "x"])), RiskLevel::High);
         assert_eq!(classify_command("npm", &args(&["install"])), RiskLevel::High);
+    }
+
+    #[test]
+    fn preview_simulates_write_and_edit_without_touching_disk() {
+        let root = std::env::temp_dir().join(format!("anuket-tools-preview-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha\nbeta\n").unwrap();
+        let workspace = Workspace::new(root.clone(), anuket_policy::PermissionProfile::Supervised);
+        let editor = DocumentService::new();
+
+        let created = preview_tool_call(
+            &workspace,
+            &editor,
+            &ToolCall::WriteFile {
+                path: "new.txt".into(),
+                content: "hello\nworld\n".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!created.existed);
+        assert_eq!(created.path, "new.txt");
+        assert_eq!((created.additions, created.deletions), (2, 0));
+        assert!(created.diff.contains("+hello"), "{}", created.diff);
+        assert!(!root.join("new.txt").exists());
+
+        let edited = preview_tool_call(
+            &workspace,
+            &editor,
+            &ToolCall::EditFile {
+                path: "a.txt".into(),
+                old_text: "beta".into(),
+                new_text: "gamma".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(edited.existed);
+        assert!(edited.diff.contains("-beta"), "{}", edited.diff);
+        assert!(edited.diff.contains("+gamma"), "{}", edited.diff);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+
+        let ambiguous = preview_tool_call(
+            &workspace,
+            &editor,
+            &ToolCall::EditFile {
+                path: "a.txt".into(),
+                old_text: "a".into(),
+                new_text: "x".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            ambiguous.note.as_deref().unwrap_or("").contains("appears"),
+            "{:?}",
+            ambiguous.note
+        );
+        assert!(ambiguous.diff.is_empty());
+
+        let missing = preview_tool_call(
+            &workspace,
+            &editor,
+            &ToolCall::EditFile {
+                path: "a.txt".into(),
+                old_text: "zzz-not-there".into(),
+                new_text: "x".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(missing.note.as_deref().unwrap_or("").contains("not found"));
+
+        let none = preview_tool_call(
+            &workspace,
+            &editor,
+            &ToolCall::ReadFile {
+                path: "a.txt".into(),
+            },
+        )
+        .unwrap();
+        assert!(none.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_roundtrip_through_executor_and_sync_editor() {
+        let root = std::env::temp_dir().join(format!("anuket-tools-ckpt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        let workspace = Workspace::new(root.clone(), anuket_policy::PermissionProfile::Supervised);
+        let policy = PolicyEngine::new(anuket_policy::PermissionProfile::Supervised);
+        let editor = DocumentService::new();
+        let git = GitService::open(&root);
+        let executor = ToolExecutor::new(workspace.clone(), policy, editor.clone(), git);
+        let cancel = CancellationToken::new();
+
+        // Open in the shared editor so the cache has content to resync.
+        let read = executor
+            .execute(&ToolCall::ReadFile { path: "a.txt".into() }, &cancel)
+            .await
+            .unwrap();
+        assert!(read.ok, "{}", read.output);
+        let meta = executor
+            .checkpoint_workspace("Before run: test", "run", Some("s1"))
+            .unwrap();
+        assert_eq!(meta.kind, "run");
+
+        let write = executor
+            .execute(
+                &ToolCall::WriteFile {
+                    path: "a.txt".into(),
+                    content: "changed\n".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(write.ok, "{}", write.output);
+        let created = executor
+            .execute(
+                &ToolCall::WriteFile {
+                    path: "b.txt".into(),
+                    content: "new\n".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(created.ok, "{}", created.output);
+        assert_eq!(editor.read(&workspace, "a.txt").unwrap(), "changed\n");
+
+        let summary = executor.restore_checkpoint(&meta.id).unwrap();
+        assert!(summary.restored.contains(&"a.txt".to_string()));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "alpha\n");
+        assert_eq!(editor.read(&workspace, "a.txt").unwrap(), "alpha\n");
+
+        // Per-call checkpoint of a brand-new file removes it on restore.
+        let before_new = executor
+            .checkpoint_before_call(
+                &ToolCall::WriteFile {
+                    path: "fresh.txt".into(),
+                    content: "x".into(),
+                },
+                Some("s1"),
+                "call-9",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(before_new.kind, "edit");
+        let fresh = executor
+            .execute(
+                &ToolCall::WriteFile {
+                    path: "fresh.txt".into(),
+                    content: "hi\n".into(),
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(fresh.ok, "{}", fresh.output);
+        let summary = executor.restore_checkpoint(&before_new.id).unwrap();
+        assert_eq!(summary.removed, vec!["fresh.txt".to_string()]);
+        assert!(!root.join("fresh.txt").exists());
+        assert_eq!(executor.list_checkpoints().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

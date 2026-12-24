@@ -6,7 +6,7 @@
 use anuket_editor::syntax;
 use anuket_ide::{
     AnsiColor, AnsiLine, AnsiSpan, CompletionKind, DiagnosticSeverity, ExtensionKind,
-    HighlightKind, Span,
+    HighlightKind, ManifestSeverity, Span,
 };
 use gpui::{
     ClickEvent, Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div, prelude::*,
@@ -15,10 +15,13 @@ use gpui::{
 
 use crate::Surface;
 use crate::shell::Shell;
+use crate::shell::controls::{BtnTone, button, text_area};
 use crate::shell::ide::{
-    IdeFocus, IdePanel, highlight_color, parse_delimited, replace_matches, severity_color,
+    DebugInput, IdeFocus, IdePanel, TextMatch, highlight_color, parse_delimited, replace_matches,
+    severity_color,
 };
-use crate::shell::widgets::{mono_font, truncate};
+use crate::shell::mcp::{McpInput, McpServerStatus, config_display};
+use crate::shell::widgets::{focus_accent, focus_border, mono_font, truncate, with_focus_ring};
 use crate::theme;
 
 const LINE_H: f32 = 18.0;
@@ -60,7 +63,7 @@ fn kv(key: &str, value: impl Into<String>) -> Div {
                 .w(px(88.))
                 .flex_none()
                 .text_size(px(9.))
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(key.to_uppercase()),
         )
         .child(
@@ -68,7 +71,7 @@ fn kv(key: &str, value: impl Into<String>) -> Div {
                 .flex_1()
                 .min_w_0()
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_SOFT))
+                .text_color(rgb(theme::text_soft()))
                 .child(value.into()),
         )
 }
@@ -80,14 +83,14 @@ fn section_card(title: &str) -> Div {
         .gap_1()
         .p_2()
         .rounded_md()
-        .bg(rgb(theme::BG_CARD))
+        .bg(rgb(theme::bg_card()))
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(rgb(theme::border()))
         .child(
             div()
                 .text_size(px(10.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_SOFT))
+                .text_color(rgb(theme::text_soft()))
                 .child(title.to_string()),
         )
 }
@@ -99,9 +102,157 @@ fn preview_card(title: &str, body: &str) -> Div {
             .font_family(mono_font())
             .text_size(px(10.))
             .line_height(px(15.))
-            .text_color(rgb(theme::TEXT_MUTED))
+            .text_color(rgb(theme::text_muted()))
             .child(clipped),
     )
+}
+
+/// Small pill toggle used by the Search panel and the in-file Find overlay.
+fn toggle_chip(id: &str, label: &str, on: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id.to_string())
+        .px_2()
+        .py(px(2.))
+        .rounded_sm()
+        .cursor_pointer()
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(rgb(if on {
+            theme::purple_soft()
+        } else {
+            theme::bg_card()
+        }))
+        .border_1()
+        .border_color(rgb(if on {
+            theme::purple_border()
+        } else {
+            theme::border()
+        }))
+        .text_color(rgb(if on { theme::purple_text() } else { theme::text_muted() }))
+        .child(label.to_string())
+}
+
+/// Compact icon/text button used inside the Find overlay.
+fn mini_btn(id: &str, label: &str) -> gpui::Stateful<Div> {
+    div()
+        .id(id.to_string())
+        .flex_none()
+        .px(px(6.))
+        .py(px(2.))
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(rgb(theme::bg_card()))
+        .border_1()
+        .border_color(rgb(theme::border()))
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::text_soft()))
+        .hover(|s| s.bg(rgb(theme::bg_card_hover())))
+        .child(label.to_string())
+}
+
+/// Text input surface for the Find overlay.
+fn find_field(id: &str, value: &str, placeholder: &str, focused: bool) -> gpui::Stateful<Div> {
+    let shown = if value.is_empty() {
+        if focused {
+            "▏".to_string()
+        } else {
+            placeholder.to_string()
+        }
+    } else if focused {
+        format!("{value}▏")
+    } else {
+        value.to_string()
+    };
+    let el = div()
+        .id(id.to_string())
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .px_2()
+        .py(px(3.))
+        .rounded_sm()
+        .bg(rgb(theme::bg_input()))
+        .border_1()
+        .border_color(rgb(focus_border(focused)))
+        .font_family(mono_font())
+        .text_size(px(11.))
+        .cursor_pointer()
+        .text_color(rgb(if value.is_empty() && !focused {
+            theme::text_dim()
+        } else {
+            theme::text()
+        }))
+        .child(shown);
+    with_focus_ring(el, focused)
+}
+
+fn mcp_form_field(
+    cx: &mut Context<Shell>,
+    field: McpInput,
+    id: &str,
+    value: &str,
+    focused: bool,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .min_w_0()
+        .child(
+            div()
+                .text_size(px(9.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(if focused {
+                    theme::purple()
+                } else {
+                    theme::text_dim()
+                }))
+                .child(field.label().to_uppercase()),
+        )
+        .child(
+            div()
+                .id(id.to_string())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.ide_mcp_focus_input(field, cx);
+                }))
+                .child(find_field(id, value, field.placeholder(), focused)),
+        )
+}
+
+fn mcp_env_field(cx: &mut Context<Shell>, value: &str, focused: bool) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .min_w_0()
+        .child(
+            div()
+                .text_size(px(9.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(if focused {
+                    theme::purple()
+                } else {
+                    theme::text_dim()
+                }))
+                .child(McpInput::Env.label().to_uppercase()),
+        )
+        .child(
+            div()
+                .id("ide-mcp-field-env")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.ide_mcp_focus_input(McpInput::Env, cx);
+                }))
+                .child(text_area(
+                    value,
+                    McpInput::Env.placeholder(),
+                    focused,
+                    54.0,
+                )),
+        )
 }
 
 fn age_seconds_label(timestamp_ms: i64) -> String {
@@ -123,7 +274,7 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(theme::BG_DEEP))
+            .bg(rgb(theme::bg_deep()))
             .child(self.ide_activity_bar(cx))
             .child(self.ide_side_panel(cx))
             .child(
@@ -149,9 +300,9 @@ impl Shell {
             .items_center()
             .py_2()
             .gap_2()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER));
+            .border_color(rgb(theme::border()));
         for panel in IdePanel::ALL {
             let active = self.ide.panel == panel;
             let mut item = div()
@@ -166,18 +317,18 @@ impl Shell {
                 .gap_1()
                 .border_1()
                 .border_color(rgb(if active {
-                    theme::PURPLE_BORDER
+                    theme::purple_border()
                 } else {
-                    theme::BG_PANEL
+                    theme::bg_panel()
                 }))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(
                     div()
                         .text_sm()
                         .text_color(rgb(if active {
-                            theme::PURPLE
+                            theme::purple()
                         } else {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         }))
                         .child(panel.glyph()),
                 )
@@ -186,14 +337,14 @@ impl Shell {
                         .text_size(px(8.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(if active {
-                            theme::TEXT_SOFT
+                            theme::text_soft()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(panel.short_label()),
                 );
             if active {
-                item = item.bg(rgb(theme::PURPLE_SOFT));
+                item = item.bg(rgb(theme::purple_soft()));
             }
             if panel == IdePanel::Problems && problem_badge > 0 {
                 item = item.child(
@@ -201,13 +352,13 @@ impl Shell {
                         .px_1()
                         .rounded_full()
                         .bg(rgb(if counts.errors > 0 {
-                            theme::RED
+                            theme::red()
                         } else {
-                            theme::AMBER
+                            theme::amber()
                         }))
                         .text_size(px(9.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0x0b0f12))
+                        .text_color(rgb(theme::bg_deep()))
                         .child(problem_badge.to_string()),
                 );
             }
@@ -218,10 +369,10 @@ impl Shell {
                         div()
                             .px_1()
                             .rounded_full()
-                            .bg(rgb(theme::RED))
+                            .bg(rgb(theme::red()))
                             .text_size(px(9.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0x0b0f12))
+                            .text_color(rgb(theme::bg_deep()))
                             .child(bp_count.to_string()),
                     );
                 }
@@ -233,7 +384,7 @@ impl Shell {
         bar.child(div().flex_1()).child(
             div()
                 .text_size(px(9.))
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child("v1"),
         )
     }
@@ -247,6 +398,7 @@ impl Shell {
             IdePanel::Problems => self.ide_problems_body(cx),
             IdePanel::Debug => self.ide_debug_body(cx),
             IdePanel::Extensions => self.ide_extensions_body(cx),
+            IdePanel::Mcp => self.ide_mcp_body(cx),
             IdePanel::Sdk => self.ide_sdk_body(cx),
             IdePanel::Context => self.ide_context_body(cx),
         };
@@ -255,6 +407,7 @@ impl Shell {
             IdePanel::Problems => &self.ide.problems_scroll,
             IdePanel::Debug => &self.ide.debug_scroll,
             IdePanel::Extensions => &self.ide.ext_scroll,
+            IdePanel::Mcp => &self.ide.mcp_scroll,
             IdePanel::Sdk => &self.ide.sdk_scroll,
             IdePanel::Explorer | IdePanel::Outline | IdePanel::Context => &self.ide.explorer_scroll,
         };
@@ -266,14 +419,14 @@ impl Shell {
             .items_center()
             .justify_between()
             .px_3()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(panel.label().to_uppercase()),
             );
         match panel {
@@ -285,8 +438,8 @@ impl Shell {
                     .cursor_pointer()
                     .font_family(mono_font())
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                    .text_color(rgb(theme::text_dim()))
+                    .hover(|s| s.bg(rgb(theme::bg_card())).text_color(rgb(theme::text())))
                     .child("−")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.layout.explorer_width -= 32.0;
@@ -301,8 +454,8 @@ impl Shell {
                     .cursor_pointer()
                     .font_family(mono_font())
                     .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .hover(|s| s.bg(rgb(theme::BG_CARD)).text_color(rgb(theme::TEXT)))
+                    .text_color(rgb(theme::text_dim()))
+                    .hover(|s| s.bg(rgb(theme::bg_card())).text_color(rgb(theme::text())))
                     .child("+")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.layout.explorer_width += 32.0;
@@ -316,12 +469,12 @@ impl Shell {
                     .py(px(2.))
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::BG_CARD))
+                    .bg(rgb(theme::bg_card()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_SOFT))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .text_color(rgb(theme::text_soft()))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child("Refresh")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.ide_refresh_workspace(cx);
@@ -337,7 +490,7 @@ impl Shell {
                             div()
                                 .text_size(px(9.))
                                 .font_family(mono_font())
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(format!("{:.0}", self.layout.explorer_width)),
                         )
                         .child(grow)
@@ -352,16 +505,39 @@ impl Shell {
                         .py(px(2.))
                         .rounded_sm()
                         .cursor_pointer()
-                        .bg(rgb(theme::BG_CARD))
+                        .bg(rgb(theme::bg_card()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::border()))
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_SOFT))
-                        .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                        .text_color(rgb(theme::text_soft()))
+                        .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                         .child("Re-check")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ide_recheck_all(cx);
                         })),
+                );
+            }
+            IdePanel::Mcp => {
+                header = header.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            button("ide-mcp-header-reload", "Reload", BtnTone::Ghost).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.ide_mcp_reload(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            button("ide-mcp-header-test-all", "Test all", BtnTone::Soft).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.ide_mcp_test_all(cx);
+                                }),
+                            ),
+                        ),
                 );
             }
             IdePanel::Sdk => {
@@ -372,12 +548,12 @@ impl Shell {
                         .py(px(2.))
                         .rounded_sm()
                         .cursor_pointer()
-                        .bg(rgb(theme::PURPLE_SOFT))
+                        .bg(rgb(theme::purple_soft()))
                         .border_1()
-                        .border_color(rgb(theme::PURPLE_BORDER))
+                        .border_color(rgb(theme::purple_border()))
                         .text_size(px(10.))
-                        .text_color(rgb(0xc9bdff))
-                        .hover(|style| style.bg(rgb(0x30285e)))
+                        .text_color(rgb(theme::purple_text()))
+                        .hover(|style| style.bg(rgb(theme::purple_hover())))
                         .child("Detect")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ide_redetect_sdk(true, cx);
@@ -394,9 +570,9 @@ impl Shell {
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(header)
             .when_some(flash, |el, flash| {
                 el.child(
@@ -404,11 +580,11 @@ impl Shell {
                         .px_3()
                         .py_1()
                         .flex_none()
-                        .bg(rgb(0x141b24))
+                        .bg(rgb(theme::bg_panel_alt()))
                         .border_b_1()
-                        .border_color(rgb(theme::BORDER_SOFT))
+                        .border_color(rgb(theme::border_soft()))
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(truncate(&flash, 96)),
                 )
             })
@@ -443,7 +619,7 @@ impl Shell {
                 .py_1()
                 .text_size(px(9.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(format!(
                     "{} · {} entries",
                     truncate(&self.model.project_name, 22),
@@ -456,7 +632,7 @@ impl Shell {
                     .px_3()
                     .py_2()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No files indexed yet — press Refresh."),
             );
         }
@@ -486,19 +662,19 @@ impl Shell {
                     .flex_none()
                     .cursor_pointer()
                     .text_size(px(11.))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child(
                         div()
                             .w(px(10.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(if is_collapsed { "▸" } else { "▾" }),
                     )
-                    .child(div().text_color(rgb(0xb7a6ff)).child("▣"))
+                    .child(div().text_color(rgb(theme::syntax_keyword())).child("▣"))
                     .child(
                         div()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(truncate(&entry.name, 28)),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -525,21 +701,21 @@ impl Shell {
                     .flex_none()
                     .cursor_pointer()
                     .text_size(px(11.))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
-                    .child(div().text_color(rgb(theme::TEXT_DIM)).child("·"))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
+                    .child(div().text_color(rgb(theme::text_dim())).child("·"))
                     .child(
                         div()
                             .min_w_0()
                             .overflow_hidden()
                             .text_color(rgb(if is_open {
-                                theme::TEXT
+                                theme::text()
                             } else {
-                                theme::TEXT_SOFT
+                                theme::text_soft()
                             }))
                             .child(truncate(&entry.name, 30)),
                     );
                 if dirty {
-                    row = row.child(div().text_size(px(9.)).text_color(rgb(theme::AMBER)).child("●"));
+                    row = row.child(div().text_size(px(9.)).text_color(rgb(theme::amber())).child("●"));
                 }
                 list = list.child(row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let _ = this.ide_open_file(&rel_click, None, true, cx);
@@ -585,20 +761,17 @@ impl Shell {
             .px_2()
             .py(px(5.))
             .rounded_md()
-            .bg(rgb(theme::BG_INPUT))
+            .bg(rgb(theme::bg_input()))
             .border_1()
-            .border_color(rgb(if editing_query {
-                theme::PURPLE
-            } else {
-                theme::BORDER
-            }))
+            .border_color(rgb(focus_border(editing_query)))
+            .when(editing_query, |el| with_focus_ring(el, true))
             .font_family(mono_font())
             .text_size(px(11.))
             .cursor_pointer()
             .text_color(rgb(if search.query.is_empty() && !editing_query {
-                theme::TEXT_DIM
+                theme::text_dim()
             } else {
-                theme::TEXT
+                theme::text()
             }))
             .child(query_display)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -612,20 +785,17 @@ impl Shell {
             .px_2()
             .py(px(5.))
             .rounded_md()
-            .bg(rgb(theme::BG_INPUT))
+            .bg(rgb(theme::bg_input()))
             .border_1()
-            .border_color(rgb(if editing_replace {
-                theme::PURPLE
-            } else {
-                theme::BORDER
-            }))
+            .border_color(rgb(focus_border(editing_replace)))
+            .when(editing_replace, |el| with_focus_ring(el, true))
             .font_family(mono_font())
             .text_size(px(11.))
             .cursor_pointer()
             .text_color(rgb(if search.replace.is_empty() && !editing_replace {
-                theme::TEXT_DIM
+                theme::text_dim()
             } else {
-                theme::TEXT
+                theme::text()
             }))
             .child(replace_display)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -635,41 +805,45 @@ impl Shell {
                 cx.notify();
             }));
         let case_on = search.case_sensitive;
+        let word_on = search.whole_word;
+        let regex_on = search.regex;
         let controls = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_1()
             .child(
-                div()
-                    .id("ide-search-case")
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(if case_on {
-                        theme::PURPLE_SOFT
-                    } else {
-                        theme::BG_CARD
-                    }))
-                    .border_1()
-                    .border_color(rgb(if case_on {
-                        theme::PURPLE_BORDER
-                    } else {
-                        theme::BORDER
-                    }))
-                    .text_color(rgb(if case_on {
-                        0xc9bdff
-                    } else {
-                        theme::TEXT_MUTED
-                    }))
-                    .child("Aa")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                toggle_chip("ide-search-case", "Aa", case_on).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
                         this.ide.search.case_sensitive = !this.ide.search.case_sensitive;
+                        if this.ide.search.ran && !this.ide.search.query.is_empty() {
+                            this.ide_run_search(cx);
+                        }
                         cx.notify();
-                    })),
+                    },
+                )),
+            )
+            .child(
+                toggle_chip("ide-search-word", "ab", word_on).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide.search.whole_word = !this.ide.search.whole_word;
+                        if this.ide.search.ran && !this.ide.search.query.is_empty() {
+                            this.ide_run_search(cx);
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                toggle_chip("ide-search-regex", ".*", regex_on).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide.search.regex = !this.ide.search.regex;
+                        if this.ide.search.ran && !this.ide.search.query.is_empty() {
+                            this.ide_run_search(cx);
+                        }
+                        cx.notify();
+                    },
+                )),
             )
             .child(
                 div()
@@ -680,9 +854,9 @@ impl Shell {
                     .cursor_pointer()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(theme::PURPLE))
+                    .bg(rgb(theme::purple()))
                     .text_color(rgb(0xffffff))
-                    .hover(|style| style.bg(rgb(0x8f72ff)))
+                    .hover(|style| style.bg(rgb(theme::blend(theme::purple(), theme::text(), 0.18))))
                     .child("Search")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.ide_run_search(cx);
@@ -697,11 +871,11 @@ impl Shell {
                     .cursor_pointer()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(theme::PURPLE_SOFT))
+                    .bg(rgb(theme::purple_soft()))
                     .border_1()
-                    .border_color(rgb(theme::PURPLE_BORDER))
-                    .text_color(rgb(0xc9bdff))
-                    .hover(|style| style.bg(rgb(0x30285e)))
+                    .border_color(rgb(theme::purple_border()))
+                    .text_color(rgb(theme::purple_text()))
+                    .hover(|style| style.bg(rgb(theme::purple_hover())))
                     .child("Replace All")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.ide_replace_all(cx);
@@ -728,7 +902,7 @@ impl Shell {
             body = body.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(format!(
                         "{} match(es) in {} file(s) · {} scanned{}",
                         search.results.len(),
@@ -752,8 +926,8 @@ impl Shell {
                 .py_1()
                 .rounded_sm()
                 .cursor_pointer()
-                .when(selected, |el| el.bg(rgb(theme::PURPLE_SOFT)))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .when(selected, |el| el.bg(rgb(theme::purple_soft())))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(
                     div()
                         .flex()
@@ -765,13 +939,13 @@ impl Shell {
                             div()
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(theme::text_soft()))
                                 .child(truncate(&format!("{}:{}", hit.path, hit.line), 34)),
                         )
                         .child(
                             div()
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(format!(":{}", hit.col + 1)),
                         ),
                 )
@@ -779,7 +953,7 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .whitespace_nowrap()
                         .child(hit.preview.clone()),
                 )
@@ -798,20 +972,20 @@ impl Shell {
                             .px_1()
                             .py(px(2.))
                             .rounded_sm()
-                            .bg(rgb(theme::BG_DEEP))
+                            .bg(rgb(theme::bg_deep()))
                             .border_l_2()
-                            .border_color(rgb(theme::GREEN))
+                            .border_color(rgb(theme::green()))
                             .font_family(mono_font())
                             .text_size(px(9.))
                             .child(
                                 div()
-                                    .text_color(rgb(theme::RED))
+                                    .text_color(rgb(theme::red()))
                                     .whitespace_nowrap()
                                     .child(format!("- {}", truncate(&hit.preview, 44))),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(theme::GREEN))
+                                    .text_color(rgb(theme::green()))
                                     .whitespace_nowrap()
                                     .child(format!("+ {}", truncate(&preview_after, 44))),
                             ),
@@ -844,25 +1018,25 @@ impl Shell {
             (
                 DiagnosticSeverity::Error,
                 counts.errors,
-                theme::RED,
+                theme::red(),
                 self.ide.problems_show_errors,
             ),
             (
                 DiagnosticSeverity::Warning,
                 counts.warnings,
-                theme::AMBER,
+                theme::amber(),
                 self.ide.problems_show_warnings,
             ),
             (
                 DiagnosticSeverity::Info,
                 counts.infos,
-                theme::BLUE,
+                theme::blue(),
                 self.ide.problems_show_info,
             ),
             (
                 DiagnosticSeverity::Hint,
                 counts.hints,
-                theme::CYAN,
+                theme::cyan(),
                 self.ide.problems_show_hints,
             ),
         ] {
@@ -875,11 +1049,11 @@ impl Shell {
                     .cursor_pointer()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(if enabled { color } else { theme::BG_CARD }))
+                    .bg(rgb(if enabled { color } else { theme::bg_card() }))
                     .text_color(rgb(if enabled {
-                        0x0b0f12
+                        theme::bg_deep()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     }))
                     .child(format!("{} {}", sev.label(), count))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -915,20 +1089,20 @@ impl Shell {
                     .cursor_pointer()
                     .text_size(px(10.))
                     .bg(rgb(if current_only {
-                        theme::PURPLE_SOFT
+                        theme::purple_soft()
                     } else {
-                        theme::BG_CARD
+                        theme::bg_card()
                     }))
                     .border_1()
                     .border_color(rgb(if current_only {
-                        theme::PURPLE_BORDER
+                        theme::purple_border()
                     } else {
-                        theme::BORDER
+                        theme::border()
                     }))
                     .text_color(rgb(if current_only {
-                        0xc9bdff
+                        theme::purple_text()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     }))
                     .child("Current file")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -944,11 +1118,11 @@ impl Shell {
                     .rounded_sm()
                     .cursor_pointer()
                     .text_size(px(10.))
-                    .bg(rgb(theme::PURPLE_SOFT))
+                    .bg(rgb(theme::purple_soft()))
                     .border_1()
-                    .border_color(rgb(theme::PURPLE_BORDER))
-                    .text_color(rgb(0xc9bdff))
-                    .hover(|style| style.bg(rgb(0x30285e)))
+                    .border_color(rgb(theme::purple_border()))
+                    .text_color(rgb(theme::purple_text()))
+                    .hover(|style| style.bg(rgb(theme::purple_hover())))
                     .child("External check")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.ide_check_active_external(cx);
@@ -983,7 +1157,7 @@ impl Shell {
             body = body.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No problems matching the current filters."),
             );
         }
@@ -1023,7 +1197,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .child(truncate(
                                     &format!("{}:{}:{}", diag.path, diag.line, diag.col + 1),
                                     32,
@@ -1032,14 +1206,14 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(format!("[{}]", diag.source)),
                         )
                         .when_some(diag.code.as_ref(), |el, code| {
                             el.child(
                                 div()
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(format!("{code}")),
                             )
                         }),
@@ -1047,7 +1221,7 @@ impl Shell {
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(truncate(&diag.message, 88)),
                 );
             let mut card = div()
@@ -1057,14 +1231,14 @@ impl Shell {
                 .gap_1()
                 .rounded_sm()
                 .p_1()
-                .bg(rgb(theme::BG_CARD));
+                .bg(rgb(theme::bg_card()));
             if has_fix {
                 card = card
                     .child(
                         main.child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::BLUE))
+                                .text_color(rgb(theme::blue()))
                                 .child(format!("Fix: {fix_label}")),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1079,12 +1253,12 @@ impl Shell {
                             .py(px(2.))
                             .rounded_sm()
                             .cursor_pointer()
-                            .bg(rgb(theme::PURPLE_SOFT))
+                            .bg(rgb(theme::purple_soft()))
                             .border_1()
-                            .border_color(rgb(theme::PURPLE_BORDER))
+                            .border_color(rgb(theme::purple_border()))
                             .text_size(px(10.))
-                            .text_color(rgb(0xc9bdff))
-                            .hover(|style| style.bg(rgb(0x30285e)))
+                            .text_color(rgb(theme::purple_text()))
+                            .hover(|style| style.bg(rgb(theme::purple_hover())))
                             .child("Fix")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.ide_apply_fix(&fix_path, line, cx);
@@ -1116,11 +1290,11 @@ impl Shell {
             "RUNNING"
         };
         let state_color = if !live {
-            theme::TEXT_DIM
+            theme::text_dim()
         } else if st.paused {
-            theme::AMBER
+            theme::amber()
         } else {
-            theme::GREEN
+            theme::green()
         };
 
         let adapters = self.ide_dap_available_adapters();
@@ -1137,9 +1311,9 @@ impl Shell {
             .gap_1()
             .p_2()
             .rounded_md()
-            .bg(rgb(theme::BG_CARD))
+            .bg(rgb(theme::bg_card()))
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -1165,7 +1339,7 @@ impl Shell {
                         div()
                             .text_size(px(10.))
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(
                                 st.stop_reason
                                     .as_deref()
@@ -1178,7 +1352,7 @@ impl Shell {
             status_card = status_card.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(truncate(msg, 72)),
             );
         }
@@ -1190,7 +1364,7 @@ impl Shell {
             adapter_row = adapter_row.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("No DAP adapters found on PATH (lldb-dap, codelldb, debugpy, dlv, gdb)"),
             );
         } else {
@@ -1204,20 +1378,20 @@ impl Shell {
                         .rounded_sm()
                         .border_1()
                         .border_color(rgb(if active {
-                            theme::PURPLE
+                            theme::purple()
                         } else {
-                            theme::BORDER
+                            theme::border()
                         }))
                         .bg(rgb(if active {
-                            theme::PURPLE_SOFT
+                            theme::purple_soft()
                         } else {
-                            theme::BG_CARD
+                            theme::bg_card()
                         }))
                         .text_size(px(10.))
                         .text_color(rgb(if active {
-                            theme::TEXT
+                            theme::text()
                         } else {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         }))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1240,10 +1414,10 @@ impl Shell {
                         .px_2()
                         .py(px(3.))
                         .rounded_sm()
-                        .bg(rgb(theme::RED))
+                        .bg(rgb(theme::red()))
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x0b0f12))
+                        .text_color(rgb(theme::bg_deep()))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ide_dap_action("disconnect", cx);
@@ -1256,9 +1430,9 @@ impl Shell {
                         .px_2()
                         .py(px(3.))
                         .rounded_sm()
-                        .bg(rgb(theme::BG_CARD_HOVER))
+                        .bg(rgb(theme::bg_card_hover()))
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ide_dap_refresh(cx);
@@ -1278,10 +1452,10 @@ impl Shell {
                         .py(px(3.))
                         .rounded_sm()
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::BG_CARD))
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg_card()))
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.ide_dap_action(action, cx);
@@ -1296,10 +1470,10 @@ impl Shell {
                     .px_2()
                     .py(px(3.))
                     .rounded_sm()
-                    .bg(rgb(theme::PURPLE))
+                    .bg(rgb(theme::purple()))
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x0b0f12))
+                    .text_color(rgb(theme::bg_deep()))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.ide_dap_launch_active(cx);
@@ -1316,7 +1490,7 @@ impl Shell {
                     .pt_1()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!("THREADS ({})", st.threads.len())),
             );
             for th in &st.threads {
@@ -1329,12 +1503,12 @@ impl Shell {
                         .py(px(2.))
                         .rounded_sm()
                         .bg(rgb(if active {
-                            theme::PURPLE_SOFT
+                            theme::purple_soft()
                         } else {
-                            theme::BG_CARD
+                            theme::bg_card()
                         }))
                         .text_size(px(11.))
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.ide_dap_select_thread(tid, cx);
@@ -1351,7 +1525,7 @@ impl Shell {
                     .pt_1()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!("CALL STACK ({})", st.stack_frames.len())),
             );
             for (i, frame) in st.stack_frames.iter().enumerate() {
@@ -1368,20 +1542,20 @@ impl Shell {
                     .px_2()
                     .py(px(2.))
                     .rounded_sm()
-                    .bg(rgb(theme::BG_CARD))
+                    .bg(rgb(theme::bg_card()))
                     .cursor_pointer()
                     .child(
                         div()
                             .text_size(px(11.))
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::text()))
                             .child(truncate(&frame.name, 42)),
                     )
                     .child(
                         div()
                             .text_size(px(9.))
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(truncate(&loc, 48)),
                     );
                 if let Some(file) = target_file {
@@ -1400,7 +1574,7 @@ impl Shell {
                     .pt_1()
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!("VARIABLES ({})", st.variables.len())),
             );
             for var in &st.variables {
@@ -1413,22 +1587,339 @@ impl Shell {
                         .px_2()
                         .py(px(2.))
                         .rounded_sm()
-                        .bg(rgb(theme::BG_CARD))
+                        .bg(rgb(theme::bg_card()))
                         .font_family(mono_font())
                         .text_size(px(10.))
                         .child(
                             div()
-                                .text_color(rgb(theme::PURPLE))
+                                .text_color(rgb(theme::purple()))
                                 .child(truncate(&var.name, 20)),
                         )
                         .child(
                             div()
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .child(truncate(&var.value, 28)),
                         ),
                 );
             }
         }
+
+        // Watch expressions
+        let watch_focused =
+            self.ide.focus == IdeFocus::Debug && self.ide.debug_input == DebugInput::Watch;
+        let watch_count = self.ide.debug_watches.len();
+        let mut watch_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .pt_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::text_dim()))
+                    .child(format!("WATCH EXPRESSIONS ({watch_count})")),
+            );
+        if watch_count > 0 {
+            watch_header = watch_header.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        mini_btn("ide-debug-watch-refresh", "↻ Refresh").on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.ide_debug_refresh_watches(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        mini_btn("ide-debug-watch-clear", "Clear").on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.ide_debug_watch_clear(cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+        root = root.child(watch_header);
+        if self.ide.debug_watches.is_empty() {
+            root = root.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::text_dim()))
+                    .child("No watch expressions yet. Add one below or run “Add Selection to Watch”."),
+            );
+        } else {
+            for (i, watch) in self.ide.debug_watches.iter().enumerate() {
+                let value_text = if let Some(err) = &watch.error {
+                    format!("⚠ {err}")
+                } else if let Some(value) = &watch.value {
+                    value.clone()
+                } else if self.ide.dap_state.paused {
+                    "…".to_string()
+                } else {
+                    "—".to_string()
+                };
+                let value_color = if watch.error.is_some() {
+                    theme::red()
+                } else if watch.value.is_some() {
+                    theme::text()
+                } else {
+                    theme::text_dim()
+                };
+                let kind = watch.kind.clone();
+                let head = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::purple()))
+                            .child(truncate(&watch.expression, 30)),
+                    )
+                    .child(
+                        div()
+                            .id(format!("ide-debug-watch-refresh-{i}"))
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_dim()))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(theme::text())))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.ide_debug_watch_refresh_one(i, cx);
+                            }))
+                            .child("↻"),
+                    )
+                    .child(
+                        div()
+                            .id(format!("ide-debug-watch-rm-{i}"))
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_dim()))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(theme::red())))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.ide_debug_watch_remove(i, cx);
+                            }))
+                            .child("×"),
+                    );
+                let mut value_row = div().flex().flex_row().items_center().gap_1().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(value_color))
+                        .child(truncate(&value_text, 42)),
+                );
+                if let Some(kind) = kind {
+                    if watch.error.is_none() && watch.value.is_some() {
+                        value_row = value_row.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::text_dim()))
+                                .child(truncate(&kind, 14)),
+                        );
+                    }
+                }
+                root = root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .px_2()
+                        .py(px(3.))
+                        .rounded_sm()
+                        .bg(rgb(theme::bg_card()))
+                        .child(head)
+                        .child(value_row),
+                );
+            }
+        }
+        let watch_input_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                find_field(
+                    "ide-debug-watch-field",
+                    &self.ide.debug_watch_input,
+                    "Add watch expression…",
+                    watch_focused,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.ide_debug_focus_watch(cx);
+                })),
+            )
+            .child(
+                mini_btn("ide-debug-watch-add", "+ Add").on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide_debug_watch_add(cx);
+                    },
+                )),
+            );
+        root = root.child(watch_input_row);
+
+        // Debug console
+        let console_focused =
+            self.ide.focus == IdeFocus::Debug && self.ide.debug_input == DebugInput::Console;
+        let console_count = self.ide.debug_console.len();
+        let mut console_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .pt_1()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::text_dim()))
+                    .child(format!("DEBUG CONSOLE ({console_count})")),
+            );
+        if console_count > 0 {
+            console_header = console_header.child(
+                mini_btn("ide-debug-console-clear", "Clear").on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide_debug_console_clear(cx);
+                    },
+                )),
+            );
+        }
+        root = root.child(console_header);
+        let mut console_card = div()
+            .id("ide-debug-console-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .px_2()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(theme::bg_code()))
+            .border_1()
+            .border_color(rgb(theme::border()))
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .track_scroll(&self.ide.debug_console_scroll)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.ide_debug_focus_console(cx);
+            }));
+        if self.ide.debug_console.is_empty() {
+            console_card = console_card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::text_dim()))
+                    .child(if live {
+                        "Evaluate expressions against the paused frame."
+                    } else {
+                        "Launch a DAP session to evaluate expressions."
+                    }),
+            );
+        } else {
+            for entry in &self.ide.debug_console {
+                let mut row = div().flex().flex_col().gap(px(1.)).child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::purple()))
+                        .child(format!("> {}", truncate(&entry.expression, 64))),
+                );
+                if let Some(err) = &entry.error {
+                    row = row.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::red()))
+                            .child(truncate(&format!("⚠ {err}"), 72)),
+                    );
+                } else {
+                    let result = entry.result.as_deref().unwrap_or("");
+                    let shown = if result.is_empty() {
+                        "(void)".to_string()
+                    } else {
+                        result.to_string()
+                    };
+                    let mut result_row = div().flex().flex_row().items_center().gap_1().child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text()))
+                            .child(truncate(&shown, 64)),
+                    );
+                    if let Some(kind) = &entry.kind {
+                        if !result.is_empty() {
+                            result_row = result_row.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::text_dim()))
+                                    .child(truncate(kind, 14)),
+                            );
+                        }
+                    }
+                    row = row.child(result_row);
+                }
+                console_card = console_card.child(row);
+            }
+        }
+        root = root.child(console_card);
+        let console_input_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::purple()))
+                    .child("›"),
+            )
+            .child(
+                find_field(
+                    "ide-debug-console-field",
+                    &self.ide.debug_console_input,
+                    "Evaluate expression…",
+                    console_focused,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.ide_debug_focus_console(cx);
+                })),
+            )
+            .child(
+                mini_btn("ide-debug-console-run", "Run").on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide_debug_focus_console(cx);
+                        this.ide_debug_console_submit(cx);
+                    },
+                )),
+            );
+        root = root.child(console_input_row);
+        root = root.child(
+            div()
+                .text_size(px(9.))
+                .text_color(rgb(theme::text_dim()))
+                .child("Enter run · ↑↓ history · Tab console/watch · Esc editor · Ctrl+L clear"),
+        );
 
         // Breakpoints across workspace
         let bp_total: usize = self.ide.breakpoints.values().map(|s| s.len()).sum();
@@ -1437,14 +1928,14 @@ impl Shell {
                 .pt_1()
                 .text_size(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(format!("BREAKPOINTS ({bp_total})")),
         );
         if bp_total == 0 {
             root = root.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("Click any line number in the editor gutter to toggle a breakpoint."),
             );
         } else {
@@ -1464,7 +1955,7 @@ impl Shell {
                             .px_2()
                             .py(px(2.))
                             .rounded_sm()
-                            .bg(rgb(theme::BG_CARD))
+                            .bg(rgb(theme::bg_card()))
                             .child(
                                 div()
                                     .id(format!("dap-bp-open-{idx}"))
@@ -1481,14 +1972,14 @@ impl Shell {
                                     .child(
                                         div()
                                             .text_size(px(10.))
-                                            .text_color(rgb(theme::RED))
+                                            .text_color(rgb(theme::red()))
                                             .child("●"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.))
                                             .font_family(mono_font())
-                                            .text_color(rgb(theme::TEXT))
+                                            .text_color(rgb(theme::text()))
                                             .child(truncate(&format!("{file}:{line}"), 36)),
                                     ),
                             )
@@ -1497,7 +1988,7 @@ impl Shell {
                                     .id(format!("dap-bp-rm-{idx}"))
                                     .px_1()
                                     .text_size(px(10.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.ide_toggle_breakpoint(&f_rm, line, cx);
@@ -1531,7 +2022,7 @@ impl Shell {
                 body = body.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::CYAN))
+                        .text_color(rgb(theme::cyan()))
                         .child(status),
                 );
             }
@@ -1540,7 +2031,7 @@ impl Shell {
             return body.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Open a file to see its symbol outline."),
             );
         };
@@ -1549,7 +2040,7 @@ impl Shell {
             return body.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(format!(
                         "No tree-sitter grammar wired for {} yet — outline unavailable.",
                         tab.language_id
@@ -1560,7 +2051,7 @@ impl Shell {
             div()
                 .text_size(px(9.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_DIM))
+                .text_color(rgb(theme::text_dim()))
                 .child(format!(
                     "{} SYMBOLS · {}",
                     snapshot.outline.len(),
@@ -1571,7 +2062,7 @@ impl Shell {
             return body.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No symbols found."),
             );
         }
@@ -1586,13 +2077,13 @@ impl Shell {
                 parent = snapshot.outline.get(p).and_then(|s| s.parent);
             }
             let kind_color = match symbol.kind {
-                syntax::SymbolKind::Function | syntax::SymbolKind::Method => theme::CYAN,
+                syntax::SymbolKind::Function | syntax::SymbolKind::Method => theme::cyan(),
                 syntax::SymbolKind::Struct
                 | syntax::SymbolKind::Enum
                 | syntax::SymbolKind::Trait
-                | syntax::SymbolKind::TypeAlias => theme::PURPLE,
-                syntax::SymbolKind::Const | syntax::SymbolKind::Static => theme::AMBER,
-                _ => theme::TEXT_MUTED,
+                | syntax::SymbolKind::TypeAlias => theme::purple(),
+                syntax::SymbolKind::Const | syntax::SymbolKind::Static => theme::amber(),
+                _ => theme::text_muted(),
             };
             let sym_path = tab.path.clone();
             let line = symbol.line;
@@ -1605,7 +2096,7 @@ impl Shell {
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(truncate(&symbol.name, 30)),
                 );
             if let Some(detail) = &symbol.detail {
@@ -1613,7 +2104,7 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(truncate(detail, 42)),
                 );
             }
@@ -1628,7 +2119,7 @@ impl Shell {
                 .py(px(2.))
                 .rounded_sm()
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(
                     div()
                         .w(px(16.))
@@ -1643,7 +2134,7 @@ impl Shell {
                     div()
                         .flex_none()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(":{}", symbol.line)),
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1658,6 +2149,527 @@ impl Shell {
     // Extensions
     // -----------------------------------------------------------------------
 
+    fn ide_mcp_body(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.ide.mcp;
+        let root = std::path::PathBuf::from(&self.model.project_root);
+        let configured = state.config.servers.len();
+        let enabled = state.config.enabled_count();
+        let testing = state
+            .config
+            .servers
+            .iter()
+            .filter(|server| state.status_for(&server.name).is_testing())
+            .count();
+        let ok = state
+            .config
+            .servers
+            .iter()
+            .filter(|server| matches!(state.status_for(&server.name), McpServerStatus::Ok(_)))
+            .count();
+        let failed = state
+            .config
+            .servers
+            .iter()
+            .filter(|server| matches!(state.status_for(&server.name), McpServerStatus::Error(_)))
+            .count();
+
+        let mut body = div().flex().flex_col().gap_2().p_2();
+        let summary_color = if state.load_error.is_some() || failed > 0 {
+            theme::red()
+        } else if testing > 0 {
+            theme::amber()
+        } else if configured > 0 && ok > 0 {
+            theme::green()
+        } else {
+            theme::text_dim()
+        };
+        let mut summary = section_card("MCP SERVERS")
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::shell::beacon(summary_color, 5.))
+                    .child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_soft()))
+                            .child(truncate(&config_display(&root), 44)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::shell::hud_stat_chip(
+                        "configured",
+                        configured.to_string(),
+                        theme::cyan(),
+                    ))
+                    .child(crate::shell::hud_stat_chip(
+                        "enabled",
+                        enabled.to_string(),
+                        if enabled > 0 {
+                            theme::green()
+                        } else {
+                            theme::text_dim()
+                        },
+                    ))
+                    .child(crate::shell::hud_stat_chip(
+                        "testing",
+                        testing.to_string(),
+                        if testing > 0 {
+                            theme::amber()
+                        } else {
+                            theme::text_dim()
+                        },
+                    ))
+                    .child(crate::shell::hud_stat_chip(
+                        "ok",
+                        ok.to_string(),
+                        theme::green(),
+                    ))
+                    .child(crate::shell::hud_stat_chip(
+                        "failed",
+                        failed.to_string(),
+                        if failed > 0 {
+                            theme::red()
+                        } else {
+                            theme::text_dim()
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::text_dim()))
+                    .child("stdio servers · enable/disable, test handshakes and inspect tools"),
+            );
+        if let Some(error) = state.load_error.clone() {
+            summary = summary.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p_2()
+                    .rounded_sm()
+                    .bg(rgb(theme::red_soft()))
+                    .border_1()
+                    .border_color(rgb(theme::red_border()))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::red()))
+                            .child("CONFIG ERROR"),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::text_soft()))
+                            .child(truncate(&error, 220)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::text_muted()))
+                            .child("Fix .anuket/mcp.json, then press Reload. Invalid files are never overwritten."),
+                    ),
+            );
+        }
+        body = body.child(summary);
+
+        if configured == 0 && state.load_error.is_none() {
+            body = body.child(
+                section_card("NO SERVERS YET")
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_muted()))
+                            .child("Add a stdio MCP server below. Config is stored in .anuket/mcp.json."),
+                    )
+                    .child(
+                        button("ide-mcp-empty-add", "+ Add MCP server", BtnTone::Primary)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ide_mcp_open_add(cx);
+                            })),
+                    ),
+            );
+        }
+
+        for server in &state.config.servers {
+            let name = server.name.clone();
+            let status = state.status_for(&name);
+            let command_line = if server.args.is_empty() {
+                server.command.clone()
+            } else {
+                format!("{} {}", server.command, server.args.join(" "))
+            };
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(cwd) = &server.cwd {
+                let shown = match cwd.strip_prefix(&root) {
+                    Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
+                    Err(_) => cwd.to_string_lossy().replace('\\', "/"),
+                };
+                meta_parts.push(format!("cwd {shown}"));
+            }
+            if !server.env.is_empty() {
+                meta_parts.push(format!("{} env var(s)", server.env.len()));
+            }
+            let meta_text = if meta_parts.is_empty() {
+                "no cwd · no env".to_string()
+            } else {
+                meta_parts.join(" · ")
+            };
+            let beacon_color = match &status {
+                McpServerStatus::Untested => theme::text_dim(),
+                McpServerStatus::Testing => theme::amber(),
+                McpServerStatus::Ok(_) => theme::green(),
+                McpServerStatus::Error(_) => theme::red(),
+            };
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(theme::bg_card()))
+                .border_1()
+                .border_color(rgb(if server.enabled {
+                    theme::border()
+                } else {
+                    theme::border_soft()
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .flex_1()
+                                .child(crate::shell::beacon(beacon_color, 5.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if server.enabled {
+                                            theme::text()
+                                        } else {
+                                            theme::text_muted()
+                                        }))
+                                        .child(name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(if server.enabled {
+                                            theme::green_soft()
+                                        } else {
+                                            theme::bg_panel_alt()
+                                        }))
+                                        .text_size(px(8.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(if server.enabled {
+                                            theme::green()
+                                        } else {
+                                            theme::text_dim()
+                                        }))
+                                        .child(if server.enabled { "ENABLED" } else { "DISABLED" }),
+                                ),
+                        )
+                        .child(
+                            button(
+                                format!("ide-mcp-toggle-{name}"),
+                                if server.enabled { "Disable" } else { "Enable" },
+                                if server.enabled {
+                                    BtnTone::Ghost
+                                } else {
+                                    BtnTone::Success
+                                },
+                            )
+                            .on_click(cx.listener({
+                                let name = name.clone();
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.ide_mcp_toggle(&name, cx);
+                                }
+                            })),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::text_muted()))
+                        .child(truncate(&command_line, 86)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::text_dim()))
+                                .child(truncate(&meta_text, 52)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    button(format!("ide-mcp-test-{name}"), "Test", BtnTone::Soft)
+                                        .on_click(cx.listener({
+                                            let name = name.clone();
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.ide_mcp_test(&name, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    button(format!("ide-mcp-remove-{name}"), "Remove", BtnTone::Danger)
+                                        .on_click(cx.listener({
+                                            let name = name.clone();
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                this.ide_mcp_remove(&name, cx);
+                                            }
+                                        })),
+                                ),
+                        ),
+                );
+            match status {
+                McpServerStatus::Untested => {
+                    card = card.child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::text_dim()))
+                            .child("Not tested yet — press Test to run the initialize handshake."),
+                    );
+                }
+                McpServerStatus::Testing => {
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(crate::shell::beacon(theme::amber(), 4.))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::amber()))
+                                    .child("Testing handshake and tools/list…"),
+                            ),
+                    );
+                }
+                McpServerStatus::Ok(summary) => {
+                    let mut ok_block = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .p_2()
+                        .rounded_sm()
+                        .bg(rgb(theme::green_soft()))
+                        .border_1()
+                        .border_color(rgb(theme::green_border()))
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .font_family(mono_font())
+                                .text_color(rgb(theme::green()))
+                                .child(format!(
+                                    "✓ {} · protocol {} · {} tool(s) · {} ms",
+                                    summary.server_label,
+                                    summary.protocol_version,
+                                    summary.tools.len(),
+                                    summary.latency_ms
+                                )),
+                        );
+                    for (tool_name, description) in summary.tools.iter().take(8) {
+                        let line = if description.is_empty() {
+                            format!("• {tool_name}")
+                        } else {
+                            format!("• {tool_name} — {description}")
+                        };
+                        ok_block = ok_block.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::text_soft()))
+                                .child(truncate(&line, 76)),
+                        );
+                    }
+                    if summary.tools.len() > 8 {
+                        ok_block = ok_block.child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::text_muted()))
+                                .child(format!("… and {} more tool(s)", summary.tools.len() - 8)),
+                        );
+                    }
+                    card = card.child(ok_block);
+                }
+                McpServerStatus::Error(message) => {
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .p_2()
+                            .rounded_sm()
+                            .bg(rgb(theme::red_soft()))
+                            .border_1()
+                            .border_color(rgb(theme::red_border()))
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::red()))
+                                    .child("✖ Probe failed"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font())
+                                    .text_size(px(9.))
+                                    .text_color(rgb(theme::text_soft()))
+                                    .child(truncate(&message, 220)),
+                            ),
+                    );
+                }
+            }
+            body = body.child(card);
+        }
+
+        let add_open = state.add_open;
+        let mut add_card = section_card("ADD SERVER").child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::text_muted()))
+                        .child(if add_open {
+                            "Editing draft · Tab cycles fields · Enter saves · Esc cancels"
+                        } else {
+                            "Register a stdio MCP server in .anuket/mcp.json"
+                        }),
+                )
+                .child(
+                    button(
+                        "ide-mcp-add-toggle",
+                        if add_open { "Close form" } else { "+ Add server" },
+                        if add_open {
+                            BtnTone::Ghost
+                        } else {
+                            BtnTone::Primary
+                        },
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if this.ide.mcp.add_open {
+                            this.ide.mcp.close_add_form();
+                            cx.notify();
+                        } else {
+                            this.ide_mcp_open_add(cx);
+                        }
+                    })),
+                ),
+        );
+        if add_open {
+            let focus = state.input_focus;
+            add_card = add_card
+                .child(mcp_form_field(
+                    cx,
+                    McpInput::Name,
+                    "ide-mcp-field-name",
+                    &state.draft_name,
+                    focus == Some(McpInput::Name),
+                ))
+                .child(mcp_form_field(
+                    cx,
+                    McpInput::Command,
+                    "ide-mcp-field-command",
+                    &state.draft_command,
+                    focus == Some(McpInput::Command),
+                ))
+                .child(mcp_form_field(
+                    cx,
+                    McpInput::Args,
+                    "ide-mcp-field-args",
+                    &state.draft_args,
+                    focus == Some(McpInput::Args),
+                ))
+                .child(mcp_env_field(
+                    cx,
+                    &state.draft_env,
+                    focus == Some(McpInput::Env),
+                ))
+                .child(mcp_form_field(
+                    cx,
+                    McpInput::Cwd,
+                    "ide-mcp-field-cwd",
+                    &state.draft_cwd,
+                    focus == Some(McpInput::Cwd),
+                ));
+            if let Some(error) = state.add_error.clone() {
+                add_card = add_card.child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::red()))
+                        .child(truncate(&error, 150)),
+                );
+            }
+            add_card = add_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        button("ide-mcp-add-submit", "Add server", BtnTone::Primary).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ide_mcp_submit_add(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        button("ide-mcp-add-cancel", "Cancel", BtnTone::Ghost).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ide.mcp.close_add_form();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        }
+        body = body.child(add_card);
+        body
+    }
+
     fn ide_extensions_body(&self, cx: &mut Context<Self>) -> Div {
         let extensions = &self.model.extensions;
         let mut body = div().flex().flex_col().gap_2().p_2();
@@ -1667,12 +2679,18 @@ impl Shell {
         let tc_report = &self.ide.ext_toolchains;
         let tc_missing_count = tc_report.iter().filter(|r| !r.missing.is_empty()).count();
         let tc_ok_count = tc_report.len().saturating_sub(tc_missing_count);
-        let health_color = if !audit.override_issues.is_empty() {
-            theme::RED
-        } else if !audit.collisions.is_empty() || tc_missing_count > 0 {
-            theme::AMBER
+        let manifest_issues = extensions.manifest_issues();
+        let manifest_errors = manifest_issues
+            .iter()
+            .filter(|issue| issue.severity == ManifestSeverity::Error)
+            .count();
+        let manifest_warnings = manifest_issues.len().saturating_sub(manifest_errors);
+        let health_color = if !audit.override_issues.is_empty() || manifest_errors > 0 {
+            theme::red()
+        } else if !audit.collisions.is_empty() || tc_missing_count > 0 || manifest_warnings > 0 {
+            theme::amber()
         } else {
-            theme::GREEN
+            theme::green()
         };
         let mut health_card = section_card("EXTENSION HEALTH")
             .child(
@@ -1686,11 +2704,12 @@ impl Shell {
                         div()
                             .text_size(px(10.))
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_SOFT))
+                            .text_color(rgb(theme::text_soft()))
                             .child(format!(
-                                "{} collision(s) · {} rule issue(s)",
+                                "{} collision(s) · {} rule issue(s) · {} manifest issue(s)",
                                 audit.collisions.len(),
-                                audit.override_issues.len()
+                                audit.override_issues.len(),
+                                manifest_issues.len()
                             )),
                     ),
             )
@@ -1703,15 +2722,26 @@ impl Shell {
                     .child(crate::shell::hud_stat_chip(
                         "sdk ok",
                         tc_ok_count.to_string(),
-                        theme::GREEN,
+                        theme::green(),
                     ))
                     .child(crate::shell::hud_stat_chip(
                         "missing",
                         tc_missing_count.to_string(),
                         if tc_missing_count > 0 {
-                            theme::AMBER
+                            theme::amber()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
+                        },
+                    ))
+                    .child(crate::shell::hud_stat_chip(
+                        "manifests",
+                        extensions.manifest_count().to_string(),
+                        if manifest_errors > 0 {
+                            theme::red()
+                        } else if manifest_warnings > 0 {
+                            theme::amber()
+                        } else {
+                            theme::cyan()
                         },
                     )),
             );
@@ -1720,7 +2750,7 @@ impl Shell {
                 div()
                     .text_size(px(9.))
                     .font_family(mono_font())
-                    .text_color(rgb(theme::RED))
+                    .text_color(rgb(theme::red()))
                     .child(truncate(&issue.detail, 56)),
             );
         }
@@ -1729,7 +2759,7 @@ impl Shell {
                 div()
                     .text_size(px(9.))
                     .font_family(mono_font())
-                    .text_color(rgb(theme::AMBER))
+                    .text_color(rgb(theme::amber()))
                     .child(truncate(
                         &format!("{} -> {} ({})", col.pattern, col.winner, col.reason),
                         56,
@@ -1737,11 +2767,109 @@ impl Shell {
             );
         }
         body = body.child(health_card);
+        let mut manifest_card = section_card("EXTENSION MANIFESTS").child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::text_muted()))
+                        .child(format!(
+                            "{} loaded · {} file(s) scanned from .anuket/extensions/",
+                            extensions.manifest_count(),
+                            extensions.manifest_scanned()
+                        )),
+                )
+                .child(
+                    div()
+                        .id("ide-ext-manifests-reload")
+                        .flex_none()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(rgb(theme::purple_soft()))
+                        .border_1()
+                        .border_color(rgb(theme::purple_border()))
+                        .text_color(rgb(theme::purple_text()))
+                        .hover(|style| style.bg(rgb(theme::purple_hover())))
+                        .child("Reload")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.ide_reload_manifests(cx);
+                        })),
+                ),
+        );
+        if manifest_issues.is_empty() {
+            manifest_card = manifest_card.child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::text_dim()))
+                    .child(if extensions.manifest_scanned() == 0 {
+                        "Drop declarative JSON manifests into .anuket/extensions/ to extend languages, frameworks, linters and tooling.".to_string()
+                    } else {
+                        "All scanned manifests are valid.".to_string()
+                    }),
+            );
+        } else {
+            for issue in manifest_issues.iter().take(12) {
+                let color = match issue.severity {
+                    ManifestSeverity::Error => theme::red(),
+                    ManifestSeverity::Warning => theme::amber(),
+                };
+                manifest_card = manifest_card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(9.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(color))
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    issue.file,
+                                    issue.severity.label(),
+                                    if issue.extension_id.is_empty() {
+                                        "—"
+                                    } else {
+                                        issue.extension_id.as_str()
+                                    }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgb(theme::text_muted()))
+                                .child(truncate(&issue.message, 110)),
+                        ),
+                );
+            }
+            if manifest_issues.len() > 12 {
+                manifest_card = manifest_card.child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::text_dim()))
+                        .child(format!(
+                            "… and {} more manifest issue(s)",
+                            manifest_issues.len() - 12
+                        )),
+                );
+            }
+        }
+        body = body.child(manifest_card);
         if let Some(status) = self.ide.ext_status.clone() {
             body = body.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::CYAN))
+                    .text_color(rgb(theme::cyan()))
                     .child(truncate(&status, 88)),
             );
         }
@@ -1756,20 +2884,20 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(truncate(&path, 40)),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::text()))
                         .child(format!("{} ({})", res.language_name, res.language_id)),
                 )
                 .child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(format!(
                             "owner {} · parser {} · resolved by {}",
                             truncate(&res.extension_id, 26),
@@ -1781,7 +2909,7 @@ impl Shell {
                 card = card.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::CYAN))
+                        .text_color(rgb(theme::cyan()))
                         .child(format!("framework overlay: {}", truncate(overlay, 32))),
                 );
             }
@@ -1789,14 +2917,14 @@ impl Shell {
                 card = card.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(format!("frameworks: {}", res.framework_ids.join(", "))),
                 );
             }
             card = card.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!(
                         "capabilities: {}",
                         truncate(&res.capabilities.join(", "), 90)
@@ -1807,7 +2935,7 @@ impl Shell {
                     div()
                         .text_size(px(9.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!("PARSER CONFLICT RESOLUTION ({})", res.conflicts.len())),
                 );
             }
@@ -1831,9 +2959,9 @@ impl Shell {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(if chosen {
-                                        theme::GREEN
+                                        theme::green()
                                     } else {
-                                        theme::TEXT_SOFT
+                                        theme::text_soft()
                                     }))
                                     .child(format!(
                                         "{} {}",
@@ -1844,7 +2972,7 @@ impl Shell {
                             .child(
                                 div()
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(truncate(&conflict.reason, 84)),
                             ),
                     );
@@ -1857,12 +2985,12 @@ impl Shell {
                             .py(px(1.))
                             .rounded_sm()
                             .cursor_pointer()
-                            .bg(rgb(theme::PURPLE_SOFT))
+                            .bg(rgb(theme::purple_soft()))
                             .border_1()
-                            .border_color(rgb(theme::PURPLE_BORDER))
+                            .border_color(rgb(theme::purple_border()))
                             .text_size(px(9.))
-                            .text_color(rgb(0xc9bdff))
-                            .hover(|style| style.bg(rgb(0x30285e)))
+                            .text_color(rgb(theme::purple_text()))
+                            .hover(|style| style.bg(rgb(theme::purple_hover())))
                             .child("Use")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.ide_set_override(&pattern, &ext_id, cx);
@@ -1898,13 +3026,13 @@ impl Shell {
                                     div()
                                         .font_family(mono_font())
                                         .text_size(px(10.))
-                                        .text_color(rgb(theme::TEXT))
+                                        .text_color(rgb(theme::text()))
                                         .child(truncate(&pattern, 34)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(9.))
-                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .text_color(rgb(theme::text_muted()))
                                         .child(truncate(&ext_id, 40)),
                                 ),
                         )
@@ -1916,12 +3044,12 @@ impl Shell {
                                 .py(px(1.))
                                 .rounded_sm()
                                 .cursor_pointer()
-                                .bg(rgb(theme::RED_SOFT))
+                                .bg(rgb(theme::red_soft()))
                                 .border_1()
-                                .border_color(rgb(theme::RED_BORDER))
+                                .border_color(rgb(theme::red_border()))
                                 .text_size(px(9.))
-                                .text_color(rgb(theme::RED))
-                                .hover(|style| style.bg(rgb(0x44202a)))
+                                .text_color(rgb(theme::red()))
+                                .hover(|style| style.bg(rgb(theme::tint_hover(theme::red_soft(), theme::red()))))
                                 .child("Clear")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.ide_clear_override(&pattern_click, cx);
@@ -1943,14 +3071,14 @@ impl Shell {
                 .text_size(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .bg(rgb(if all_active {
-                    theme::PURPLE
+                    theme::purple()
                 } else {
-                    theme::BG_CARD
+                    theme::bg_card()
                 }))
                 .text_color(rgb(if all_active {
                     0xffffff
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 }))
                 .child(format!("All {}", extensions.catalog().len()))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1981,14 +3109,14 @@ impl Shell {
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .bg(rgb(if active {
-                        theme::PURPLE
+                        theme::purple()
                     } else {
-                        theme::BG_CARD
+                        theme::bg_card()
                     }))
                     .text_color(rgb(if active {
                         0xffffff
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     }))
                     .child(format!("{} {count}", kind.label()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2006,7 +3134,7 @@ impl Shell {
         body = body.child(
             div()
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(format!(
                     "{enabled_total} of {} extensions enabled · {} active frameworks detected",
                     extensions.catalog().len(),
@@ -2031,22 +3159,22 @@ impl Shell {
                 .text_size(px(9.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .bg(rgb(if enabled {
-                    theme::GREEN_SOFT
+                    theme::green_soft()
                 } else {
-                    theme::PURPLE_SOFT
+                    theme::purple_soft()
                 }))
                 .border_1()
                 .border_color(rgb(if enabled {
-                    theme::GREEN_BORDER
+                    theme::green_border()
                 } else {
-                    theme::PURPLE_BORDER
+                    theme::purple_border()
                 }))
                 .text_color(rgb(if enabled {
-                    theme::GREEN
+                    theme::green()
                 } else {
-                    0xc9bdff
+                    theme::purple_text()
                 }))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(if enabled { "Disable" } else { "Enable" })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.ide_toggle_extension(&id, cx);
@@ -2057,12 +3185,12 @@ impl Shell {
                 .gap_1()
                 .p_2()
                 .rounded_md()
-                .bg(rgb(theme::BG_PANEL_ALT))
+                .bg(rgb(theme::bg_panel_alt()))
                 .border_1()
                 .border_color(rgb(if enabled {
-                    theme::BORDER
+                    theme::border()
                 } else {
-                    theme::BORDER_SOFT
+                    theme::border_soft()
                 }))
                 .child(
                     div()
@@ -2082,21 +3210,27 @@ impl Shell {
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(if enabled {
-                                            theme::TEXT
+                                            theme::text()
                                         } else {
-                                            theme::TEXT_DIM
+                                            theme::text_dim()
                                         }))
                                         .child(truncate(&def.name, 30)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(9.))
-                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .text_color(rgb(theme::text_dim()))
                                         .child(format!(
                                             "{} · {} · {}",
                                             def.publisher,
                                             def.kind.label(),
-                                            if def.builtin { "Built-in" } else { "Custom" }
+                                            if def.builtin {
+                                                "Built-in"
+                                            } else if extensions.is_manifest_extension(&def.id) {
+                                                "Manifest"
+                                            } else {
+                                                "Custom"
+                                            }
                                         )),
                                 ),
                         )
@@ -2105,13 +3239,13 @@ impl Shell {
                 .child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(def.description.clone()),
                 )
                 .child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(
                             "id {} · priority {} · {} capabilities",
                             truncate(&def.id, 28),
@@ -2122,18 +3256,30 @@ impl Shell {
                 .child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(
                             "patterns: {} · languages: {}",
                             truncate(&def.patterns.join(" "), 40),
                             truncate(&def.languages.join(", "), 22)
                         )),
                 );
+            if let Some(info) = extensions.manifest_info(&def.id) {
+                card = card.child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(9.))
+                        .text_color(rgb(theme::cyan()))
+                        .child(format!(
+                            "manifest v{} · .anuket/extensions/{}",
+                            info.version, info.file
+                        )),
+                );
+            }
             if !def.frameworks.is_empty() {
                 card = card.child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::CYAN))
+                        .text_color(rgb(theme::cyan()))
                         .child(format!("frameworks: {}", truncate(&def.frameworks.join(", "), 48))),
                 );
             }
@@ -2146,15 +3292,15 @@ impl Shell {
                             .px_1()
                             .rounded_sm()
                             .bg(rgb(if installed {
-                                theme::GREEN_SOFT
+                                theme::green_soft()
                             } else {
-                                theme::AMBER_SOFT
+                                theme::amber_soft()
                             }))
                             .text_size(px(9.))
                             .text_color(rgb(if installed {
-                                theme::GREEN
+                                theme::green()
                             } else {
-                                theme::AMBER
+                                theme::amber()
                             }))
                             .child(format!(
                                 "{} {tool}",
@@ -2189,13 +3335,13 @@ impl Shell {
                         .py(px(3.))
                         .rounded_sm()
                         .cursor_pointer()
-                        .bg(rgb(theme::PURPLE_SOFT))
+                        .bg(rgb(theme::purple_soft()))
                         .border_1()
-                        .border_color(rgb(theme::PURPLE_BORDER))
+                        .border_color(rgb(theme::purple_border()))
                         .text_size(px(10.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xc9bdff))
-                        .hover(|style| style.bg(rgb(0x30285e)))
+                        .text_color(rgb(theme::purple_text()))
+                        .hover(|style| style.bg(rgb(theme::purple_hover())))
                         .child("Re-detect toolchains")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ide_redetect_sdk(true, cx);
@@ -2204,7 +3350,7 @@ impl Shell {
                 .child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(age_seconds_label(snap.detected_at_ms)),
                 ),
         );
@@ -2212,7 +3358,7 @@ impl Shell {
             body = body.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::CYAN))
+                    .text_color(rgb(theme::cyan()))
                     .child(truncate(&message, 88)),
             );
         }
@@ -2229,7 +3375,7 @@ impl Shell {
                 row = row.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("No specific toolchain metadata for this language."),
                 );
             }
@@ -2239,11 +3385,11 @@ impl Shell {
                         .px_2()
                         .py(px(1.))
                         .rounded_sm()
-                        .bg(rgb(theme::GREEN_SOFT))
+                        .bg(rgb(theme::green_soft()))
                         .border_1()
-                        .border_color(rgb(theme::GREEN_BORDER))
+                        .border_color(rgb(theme::green_border()))
                         .text_size(px(9.))
-                        .text_color(rgb(theme::GREEN))
+                        .text_color(rgb(theme::green()))
                         .child(format!("✓ {tool}")),
                 );
             }
@@ -2253,11 +3399,11 @@ impl Shell {
                         .px_2()
                         .py(px(1.))
                         .rounded_sm()
-                        .bg(rgb(theme::AMBER_SOFT))
+                        .bg(rgb(theme::amber_soft()))
                         .border_1()
-                        .border_color(rgb(theme::AMBER_BORDER))
+                        .border_color(rgb(theme::amber_border()))
                         .text_size(px(9.))
-                        .text_color(rgb(theme::AMBER))
+                        .text_color(rgb(theme::amber()))
                         .child(format!("missing {tool}")),
                 );
             }
@@ -2268,7 +3414,7 @@ impl Shell {
             frameworks_card = frameworks_card.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No project frameworks detected yet."),
             );
         } else {
@@ -2279,11 +3425,11 @@ impl Shell {
                         .px_2()
                         .py(px(1.))
                         .rounded_sm()
-                        .bg(rgb(theme::BG_PANEL_ALT))
+                        .bg(rgb(theme::bg_panel_alt()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::border()))
                         .text_size(px(9.))
-                        .text_color(rgb(theme::CYAN))
+                        .text_color(rgb(theme::cyan()))
                         .child(format!("{} · {}", fw.name, fw.category)),
                 );
             }
@@ -2295,7 +3441,7 @@ impl Shell {
             manifests_card = manifests_card.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No package manifests found in the workspace."),
             );
         }
@@ -2306,7 +3452,7 @@ impl Shell {
                 tools_row = tools_row.child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(if ok { theme::GREEN } else { theme::AMBER }))
+                        .text_color(rgb(if ok { theme::green() } else { theme::amber() }))
                         .child(format!("{} {tool}", if ok { "✓" } else { "!" })),
                 );
             }
@@ -2319,13 +3465,13 @@ impl Shell {
                     div()
                         .font_family(mono_font())
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(truncate(&manifest.path, 40)),
                 )
                 .child(
                     div()
                         .text_size(px(9.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child(format!(
                             "{} · tools: {} · frameworks: {}",
                             manifest.ecosystem,
@@ -2344,7 +3490,7 @@ impl Shell {
             toolchains_card = toolchains_card.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("No compilers, runtimes or package managers detected on PATH."),
             );
         }
@@ -2366,21 +3512,21 @@ impl Shell {
                                 div()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .text_color(rgb(theme::text_soft()))
                                     .child(tool.name.clone()),
                             )
                             .child(
                                 div()
                                     .font_family(mono_font())
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::text_muted()))
                                     .child(truncate(&tool.version, 26)),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(format!(
                                 "{} · {} · {}",
                                 tool.kind.label(),
@@ -2392,7 +3538,7 @@ impl Shell {
                         div()
                             .font_family(mono_font())
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(truncate(&tool.path, 48)),
                     ),
             );
@@ -2429,8 +3575,8 @@ impl Shell {
         if fresh_diags + stale_diags > 0 {
             bridge_card = bridge_card.child(crate::shell::stacked_ratio_bar(
                 &[
-                    (fresh_diags as f32, theme::GREEN),
-                    (stale_diags as f32, theme::AMBER),
+                    (fresh_diags as f32, theme::green()),
+                    (stale_diags as f32, theme::amber()),
                 ],
                 4.0,
             ));
@@ -2465,7 +3611,7 @@ impl Shell {
                 outline_card = outline_card.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_color(rgb(theme::text_dim()))
                         .child("No declarations detected in active buffer."),
                 );
             } else {
@@ -2483,7 +3629,7 @@ impl Shell {
                             .py(px(2.))
                             .rounded_sm()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                            .hover(|s| s.bg(rgb(theme::bg_card())))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.ide_open_at(&p, row_idx + 1, 0, cx);
                             }))
@@ -2493,7 +3639,7 @@ impl Shell {
                                     .flex_none()
                                     .font_family(mono_font())
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(format!("L{}", row_idx + 1)),
                             )
                             .child(
@@ -2504,7 +3650,7 @@ impl Shell {
                                     .whitespace_nowrap()
                                     .font_family(mono_font())
                                     .text_size(px(10.))
-                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .text_color(rgb(theme::text_soft()))
                                     .child(truncate(&label, 38)),
                             ),
                     );
@@ -2514,7 +3660,7 @@ impl Shell {
             outline_card = outline_card.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("Open a file to inspect its symbols."),
             );
         }
@@ -2551,19 +3697,19 @@ impl Shell {
                 210.0,
                 5.0,
                 if used_pct > 85 {
-                    theme::RED
+                    theme::red()
                 } else if used_pct > 60 {
-                    theme::AMBER
+                    theme::amber()
                 } else {
-                    theme::GREEN
+                    theme::green()
                 },
-                0x1e262c,
+                theme::bg_card_hover(),
             ))
             .child(crate::shell::stacked_ratio_bar(
                 &[
-                    (active_chars as f32, theme::BLUE),
-                    (diag_chars as f32, theme::RED),
-                    (pin_chars as f32, theme::PURPLE),
+                    (active_chars as f32, theme::blue()),
+                    (diag_chars as f32, theme::red()),
+                    (pin_chars as f32, theme::purple()),
                 ],
                 4.0,
             ))
@@ -2575,7 +3721,7 @@ impl Shell {
                     .justify_between()
                     .text_size(px(9.))
                     .font_family(mono_font())
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!("buf {active_chars}c"))
                     .child(format!("diag {diag_chars}c"))
                     .child(format!("pins {pin_chars}c")),
@@ -2678,7 +3824,7 @@ impl Shell {
             pins_card = pins_card.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Pin the current line or selection in the editor to attach it to the next agent turn."),
             );
         }
@@ -2698,14 +3844,14 @@ impl Shell {
                             .child(
                                 div()
                                     .text_size(px(10.))
-                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .text_color(rgb(theme::text_soft()))
                                     .child(truncate(&pin.label, 76)),
                             )
                             .child(
                                 div()
                                     .font_family(mono_font())
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .text_color(rgb(theme::text_dim()))
                                     .child(pin.range_label()),
                             ),
                     )
@@ -2717,11 +3863,11 @@ impl Shell {
                             .rounded_sm()
                             .cursor_pointer()
                             .text_size(px(11.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .hover(|style| {
                                 style
-                                    .bg(rgb(theme::RED_SOFT))
-                                    .text_color(rgb(theme::RED))
+                                    .bg(rgb(theme::red_soft()))
+                                    .text_color(rgb(theme::red()))
                             })
                             .child("×")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2746,13 +3892,13 @@ impl Shell {
                     .py(px(3.))
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::PURPLE_SOFT))
+                    .bg(rgb(theme::purple_soft()))
                     .border_1()
-                    .border_color(rgb(theme::PURPLE_BORDER))
+                    .border_color(rgb(theme::purple_border()))
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xc9bdff))
-                    .hover(|style| style.bg(rgb(0x30285e)))
+                    .text_color(rgb(theme::purple_text()))
+                    .hover(|style| style.bg(rgb(theme::purple_hover())))
                     .child("Copy Agent Prompt")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -2769,13 +3915,13 @@ impl Shell {
                     .py(px(3.))
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::BG_CARD))
+                    .bg(rgb(theme::bg_card()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SOFT))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .text_color(rgb(theme::text_soft()))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child("Copy Context")
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -2792,13 +3938,13 @@ impl Shell {
                     .py(px(3.))
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::BG_CARD))
+                    .bg(rgb(theme::bg_card()))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::border()))
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SOFT))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .text_color(rgb(theme::text_soft()))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .child("Save Snapshot")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.capture_ide_handoff();
@@ -2813,13 +3959,13 @@ impl Shell {
                     .py(px(3.))
                     .rounded_sm()
                     .cursor_pointer()
-                    .bg(rgb(theme::GREEN_SOFT))
+                    .bg(rgb(theme::green_soft()))
                     .border_1()
-                    .border_color(rgb(theme::GREEN_BORDER))
+                    .border_color(rgb(theme::green_border()))
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::GREEN))
-                    .hover(|style| style.bg(rgb(0x163e33)))
+                    .text_color(rgb(theme::green()))
+                    .hover(|style| style.bg(rgb(theme::tint_hover(theme::green_soft(), theme::green()))))
                     .child("Open Agent →")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.switch_surface_with_handoff(Surface::AgentCommandCenter, cx);
@@ -2859,6 +4005,11 @@ impl Shell {
 
 impl Shell {
     fn ide_main_column(&self, cx: &mut Context<Self>) -> Div {
+        let editor_area = if self.ide.active_tab.is_some() {
+            self.ide_editor_area(cx)
+        } else {
+            self.ide_editor_empty(cx)
+        };
         div()
             .flex()
             .flex_col()
@@ -2868,6 +4019,7 @@ impl Shell {
             .when_some(self.ide_focus_banner(cx), |el, banner| el.child(banner))
             .child(self.ide_tab_bar(cx))
             .child(self.ide_context_bar(cx))
+            .child(self.ide_breadcrumb_bar(cx))
             .child(
                 div()
                     .flex()
@@ -2875,16 +4027,126 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .when(self.ide.active_tab.is_some(), |el| {
-                        el.child(self.ide_editor(cx))
-                    })
-                    .when(self.ide.active_tab.is_none(), |el| {
-                        el.child(self.ide_editor_empty(cx))
-                    }),
+                    .child(editor_area),
             )
             .when(self.ide.show_terminal, |el| {
                 el.child(self.ide_terminal_panel(cx))
             })
+    }
+
+    /// Primary + optional split pane layout. `active_tab` always mirrors the
+    /// focused pane; `split_primary_tab` remembers the primary pane's tab while
+    /// the split pane owns focus.
+    fn ide_editor_area(&self, cx: &mut Context<Self>) -> Div {
+        let Some(active) = self.ide.active_tab.filter(|i| *i < self.ide.tabs.len()) else {
+            return self.ide_editor_empty(cx);
+        };
+        let focused_split = self.ide.split_focused;
+        let primary = if focused_split {
+            self.ide
+                .split_primary_tab
+                .filter(|i| *i < self.ide.tabs.len())
+                .unwrap_or(active)
+        } else {
+            active
+        };
+        let Some(split_idx) = self.ide.split_tab.filter(|i| *i < self.ide.tabs.len()) else {
+            return self.ide_editor_pane(primary, false, true, cx);
+        };
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.ide_editor_pane(primary, false, !focused_split, cx))
+            .child(
+                div()
+                    .id("ide-split-divider")
+                    .w(px(3.))
+                    .flex_none()
+                    .h_full()
+                    .cursor_pointer()
+                    .bg(rgb(if focused_split {
+                        theme::purple_border()
+                    } else {
+                        theme::border_strong()
+                    }))
+                    .hover(|s| s.bg(rgb(theme::purple())))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.ide.split_focused {
+                            if let Some(p) = this.ide.split_primary_tab {
+                                this.ide_activate_pane(p, false, cx);
+                            }
+                        } else if let Some(s) = this.ide.split_tab {
+                            this.ide_activate_pane(s, true, cx);
+                        }
+                    })),
+            )
+            .child(self.ide_editor_pane(split_idx, true, focused_split, cx))
+    }
+
+    /// Breadcrumb trail showing the file plus the enclosing declaration chain
+    /// for the focused pane's cursor line.
+    fn ide_breadcrumb_bar(&self, cx: &mut Context<Self>) -> Div {
+        let mut bar = div()
+            .h(px(24.))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .bg(rgb(theme::bg_deep()))
+            .border_b_1()
+            .border_color(rgb(theme::border_soft()))
+            .text_size(px(10.));
+        let Some(idx) = self.ide.active_tab else {
+            return bar;
+        };
+        let Some(tab) = self.ide.tabs.get(idx) else {
+            return bar;
+        };
+        let path = tab.path.clone();
+        bar = bar.child(
+            div()
+                .id("ide-breadcrumb-file")
+                .flex_none()
+                .font_family(mono_font())
+                .text_color(rgb(theme::text_muted()))
+                .child(truncate(&path, 56)),
+        );
+        let chain = breadcrumb_symbols(&tab.doc, tab.cursor_row);
+        let skip = chain.len().saturating_sub(4);
+        for (row, label) in chain.into_iter().skip(skip) {
+            let crumb = truncate(label.trim_end_matches('{').trim(), 44);
+            bar = bar
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(theme::text_dim()))
+                        .child("›"),
+                )
+                .child(
+                    div()
+                        .id(format!("ide-breadcrumb-{}", row + 1))
+                        .px(px(4.))
+                        .py(px(1.))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .font_family(mono_font())
+                        .text_color(rgb(theme::text_soft()))
+                        .hover(|s| {
+                            s.bg(rgb(theme::bg_card_hover()))
+                                .text_color(rgb(theme::text()))
+                        })
+                        .child(crumb)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.ide_jump_in_tab(idx, row, 0, cx);
+                        })),
+                );
+        }
+        bar
     }
 
     fn ide_focus_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -2905,11 +4167,11 @@ impl Shell {
                     .px_2()
                     .py(px(1.))
                     .rounded_sm()
-                    .bg(rgb(theme::PURPLE_SOFT))
+                    .bg(rgb(theme::purple_soft()))
                     .border_1()
-                    .border_color(rgb(theme::PURPLE_BORDER))
+                    .border_color(rgb(theme::purple_border()))
                     .text_size(px(9.))
-                    .text_color(rgb(0xc9bdff))
+                    .text_color(rgb(theme::purple_text()))
                     .child(truncate(action, 42)),
             );
         }
@@ -2922,14 +4184,14 @@ impl Shell {
                 .gap_2()
                 .px_3()
                 .py(px(5.))
-                .bg(rgb(0x17142c))
+                .bg(rgb(theme::purple_soft()))
                 .border_b_1()
-                .border_color(rgb(theme::PURPLE_BORDER))
+                .border_color(rgb(theme::purple_border()))
                 .child(
                     div()
                         .text_size(px(10.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::PURPLE))
+                        .text_color(rgb(theme::purple()))
                         .child("AGENT HANDOFF"),
                 )
                 .child(
@@ -2941,7 +4203,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(theme::text_soft()))
                                 .child(reason),
                         )
                         .when(!target.is_empty(), |el| {
@@ -2949,7 +4211,7 @@ impl Shell {
                                 div()
                                     .font_family(mono_font())
                                     .text_size(px(9.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .text_color(rgb(theme::text_muted()))
                                     .child(target.clone()),
                             )
                         }),
@@ -2963,8 +4225,8 @@ impl Shell {
                         .rounded_sm()
                         .cursor_pointer()
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                        .text_color(rgb(theme::text_muted()))
+                        .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                         .child("×")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ide.focus_banner = None;
@@ -2983,22 +4245,37 @@ impl Shell {
             .items_center()
             .gap_1()
             .px_2()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT));
+            .border_color(rgb(theme::border_soft()));
         if self.ide.tabs.is_empty() {
             bar = bar.child(
                 div()
                     .px_2()
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("No open files"),
             );
         }
+        let tab_count = self.ide.tabs.len();
+        let split_open = self.ide.split_tab.is_some();
+        let primary_idx = if self.ide.split_focused {
+            self.ide.split_primary_tab
+        } else {
+            self.ide.active_tab
+        };
         for (idx, tab) in self.ide.tabs.iter().enumerate() {
-            let active = self.ide.active_tab == Some(idx);
+            let focused_tab = self.ide.active_tab == Some(idx);
+            let focused_split = focused_tab && self.ide.split_focused;
+            let primary_visible = split_open && !focused_tab && primary_idx == Some(idx);
+            let in_split = self.ide.split_tab == Some(idx);
             let name = tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
             let dirty = tab.doc.dirty;
+            let focus_color = if focused_split {
+                theme::cyan()
+            } else {
+                theme::purple()
+            };
             let mut main = div()
                 .id(format!("ide-tab-{idx}"))
                 .flex()
@@ -3012,36 +4289,95 @@ impl Shell {
                 .text_size(px(11.))
                 .child(
                     div()
-                        .text_color(rgb(if active {
-                            theme::PURPLE
+                        .text_color(rgb(if focused_tab {
+                            focus_color
+                        } else if primary_visible {
+                            theme::text_muted()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child("▤"),
                 )
                 .child(
                     div()
-                        .font_weight(if active {
+                        .font_weight(if focused_tab {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(rgb(if active {
-                            theme::TEXT
+                        .text_color(rgb(if focused_tab {
+                            theme::text()
+                        } else if primary_visible {
+                            theme::text_soft()
                         } else {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         }))
                         .child(truncate(&name, 22)),
                 );
             if dirty {
-                main = main.child(div().text_size(px(9.)).text_color(rgb(theme::AMBER)).child("●"));
+                main = main.child(div().text_size(px(9.)).text_color(rgb(theme::amber())).child("●"));
+            }
+            if in_split && split_open {
+                main = main.child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(if focused_split {
+                            theme::cyan()
+                        } else {
+                            theme::text_dim()
+                        }))
+                        .child("◫"),
+                );
+            }
+            if focused_tab && tab_count > 1 {
+                let left_color = if idx > 0 { theme::text_dim() } else { theme::border_strong() };
+                let right_color = if idx + 1 < tab_count {
+                    theme::text_dim()
+                } else {
+                    theme::border_strong()
+                };
+                main = main
+                    .child(
+                        div()
+                            .id(format!("ide-tab-left-{idx}"))
+                            .px(px(3.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(rgb(left_color))
+                            .hover(|s| s.bg(rgb(theme::bg_card_hover())))
+                            .child("‹")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if idx > 0 {
+                                    this.ide_move_tab(idx, idx - 1, cx);
+                                    this.ide.status_flash =
+                                        Some(format!("Moved tab to position {idx}"));
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(format!("ide-tab-right-{idx}"))
+                            .px(px(3.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(10.))
+                            .text_color(rgb(right_color))
+                            .hover(|s| s.bg(rgb(theme::bg_card_hover())))
+                            .child("›")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if idx + 1 < this.ide.tabs.len() {
+                                    this.ide_move_tab(idx, idx + 1, cx);
+                                    this.ide.status_flash =
+                                        Some(format!("Moved tab to position {}", idx + 2));
+                                    cx.notify();
+                                }
+                            })),
+                    );
             }
             main = main.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.ide.active_tab = Some(idx);
-                this.ide.focus = IdeFocus::Editor;
-                this.ide.completions.visible = false;
-                this.ide_sync_model_document();
-                cx.notify();
+                this.ide_select_tab(idx, cx);
             }));
             let close = div()
                 .id(format!("ide-tab-close-{idx}"))
@@ -3049,8 +4385,8 @@ impl Shell {
                 .rounded_sm()
                 .cursor_pointer()
                 .text_size(px(11.))
-                .text_color(rgb(theme::TEXT_DIM))
-                .hover(|style| style.bg(rgb(theme::RED_SOFT)).text_color(rgb(theme::RED)))
+                .text_color(rgb(theme::text_dim()))
+                .hover(|style| style.bg(rgb(theme::red_soft())).text_color(rgb(theme::red())))
                 .child("×")
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.ide_close_tab(idx, cx);
@@ -3061,14 +4397,58 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .rounded_md()
-                    .when(active, |el| {
-                        el.bg(rgb(theme::BG_DEEP))
+                    .when(focused_tab, |el| {
+                        el.bg(rgb(theme::bg_deep()))
                             .border_1()
-                            .border_color(rgb(theme::BORDER_STRONG))
+                            .border_color(rgb(if focused_split {
+                                theme::cyan()
+                            } else {
+                                theme::purple_border()
+                            }))
+                    })
+                    .when(!focused_tab && primary_visible, |el| {
+                        el.bg(rgb(theme::bg_deep()))
+                            .border_1()
+                            .border_color(rgb(theme::border_strong()))
                     })
                     .child(main)
                     .child(close),
             );
+        }
+        if !self.ide.tabs.is_empty() {
+            bar = bar
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("ide-tab-split")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(rgb(if split_open {
+                            theme::purple_soft()
+                        } else {
+                            theme::bg_card()
+                        }))
+                        .border_1()
+                        .border_color(rgb(if split_open {
+                            theme::purple_border()
+                        } else {
+                            theme::border()
+                        }))
+                        .text_color(rgb(if split_open {
+                            theme::purple_text()
+                        } else {
+                            theme::text_muted()
+                        }))
+                        .hover(|s| s.bg(rgb(theme::bg_card_hover())))
+                        .child(if split_open { "◫ Unsplit" } else { "◫ Split" })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.ide_toggle_split(cx);
+                        })),
+                );
         }
         bar
     }
@@ -3081,12 +4461,12 @@ impl Shell {
                 .py(px(2.))
                 .rounded_sm()
                 .cursor_pointer()
-                .bg(rgb(theme::BG_CARD))
+                .bg(rgb(theme::bg_card()))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_SOFT))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .text_color(rgb(theme::text_soft()))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(label.to_string())
         };
         let active = self.ide.active_tab.and_then(|i| self.ide.tabs.get(i));
@@ -3106,7 +4486,7 @@ impl Shell {
                 .child(
                     div()
                         .font_family(mono_font())
-                        .text_color(rgb(theme::TEXT_SOFT))
+                        .text_color(rgb(theme::text_soft()))
                         .child(truncate(&tab.path, 44)),
                 )
                 .child(
@@ -3114,15 +4494,15 @@ impl Shell {
                         .px_2()
                         .py(px(1.))
                         .rounded_sm()
-                        .bg(rgb(theme::PURPLE_SOFT))
+                        .bg(rgb(theme::purple_soft()))
                         .border_1()
-                        .border_color(rgb(theme::PURPLE_BORDER))
-                        .text_color(rgb(0xc9bdff))
+                        .border_color(rgb(theme::purple_border()))
+                        .text_color(rgb(theme::purple_text()))
                         .child(tab.language_id.clone()),
                 )
                 .child(
                     div()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(format!(
                             "Ln {}, Col {}",
                             tab.cursor_row + 1,
@@ -3134,41 +4514,53 @@ impl Shell {
                     div()
                         .px_1()
                         .rounded_sm()
-                        .bg(rgb(theme::BG_CARD))
+                        .bg(rgb(theme::bg_card()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .text_color(rgb(theme::CYAN))
+                        .border_color(rgb(theme::border()))
+                        .text_color(rgb(theme::cyan()))
                         .child(fw.clone()),
                 );
             }
             if let Some(((sr, sc), (er, ec))) = tab.selection() {
                 left = left.child(
                     div()
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(format!("Sel {}:{}–{}:{}", sr + 1, sc, er + 1, ec)),
+                );
+            }
+            if !tab.extra_cursors.is_empty() {
+                left = left.child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(rgb(theme::purple_soft()))
+                        .border_1()
+                        .border_color(rgb(theme::purple_border()))
+                        .text_color(rgb(theme::purple_text()))
+                        .child(format!("{} cursors", tab.extra_cursors.len() + 1)),
                 );
             }
             left = left
                 .child(
                     div()
                         .text_color(rgb(if errors > 0 {
-                            theme::RED
+                            theme::red()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(format!("✖ {errors}")),
                 )
                 .child(
                     div()
                         .text_color(rgb(if warnings > 0 {
-                            theme::AMBER
+                            theme::amber()
                         } else {
-                            theme::TEXT_DIM
+                            theme::text_dim()
                         }))
                         .child(format!("▲ {warnings}")),
                 );
             if tab.doc.dirty {
-                left = left.child(div().text_color(rgb(theme::AMBER)).child("unsaved"));
+                left = left.child(div().text_color(rgb(theme::amber())).child("unsaved"));
             }
             if let Some((b_path, b_line, b_text)) = &self.ide.blame_info {
                 if b_path == &tab.path && *b_line == (tab.cursor_row + 1) as u32 {
@@ -3176,12 +4568,12 @@ impl Shell {
                         div()
                             .px_1()
                             .rounded_sm()
-                            .bg(rgb(theme::BG_CARD))
+                            .bg(rgb(theme::bg_card()))
                             .border_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_color(rgb(theme::border()))
                             .font_family(mono_font())
                             .text_size(px(9.))
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(truncate(b_text, 48)),
                     );
                 }
@@ -3189,7 +4581,7 @@ impl Shell {
         } else {
             left = left.child(
                 div()
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child("No active editor"),
             );
         }
@@ -3199,6 +4591,11 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap_1()
+            .child(btn("ide-ctx-find", "Find").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.ide_find_open(false, cx);
+                },
+            )))
             .child(btn("ide-ctx-blame", "Blame").on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.ide_blame_active_line(cx);
@@ -3223,9 +4620,9 @@ impl Shell {
             )))
             .child(
                 btn("ide-ctx-agent", "Agent →")
-                    .bg(rgb(theme::GREEN_SOFT))
-                    .border_color(rgb(theme::GREEN_BORDER))
-                    .text_color(rgb(theme::GREEN))
+                    .bg(rgb(theme::green_soft()))
+                    .border_color(rgb(theme::green_border()))
+                    .text_color(rgb(theme::green()))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.switch_surface_with_handoff(Surface::AgentCommandCenter, cx);
                     })),
@@ -3239,9 +4636,9 @@ impl Shell {
             .justify_between()
             .gap_2()
             .px_3()
-            .bg(rgb(theme::BG_SLATE))
+            .bg(rgb(theme::bg_slate()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .text_size(px(10.))
             .child(left)
             .child(right)
@@ -3256,20 +4653,20 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap_3()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .p_6()
-            .child(div().text_size(px(24.)).text_color(rgb(theme::PURPLE)).child("▤"))
+            .child(div().text_size(px(24.)).text_color(rgb(theme::purple())).child("▤"))
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child("Open a file to start editing"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("Pick a file from the Explorer, a search result, a problem, or a changed file below."),
             );
         let changed: Vec<String> = self
@@ -3287,14 +4684,14 @@ impl Shell {
                 .w(px(440.))
                 .p_2()
                 .rounded_md()
-                .bg(rgb(theme::BG_PANEL))
+                .bg(rgb(theme::bg_panel()))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .child(
                     div()
                         .text_size(px(10.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child("CHANGED IN THIS SESSION"),
                 );
             for file in &self.model.review_files {
@@ -3316,12 +4713,12 @@ impl Shell {
                         .py(px(4.))
                         .rounded_sm()
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                        .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                         .child(
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(11.))
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(theme::text_soft()))
                                 .child(truncate(&path, 46)),
                         )
                         .child(
@@ -3333,12 +4730,12 @@ impl Shell {
                                 .text_size(px(10.))
                                 .child(
                                     div()
-                                        .text_color(rgb(theme::GREEN))
+                                        .text_color(rgb(theme::green()))
                                         .child(format!("+{additions}")),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(theme::RED))
+                                        .text_color(rgb(theme::red()))
                                         .child(format!("-{deletions}")),
                                 ),
                         )
@@ -3352,30 +4749,68 @@ impl Shell {
         col
     }
 
-    fn ide_editor(&self, cx: &mut Context<Self>) -> Div {
-        let Some(idx) = self.ide.active_tab else {
-            return div();
-        };
+    /// Render one editor pane. `idx` is the tab shown, `is_split` selects the
+    /// secondary pane's scroll handle and element-id prefix, and `focused`
+    /// gates the block cursor and popups. Both panes share the tab model.
+    fn ide_editor_pane(
+        &self,
+        idx: usize,
+        is_split: bool,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(tab) = self.ide.tabs.get(idx) else {
             return div();
+        };
+        let idp = if is_split { "ide-split" } else { "ide" };
+        let scroll_handle = if is_split {
+            &self.ide.split_scroll
+        } else {
+            &self.ide.editor_scroll
         };
         let total_rows = tab.doc.line_count();
         let rows = total_rows.max(1);
         let render_rows = rows.min(MAX_RENDER_LINES);
         let cursor_row = tab.cursor_row;
-        let cursor_col = tab.cursor_col;
-        let show_cursor = self.ide.focus == IdeFocus::Editor;
-        let selection = tab.selection();
+        let show_cursor = focused && self.ide.focus == IdeFocus::Editor;
+        let mut all_selections: Vec<((usize, usize), (usize, usize))> = Vec::new();
+        if let Some(sel) = tab.selection() {
+            all_selections.push(sel);
+        }
+        let mut cursor_sites: Vec<(usize, usize)> = vec![(tab.cursor_row, tab.cursor_col)];
+        for extra in &tab.extra_cursors {
+            if let Some(sel) = extra.selection() {
+                all_selections.push(sel);
+            }
+            cursor_sites.push((extra.row, extra.col));
+        }
+        let find_visible = focused
+            && self.ide.find.visible
+            && self.ide.find.path.as_deref() == Some(tab.path.as_str());
+        let find_matches: &[TextMatch] = if find_visible {
+            &self.ide.find.matches
+        } else {
+            &[]
+        };
+        let find_active: Option<(usize, usize)> = if find_visible {
+            self.ide
+                .find
+                .matches
+                .get(self.ide.find.active)
+                .map(|m| (m.start_row, m.start_col))
+        } else {
+            None
+        };
         let mut scroll = div()
-            .id("ide-editor-scroll")
+            .id(format!("{idp}-editor-scroll"))
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .track_scroll(&self.ide.editor_scroll)
-            .bg(rgb(theme::BG_CODE))
+            .track_scroll(scroll_handle)
+            .bg(rgb(theme::bg_code()))
             .font_family(mono_font())
             .text_size(px(12.))
             .line_height(px(LINE_H))
@@ -3391,30 +4826,64 @@ impl Shell {
             } else {
                 tab.doc.line(row)
             };
+            let line_len = line_text.chars().count();
             let spans: &[Span] = tab.highlight.get(row).map(Vec::as_slice).unwrap_or(&[]);
-            let sel_range = selection.and_then(|((sr, sc), (er, ec))| {
-                if row < sr || row > er {
-                    return None;
+            let mut sel_ranges: Vec<(usize, usize)> = Vec::new();
+            for ((sr, sc), (er, ec)) in &all_selections {
+                if row < *sr || row > *er {
+                    continue;
                 }
-                let line_len = line_text.chars().count();
-                let start = if row == sr { sc.min(line_len) } else { 0 };
-                let end = if row == er { ec.min(line_len) } else { line_len };
+                let start = if row == *sr { (*sc).min(line_len) } else { 0 };
+                let end = if row == *er { (*ec).min(line_len) } else { line_len };
                 if end > start {
-                    Some((start, end))
-                } else {
-                    None
+                    sel_ranges.push((start, end));
                 }
-            });
-            let cursor_here = if show_cursor && row == cursor_row {
-                Some(cursor_col)
-            } else {
-                None
-            };
-            let segments = build_editor_segments(line_text, spans, sel_range, cursor_here);
+            }
+            let mut cursors_here: Vec<usize> = Vec::new();
+            if show_cursor {
+                for (cr, cc) in &cursor_sites {
+                    if *cr == row {
+                        cursors_here.push((*cc).min(line_len));
+                    }
+                }
+                cursors_here.sort_unstable();
+                cursors_here.dedup();
+            }
+            let mut find_row_ranges: Vec<(usize, usize)> = Vec::new();
+            let mut active_find_range: Option<(usize, usize)> = None;
+            for m in find_matches {
+                if row < m.start_row || row > m.end_row {
+                    continue;
+                }
+                let start = if row == m.start_row {
+                    m.start_col.min(line_len)
+                } else {
+                    0
+                };
+                let end = if row == m.end_row {
+                    m.end_col.min(line_len)
+                } else {
+                    line_len
+                };
+                if end > start {
+                    find_row_ranges.push((start, end));
+                    if find_active == Some((m.start_row, m.start_col)) {
+                        active_find_range = Some((start, end));
+                    }
+                }
+            }
+            let segments = build_editor_segments(
+                line_text,
+                spans,
+                &sel_ranges,
+                &cursors_here,
+                &find_row_ranges,
+                active_find_range,
+            );
             let severity = tab.worst_severity_on(row);
             let marker = severity.map(|s| s.glyph()).unwrap_or("");
-            let marker_color = severity.map(severity_color).unwrap_or(theme::TEXT_DIM);
-            let active_line = row == cursor_row && self.ide.focus == IdeFocus::Editor;
+            let marker_color = severity.map(severity_color).unwrap_or(theme::text_dim());
+            let active_line = row == cursor_row && show_cursor;
             let bp_here = self
                 .ide
                 .breakpoints
@@ -3423,12 +4892,12 @@ impl Shell {
             let bp_path = tab.path.clone();
             let bp_line = (row + 1) as u32;
             let gutter_bar = tab.diff_gutter.get(&row).map(|kind| match kind {
-                crate::shell::ide::DiffGutterKind::Added => theme::GREEN,
-                crate::shell::ide::DiffGutterKind::Modified => theme::AMBER,
-                crate::shell::ide::DiffGutterKind::Deleted => theme::RED,
+                crate::shell::ide::DiffGutterKind::Added => theme::green(),
+                crate::shell::ide::DiffGutterKind::Modified => theme::amber(),
+                crate::shell::ide::DiffGutterKind::Deleted => theme::red(),
             });
             let gutter = div()
-                .id(format!("ide-gutter-{row}"))
+                .id(format!("{idp}-gutter-{row}"))
                 .w(px(58.))
                 .flex_none()
                 .flex()
@@ -3445,7 +4914,7 @@ impl Shell {
                     div()
                         .w(px(10.))
                         .text_size(px(10.))
-                        .text_color(rgb(if bp_here { theme::RED } else { marker_color }))
+                        .text_color(rgb(if bp_here { theme::red() } else { marker_color }))
                         .child(if bp_here { "●" } else { marker }),
                 )
                 .child(
@@ -3454,9 +4923,9 @@ impl Shell {
                         .text_right()
                         .text_size(px(11.))
                         .text_color(rgb(if active_line {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         } else {
-                            0x46535f
+                            theme::text_dim()
                         }))
                         .child((row + 1).to_string()),
                 )
@@ -3479,34 +4948,40 @@ impl Shell {
             if segments.is_empty() {
                 code = code.child(" ");
             } else {
-                for (text, kind, selected, is_cursor) in segments {
-                    let fg = if is_cursor {
-                        0x0b0f12
+                for seg in segments {
+                    let fg = if seg.cursor {
+                        theme::bg_deep()
                     } else {
-                        highlight_color(kind)
+                        highlight_color(seg.kind)
                     };
                     let mut span_el = div()
                         .whitespace_nowrap()
                         .text_color(rgb(fg))
-                        .child(text);
-                    if is_cursor {
-                        span_el = span_el.bg(rgb(theme::PURPLE));
-                    } else if selected {
-                        span_el = span_el.bg(rgb(0x2d3561));
+                        .child(seg.text);
+                    if seg.cursor {
+                        span_el = span_el.bg(rgb(theme::purple()));
+                    } else if seg.selected {
+                        span_el = span_el.bg(rgb(theme::focus_ring_soft()));
+                    } else if seg.find {
+                        span_el = span_el.bg(rgb(if seg.find_active {
+                            theme::amber_border()
+                        } else {
+                            theme::amber_soft()
+                        }));
                     }
                     code = code.child(span_el);
                 }
             }
             let swatches = extract_hex_colors(line_text);
             let row_el = div()
-                .id(format!("ide-line-{row}"))
+                .id(format!("{idp}-line-{row}"))
                 .flex()
                 .flex_row()
                 .items_start()
                 .h(px(LINE_H))
                 .flex_none()
                 .w_full()
-                .when(active_line, |el| el.bg(rgb(0x121821)))
+                .when(active_line, |el| el.bg(rgb(theme::bg_panel_alt())))
                 .child(gutter)
                 .child(code)
                 .when(!swatches.is_empty(), |el| {
@@ -3526,30 +5001,32 @@ impl Shell {
                                 .rounded(px(2.))
                                 .bg(rgb(color))
                                 .border_1()
-                                .border_color(rgb(0x475569)),
+                                .border_color(rgb(theme::border_strong())),
                         );
                     }
                     el.child(sw)
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(active) = this.ide.active_tab {
-                        this.ide.focus = IdeFocus::Editor;
-                        this.ide.completions.visible = false;
-                        let prev_col = this
-                            .ide
-                            .tabs
-                            .get(active)
-                            .map(|t| t.cursor_col)
-                            .unwrap_or(0);
-                        if let Some(tab) = this.ide.tabs.get_mut(active) {
-                            tab.cursor_row = row;
-                            let len = tab.doc.line(row).chars().count();
-                            tab.cursor_col = prev_col.min(len);
-                            tab.anchor = None;
-                        }
-                        this.ide.editor_scroll.scroll_to_item(row);
-                        cx.notify();
+                    if this.ide.active_tab != Some(idx) || this.ide.split_focused != is_split {
+                        this.ide_activate_pane(idx, is_split, cx);
                     }
+                    this.ide.focus = IdeFocus::Editor;
+                    this.ide.completions.visible = false;
+                    let prev_col = this.ide.tabs.get(idx).map(|t| t.cursor_col).unwrap_or(0);
+                    if let Some(tab) = this.ide.tabs.get_mut(idx) {
+                        let clamped = row.min(tab.doc.line_count().saturating_sub(1));
+                        tab.cursor_row = clamped;
+                        let len = tab.doc.line(clamped).chars().count();
+                        tab.cursor_col = prev_col.min(len);
+                        tab.anchor = None;
+                        tab.extra_cursors.clear();
+                    }
+                    if is_split {
+                        this.ide.split_scroll.scroll_to_item(row);
+                    } else {
+                        this.ide.editor_scroll.scroll_to_item(row);
+                    }
+                    cx.notify();
                 }));
             scroll = scroll.child(row_el);
         }
@@ -3559,7 +5036,7 @@ impl Shell {
                     .px_3()
                     .py_2()
                     .text_size(px(11.))
-                    .text_color(rgb(theme::AMBER))
+                    .text_color(rgb(theme::amber()))
                     .child(format!(
                         "Rendering the first {MAX_RENDER_LINES} of {total_rows} lines for performance. Use search or split the file to edit the remainder."
                     )),
@@ -3597,9 +5074,9 @@ impl Shell {
                 .justify_between()
                 .py_1()
                 .px(px(2.))
-                .bg(rgb(theme::BG_DEEP))
+                .bg(rgb(theme::bg_deep()))
                 .border_l_1()
-                .border_color(rgb(theme::BORDER));
+                .border_color(rgb(theme::border()));
             for bucket in 0..minimap_buckets {
                 let start_row = (bucket * total_rows.max(1)) / minimap_buckets;
                 let end_row = (((bucket + 1) * total_rows.max(1)) / minimap_buckets)
@@ -3641,17 +5118,17 @@ impl Shell {
                     }
                 }
                 let bar_color = if has_bp || has_err {
-                    theme::RED
+                    theme::red()
                 } else if has_cursor {
-                    theme::PURPLE
+                    theme::purple()
                 } else if has_warn || has_mod {
-                    theme::AMBER
+                    theme::amber()
                 } else if has_add {
-                    theme::GREEN
+                    theme::green()
                 } else if max_len > 0 {
-                    0x2b3642
+                    theme::border_strong()
                 } else {
-                    theme::BG_DEEP
+                    theme::bg_deep()
                 };
                 let bar_w = if has_cursor || has_bp || has_err {
                     22.0
@@ -3660,7 +5137,7 @@ impl Shell {
                 };
                 minimap = minimap.child(
                     div()
-                        .id(format!("ide-minimap-{bucket}"))
+                        .id(format!("{idp}-minimap-{bucket}"))
                         .w_full()
                         .flex_1()
                         .min_h(px(2.))
@@ -3668,19 +5145,25 @@ impl Shell {
                         .flex_row()
                         .items_center()
                         .cursor_pointer()
-                        .when(has_cursor, |el| el.bg(rgb(theme::PURPLE_SOFT)))
+                        .when(has_cursor, |el| el.bg(rgb(theme::purple_soft())))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(active) = this.ide.active_tab {
-                                this.ide.focus = IdeFocus::Editor;
-                                if let Some(tab) = this.ide.tabs.get_mut(active) {
-                                    let clamped = start_row.min(tab.doc.line_count().saturating_sub(1));
-                                    tab.cursor_row = clamped;
-                                    tab.cursor_col = 0;
-                                    tab.anchor = None;
-                                }
-                                this.ide.editor_scroll.scroll_to_item(start_row);
-                                cx.notify();
+                            if this.ide.active_tab != Some(idx) || this.ide.split_focused != is_split {
+                                this.ide_activate_pane(idx, is_split, cx);
                             }
+                            this.ide.focus = IdeFocus::Editor;
+                            if let Some(tab) = this.ide.tabs.get_mut(idx) {
+                                let clamped = start_row.min(tab.doc.line_count().saturating_sub(1));
+                                tab.cursor_row = clamped;
+                                tab.cursor_col = 0;
+                                tab.anchor = None;
+                                tab.extra_cursors.clear();
+                            }
+                            if is_split {
+                                this.ide.split_scroll.scroll_to_item(start_row);
+                            } else {
+                                this.ide.editor_scroll.scroll_to_item(start_row);
+                            }
+                            cx.notify();
                         }))
                         .child(
                             div()
@@ -3706,11 +5189,10 @@ impl Shell {
         let sticky_scope = if preview_on {
             None
         } else {
-            let top_visible = self.ide.editor_scroll.top_item();
+            let top_visible = scroll_handle.top_item();
             find_enclosing_declaration(&tab.doc, cursor_row)
                 .filter(|(decl_row, _)| *decl_row < top_visible)
         };
-        let active_path_for_sticky = tab.path.clone();
         let mut container = div()
             .relative()
             .flex()
@@ -3718,7 +5200,11 @@ impl Shell {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
+            // Invisible border keeps the focused-pane focus ring from shifting
+            // layout; `with_focus_ring` recolours it when this pane owns focus.
+            .border_1()
+            .border_color(rgb(theme::bg_code()))
             .when(has_preview, |el| {
                 el.child(
                     div()
@@ -3729,14 +5215,14 @@ impl Shell {
                         .items_center()
                         .justify_between()
                         .px_3()
-                        .bg(rgb(0x10161e))
+                        .bg(rgb(theme::bg_panel_alt()))
                         .border_b_1()
-                        .border_color(rgb(theme::BORDER_SOFT))
+                        .border_color(rgb(theme::border_soft()))
                         .child(
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(if is_markdown {
                                     "Markdown live preview"
                                 } else if is_tsv {
@@ -3747,27 +5233,27 @@ impl Shell {
                         )
                         .child(
                             div()
-                                .id("ide-preview-toggle")
+                                .id(format!("{idp}-preview-toggle"))
                                 .px_2()
                                 .py(px(2.))
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .bg(rgb(if preview_on {
-                                    theme::PURPLE_SOFT
+                                    theme::purple_soft()
                                 } else {
-                                    theme::BG_CARD
+                                    theme::bg_card()
                                 }))
                                 .border_1()
                                 .border_color(rgb(if preview_on {
-                                    theme::PURPLE_BORDER
+                                    theme::purple_border()
                                 } else {
-                                    theme::BORDER
+                                    theme::border()
                                 }))
                                 .text_size(px(10.))
                                 .text_color(rgb(if preview_on {
-                                    theme::PURPLE
+                                    theme::purple()
                                 } else {
-                                    theme::TEXT_SOFT
+                                    theme::text_soft()
                                 }))
                                 .child(preview_label)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3778,10 +5264,9 @@ impl Shell {
                 )
             })
             .when_some(sticky_scope, |el, (decl_row, decl_text)| {
-                let p = active_path_for_sticky.clone();
                 el.child(
                     div()
-                        .id("ide-sticky-header")
+                        .id(format!("{idp}-sticky-header"))
                         .h(px(22.))
                         .flex_none()
                         .flex()
@@ -3790,18 +5275,18 @@ impl Shell {
                         .gap_2()
                         .px_3()
                         .cursor_pointer()
-                        .bg(rgb(0x10161e))
+                        .bg(rgb(theme::bg_panel_alt()))
                         .border_b_1()
-                        .border_color(rgb(theme::BORDER_SOFT))
-                        .hover(|s| s.bg(rgb(theme::BG_CARD)))
+                        .border_color(rgb(theme::border_soft()))
+                        .hover(|s| s.bg(rgb(theme::bg_card())))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.ide_open_at(&p, decl_row + 1, 0, cx);
+                            this.ide_jump_in_tab(idx, decl_row, 0, cx);
                         }))
                         .child(
                             div()
                                 .font_family(mono_font())
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::PURPLE))
+                                .text_color(rgb(theme::purple()))
                                 .child(format!("L{}", decl_row + 1)),
                         )
                         .child(
@@ -3812,15 +5297,15 @@ impl Shell {
                                 .whitespace_nowrap()
                                 .font_family(mono_font())
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_MUTED))
+                                .text_color(rgb(theme::text_muted()))
                                 .child(truncate(&decl_text, 96)),
                         ),
                 )
             })
             .child(body_el);
         let comp = &self.ide.completions;
-        if comp.visible && !comp.items.is_empty() && self.ide.focus == IdeFocus::Editor {
-            let top_visible = self.ide.editor_scroll.top_item();
+        if focused && comp.visible && !comp.items.is_empty() && self.ide.focus == IdeFocus::Editor {
+            let top_visible = scroll_handle.top_item();
             let popup_top =
                 ((comp.row.saturating_sub(top_visible)) as f32 * LINE_H + 24.0).clamp(0.0, 520.0);
             let popup_left = (60.0 + comp.col as f32 * 7.4).clamp(60.0, 560.0);
@@ -3831,9 +5316,9 @@ impl Shell {
                 .w(px(370.))
                 .flex()
                 .flex_col()
-                .bg(rgb(theme::BG_CARD))
+                .bg(rgb(theme::bg_card()))
                 .border_1()
-                .border_color(rgb(theme::PURPLE_BORDER))
+                .border_color(rgb(theme::purple_border()))
                 .rounded_md()
                 .overflow_hidden();
             for (ci, item) in comp.items.iter().take(12).enumerate() {
@@ -3851,23 +5336,23 @@ impl Shell {
                         .px_2()
                         .py(px(3.))
                         .cursor_pointer()
-                        .when(selected, |el| el.bg(rgb(theme::PURPLE_SOFT)))
-                        .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                        .when(selected, |el| el.bg(rgb(theme::purple_soft())))
+                        .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                         .text_size(px(11.))
                         .child(
                             div()
                                 .text_size(px(9.))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(theme::PURPLE))
+                                .text_color(rgb(theme::purple()))
                                 .child(kind_glyph),
                         )
                         .child(
                             div()
                                 .font_family(mono_font())
                                 .text_color(rgb(if selected {
-                                    theme::TEXT
+                                    theme::text()
                                 } else {
-                                    theme::TEXT_SOFT
+                                    theme::text_soft()
                                 }))
                                 .child(label),
                         )
@@ -3876,7 +5361,7 @@ impl Shell {
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme::TEXT_DIM))
+                                .text_color(rgb(theme::text_dim()))
                                 .child(detail),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3895,17 +5380,21 @@ impl Shell {
                         .px_2()
                         .py_1()
                         .border_t_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::BG_PANEL))
+                        .border_color(rgb(theme::border()))
+                        .bg(rgb(theme::bg_panel()))
                         .text_size(px(10.))
-                        .text_color(rgb(theme::TEXT_MUTED))
+                        .text_color(rgb(theme::text_muted()))
                         .child(truncate(&footer.replace('\n', " "), 84)),
                 );
             }
             container = container.child(popup);
         }
         let actions = &self.ide.code_actions;
-        if self.ide.code_actions_visible && !actions.is_empty() && self.ide.focus == IdeFocus::Editor {
+        if focused
+            && self.ide.code_actions_visible
+            && !actions.is_empty()
+            && self.ide.focus == IdeFocus::Editor
+        {
             let mut popup = div()
                 .absolute()
                 .left(px(120.))
@@ -3914,9 +5403,9 @@ impl Shell {
                 .max_h(px(340.))
                 .flex()
                 .flex_col()
-                .bg(rgb(theme::BG_CARD))
+                .bg(rgb(theme::bg_card()))
                 .border_1()
-                .border_color(rgb(theme::PURPLE_BORDER))
+                .border_color(rgb(theme::purple_border()))
                 .rounded_md()
                 .overflow_hidden();
             popup = popup.child(
@@ -3925,7 +5414,7 @@ impl Shell {
                     .py_1()
                     .text_size(px(9.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(format!("CODE ACTIONS ({})", actions.len())),
             );
             for (ci, action) in actions.iter().take(14).enumerate() {
@@ -3942,8 +5431,8 @@ impl Shell {
                     .px_2()
                     .py(px(4.))
                     .cursor_pointer()
-                    .when(selected, |el| el.bg(rgb(theme::PURPLE_SOFT)))
-                    .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                    .when(selected, |el| el.bg(rgb(theme::purple_soft())))
+                    .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.ide_accept_code_action_at(ci, cx);
                     }))
@@ -3952,9 +5441,9 @@ impl Shell {
                             .text_size(px(11.))
                             .font_family(mono_font())
                             .text_color(rgb(if selected {
-                                theme::TEXT
+                                theme::text()
                             } else {
-                                theme::TEXT_SOFT
+                                theme::text_soft()
                             }))
                             .child(label),
                     );
@@ -3965,7 +5454,7 @@ impl Shell {
                             .min_w_0()
                             .text_size(px(9.))
                             .font_family(mono_font())
-                            .text_color(rgb(theme::TEXT_DIM))
+                            .text_color(rgb(theme::text_dim()))
                             .child(truncate(&kind, 28)),
                     );
                 }
@@ -3976,11 +5465,273 @@ impl Shell {
                     .px_2()
                     .py_1()
                     .border_t_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::BG_PANEL))
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg_panel()))
                     .text_size(px(9.))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child("↑↓ select · Enter apply · Esc dismiss"),
+            );
+            container = container.child(popup);
+        }
+        if focused && self.ide.signature.visible && self.ide.focus == IdeFocus::Editor {
+            if let Some(help) = &self.ide.signature.help {
+                if let Some(sig) = help
+                    .signatures
+                    .get(help.active_signature)
+                    .or_else(|| help.signatures.first())
+                {
+                    let top_visible = scroll_handle.top_item();
+                    let popup_top = ((tab.cursor_row.saturating_sub(top_visible)) as f32 * LINE_H
+                        + 24.0)
+                        .clamp(0.0, 520.0);
+                    let popup_left = (60.0 + tab.cursor_col as f32 * 7.4).clamp(60.0, 480.0);
+                    let mut popup = div()
+                        .absolute()
+                        .left(px(popup_left))
+                        .top(px(popup_top))
+                        .w(px(430.))
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(theme::bg_card()))
+                        .border_1()
+                        .border_color(rgb(theme::cyan()))
+                        .rounded_md()
+                        .overflow_hidden();
+                    popup = popup.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .font_family(mono_font())
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::text()))
+                            .child(truncate(&sig.label, 76)),
+                    );
+                    if let Some(param) = sig.parameters.get(help.active_parameter) {
+                        popup = popup.child(
+                            div()
+                                .px_2()
+                                .pb(px(4.))
+                                .text_size(px(10.))
+                                .font_family(mono_font())
+                                .text_color(rgb(theme::cyan()))
+                                .child(format!("▸ {}", truncate(param, 76))),
+                        );
+                    }
+                    if let Some(doc) = sig
+                        .documentation
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty())
+                    {
+                        popup = popup.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .border_t_1()
+                                .border_color(rgb(theme::border()))
+                                .bg(rgb(theme::bg_panel()))
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::text_muted()))
+                                .child(truncate(&doc.replace('\n', " "), 92)),
+                        );
+                    }
+                    container = container.child(popup);
+                }
+            }
+        }
+        let qp = &self.ide.quick_pick;
+        if focused && qp.visible && !qp.items.is_empty() {
+            let window_start = qp.selected.saturating_sub(6);
+            let visible_rows = 13usize;
+            let mut popup = div()
+                .absolute()
+                .left(px(120.))
+                .top(px(72.))
+                .w(px(540.))
+                .max_h(px(430.))
+                .flex()
+                .flex_col()
+                .bg(rgb(theme::bg_card()))
+                .border_1()
+                .border_color(rgb(theme::purple_border()))
+                .rounded_md()
+                .overflow_hidden();
+            popup = popup.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::border()))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::text_dim()))
+                            .child(qp.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(mono_font())
+                            .text_size(px(11.))
+                            .text_color(rgb(if qp.query.is_empty() {
+                                theme::text_dim()
+                            } else {
+                                theme::text()
+                            }))
+                            .child(if qp.query.is_empty() {
+                                "type to filter…".to_string()
+                            } else {
+                                format!("{}▏", qp.query)
+                            }),
+                    ),
+            );
+            let total = qp.filtered.len();
+            if total == 0 {
+                popup = popup.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::text_muted()))
+                        .child("No matching results"),
+                );
+            } else {
+                for (row_idx, item_idx) in qp
+                    .filtered
+                    .iter()
+                    .enumerate()
+                    .skip(window_start)
+                    .take(visible_rows)
+                {
+                    let Some(item) = qp.items.get(*item_idx) else {
+                        continue;
+                    };
+                    let selected = row_idx == qp.selected;
+                    let mut row = div()
+                        .id(format!("ide-quick-pick-{row_idx}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .cursor_pointer()
+                        .when(selected, |el| el.bg(rgb(theme::purple_soft())))
+                        .hover(|style| style.bg(rgb(theme::bg_card_hover())))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.ide.quick_pick.selected = row_idx;
+                            this.ide_accept_quick_pick(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(260.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .text_color(rgb(if selected {
+                                    theme::text()
+                                } else {
+                                    theme::text_soft()
+                                }))
+                                .child(truncate(&item.label, 42)),
+                        );
+                    if !item.detail.is_empty() {
+                        row = row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(10.))
+                                .font_family(mono_font())
+                                .text_color(rgb(theme::text_dim()))
+                                .child(truncate(&item.detail, 76)),
+                        );
+                    }
+                    popup = popup.child(row);
+                }
+            }
+            popup = popup.child(
+                div()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg_panel()))
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::text_muted()))
+                    .child(format!(
+                        "{} match{} · ↑↓ select · Enter open · Esc close",
+                        total,
+                        if total == 1 { "" } else { "es" }
+                    )),
+            );
+            container = container.child(popup);
+        }
+        if let Some(prompt) = self.ide.lsp_prompt.as_ref().filter(|_| focused) {
+            let mut popup = div()
+                .absolute()
+                .left(px(140.))
+                .top(px(84.))
+                .w(px(450.))
+                .flex()
+                .flex_col()
+                .bg(rgb(theme::bg_card()))
+                .border_1()
+                .border_color(rgb(theme::purple_border()))
+                .rounded_md()
+                .overflow_hidden();
+            popup = popup.child(
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::text_dim()))
+                    .child(prompt.title.clone()),
+            );
+            popup = popup.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .bg(rgb(theme::bg_deep()))
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(mono_font())
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::text()))
+                            .child(format!("{}▏", prompt.text)),
+                    ),
+            );
+            popup = popup.child(
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .border_t_1()
+                    .border_color(rgb(theme::border()))
+                    .bg(rgb(theme::bg_panel()))
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::text_muted()))
+                    .child("Enter apply · Esc cancel"),
             );
             container = container.child(popup);
         }
@@ -4007,9 +5758,9 @@ impl Shell {
                 .gap_2()
                 .px_3()
                 .py(px(4.))
-                .bg(rgb(0x12161c))
+                .bg(rgb(theme::bg_panel()))
                 .border_t_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .child(
                     div()
                         .flex()
@@ -4028,7 +5779,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(theme::TEXT_SOFT))
+                                .text_color(rgb(theme::text_soft()))
                                 .child(truncate(&msg, 110)),
                         ),
                 );
@@ -4036,18 +5787,18 @@ impl Shell {
                 let title = truncate(&fix.title, 34);
                 footer = footer.child(
                     div()
-                        .id("ide-editor-fix")
+                        .id(format!("{idp}-editor-fix"))
                         .flex_none()
                         .px_2()
                         .py(px(2.))
                         .rounded_sm()
                         .cursor_pointer()
-                        .bg(rgb(theme::PURPLE_SOFT))
+                        .bg(rgb(theme::purple_soft()))
                         .border_1()
-                        .border_color(rgb(theme::PURPLE_BORDER))
+                        .border_color(rgb(theme::purple_border()))
                         .text_size(px(10.))
-                        .text_color(rgb(0xc9bdff))
-                        .hover(|style| style.bg(rgb(0x30285e)))
+                        .text_color(rgb(theme::purple_text()))
+                        .hover(|style| style.bg(rgb(theme::purple_hover())))
                         .child(format!("Apply fix: {title}"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.ide_apply_fix(&path, line_no, cx);
@@ -4056,7 +5807,283 @@ impl Shell {
             }
             container = container.child(footer);
         }
+        if focused && self.ide.find.visible {
+            container = container.child(self.ide_find_overlay(cx));
+        }
+        if focused && self.ide.inline.open {
+            container = container.child(self.ide_inline_overlay(cx));
+        }
+        if show_cursor {
+            container = with_focus_ring(container, true);
+        }
         container
+    }
+
+    /// Floating Find/Replace card shown over the focused editor pane.
+    fn ide_find_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let find = &self.ide.find;
+        let editing = self.ide.focus == IdeFocus::Editor;
+        let query_focused = editing && !find.editing_replace;
+        let replace_focused = editing && find.editing_replace;
+        let status_label = if find.error.is_some() {
+            "Invalid pattern".to_string()
+        } else if find.query.is_empty() {
+            "Find in file".to_string()
+        } else if find.matches.is_empty() {
+            "No matches".to_string()
+        } else {
+            format!(
+                "{} / {}",
+                find.active.min(find.matches.len() - 1) + 1,
+                find.matches.len()
+            )
+        };
+        let status_color = if find.error.is_some() {
+            theme::red()
+        } else {
+            theme::text_muted()
+        };
+        let query_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                find_field("ide-find-query", &find.query, "Find in file…", query_focused).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.ide.find.visible = true;
+                        this.ide.find.editing_replace = false;
+                        this.ide.focus = IdeFocus::Editor;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .text_size(px(10.))
+                    .text_color(rgb(status_color))
+                    .child(status_label),
+            )
+            .child(mini_btn("ide-find-prev", "↑").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.ide_find_next(-1, cx);
+                },
+            )))
+            .child(mini_btn("ide-find-next", "↓").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.ide_find_next(1, cx);
+                },
+            )))
+            .child(mini_btn("ide-find-close", "×").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.ide_find_close(cx);
+                },
+            )));
+        let replace_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                find_field("ide-find-replace", &find.replace, "Replace…", replace_focused)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.ide.find.visible = true;
+                        this.ide.find.editing_replace = true;
+                        this.ide.focus = IdeFocus::Editor;
+                        cx.notify();
+                    })),
+            )
+            .child(mini_btn("ide-find-replace-one", "Replace").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.ide_find_replace_current(cx);
+                },
+            )))
+            .child(mini_btn("ide-find-replace-all", "All").on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.ide_find_replace_all(cx);
+                },
+            )));
+        let mode_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(
+                toggle_chip("ide-find-case", "Aa", find.case_sensitive).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide_find_toggle_case(cx);
+                    },
+                )),
+            )
+            .child(
+                toggle_chip("ide-find-word", "ab", find.whole_word).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide_find_toggle_whole_word(cx);
+                    },
+                )),
+            )
+            .child(
+                toggle_chip("ide-find-regex", ".*", find.regex).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ide_find_toggle_regex(cx);
+                    },
+                )),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(rgb(theme::text_dim()))
+                    .child("Enter next · Shift+Enter prev · Alt+C/W/R · Esc close"),
+            );
+        let mut card = div()
+            .absolute()
+            .top(px(8.))
+            .right(px(36.))
+            .w(px(460.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(theme::bg_card()))
+            .border_1()
+            .border_color(rgb(if find.error.is_some() {
+                theme::red()
+            } else {
+                theme::purple_border()
+            }))
+            .child(query_row)
+            .child(replace_row)
+            .child(mode_row);
+        if let Some(err) = &find.error {
+            card = card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::red()))
+                    .child(truncate(err, 96)),
+            );
+        }
+        card
+    }
+
+    /// Floating inline-agent composer (Ctrl+K) shown over the focused editor pane.
+    fn ide_inline_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let inline = &self.ide.inline;
+        let scope = inline.scope_label();
+        let has_selection = inline.selection.is_some();
+        let mut card = div()
+            .absolute()
+            .top(px(8.))
+            .right(px(36.))
+            .w(px(460.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(theme::bg_card()))
+            .border_1()
+            .border_color(rgb(theme::purple_border()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::purple()))
+                            .child("INLINE EDIT · Ctrl+K"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::text_soft()))
+                            .child(scope),
+                    )
+                    .child(mini_btn("ide-inline-close", "×").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.ide_inline_close(cx);
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        find_field(
+                            "ide-inline-draft",
+                            &inline.draft,
+                            "Describe the change… (Enter to send)",
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.ide.focus = IdeFocus::Editor;
+                            cx.notify();
+                        })),
+                    )
+                    .child(mini_btn("ide-inline-send", "Send").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.ide_inline_submit(cx);
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::text_dim()))
+                            .child(if has_selection {
+                                format!(
+                                    "Sends {} selected line(s) as context to the agent",
+                                    inline.excerpt.lines().count().max(1)
+                                )
+                            } else if inline.excerpt.trim().is_empty() {
+                                "Sends this line's context to the agent".to_string()
+                            } else {
+                                format!("Context: {}", truncate(inline.excerpt.trim(), 56))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme::text_dim()))
+                            .child("Enter send · Esc close"),
+                    ),
+            );
+        if let Some(status) = &inline.status {
+            card = card.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::amber()))
+                    .child(truncate(status, 110)),
+            );
+        }
+        card
     }
 
     fn ide_terminal_panel(&self, cx: &mut Context<Self>) -> Div {
@@ -4070,12 +6097,12 @@ impl Shell {
                 .py(px(2.))
                 .rounded_sm()
                 .cursor_pointer()
-                .bg(rgb(theme::BG_CARD))
+                .bg(rgb(theme::bg_card()))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::border()))
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_SOFT))
-                .hover(|style| style.bg(rgb(theme::BG_CARD_HOVER)))
+                .text_color(rgb(theme::text_soft()))
+                .hover(|style| style.bg(rgb(theme::bg_card_hover())))
                 .child(label.to_string())
         };
         let mut tabs_row = div().flex().flex_row().items_center().gap_1().min_w_0();
@@ -4096,14 +6123,14 @@ impl Shell {
                 .cursor_pointer()
                 .text_size(px(10.))
                 .when(is_active, |el| {
-                    el.bg(rgb(theme::BG_DEEP))
+                    el.bg(rgb(theme::bg_deep()))
                         .border_1()
-                        .border_color(rgb(theme::BORDER_STRONG))
+                        .border_color(rgb(theme::border_strong()))
                 })
                 .text_color(rgb(if is_active {
-                    theme::TEXT_SOFT
+                    theme::text_soft()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 }))
                 .child(if is_active { "▸" } else { "·" })
                 .child(label)
@@ -4120,8 +6147,8 @@ impl Shell {
                 .rounded_sm()
                 .cursor_pointer()
                 .text_size(px(10.))
-                .text_color(rgb(theme::TEXT_DIM))
-                .hover(|style| style.bg(rgb(theme::RED_SOFT)).text_color(rgb(theme::RED)))
+                .text_color(rgb(theme::text_dim()))
+                .hover(|style| style.bg(rgb(theme::red_soft())).text_color(rgb(theme::red())))
                 .child("×")
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.ide_close_terminal_tab(i, cx);
@@ -4145,9 +6172,9 @@ impl Shell {
             .justify_between()
             .gap_2()
             .px_2()
-            .bg(rgb(theme::BG_PANEL))
+            .bg(rgb(theme::bg_panel()))
             .border_b_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(rgb(theme::border()))
             .child(
                 div()
                     .flex()
@@ -4160,9 +6187,9 @@ impl Shell {
                             .text_size(px(10.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(if focused {
-                                theme::PURPLE
+                                focus_accent(true)
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }))
                             .child("TERMINAL"),
                     )
@@ -4225,7 +6252,7 @@ impl Shell {
                 .min_h_0()
                 .items_center()
                 .justify_center()
-                .bg(rgb(theme::BG_CODE))
+                .bg(rgb(theme::bg_code()))
                 .child(
                     div()
                         .id("ide-term-spawn")
@@ -4233,12 +6260,12 @@ impl Shell {
                         .py(px(4.))
                         .rounded_md()
                         .cursor_pointer()
-                        .bg(rgb(theme::PURPLE_SOFT))
+                        .bg(rgb(theme::purple_soft()))
                         .border_1()
-                        .border_color(rgb(theme::PURPLE_BORDER))
+                        .border_color(rgb(theme::purple_border()))
                         .text_xs()
-                        .text_color(rgb(0xc9bdff))
-                        .hover(|style| style.bg(rgb(0x30285e)))
+                        .text_color(rgb(theme::purple_text()))
+                        .hover(|style| style.bg(rgb(theme::purple_hover())))
                         .child("Start a terminal")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ide_spawn_terminal(cx);
@@ -4289,7 +6316,7 @@ impl Shell {
                         .w_full()
                         .overflow_y_scroll()
                         .track_scroll(&self.ide.terminal_scroll)
-                        .bg(rgb(theme::BG_CODE))
+                        .bg(rgb(theme::bg_code()))
                         .px_2()
                         .py_1()
                         .font_family(mono_font())
@@ -4303,21 +6330,22 @@ impl Shell {
                 )
             }
         };
-        div()
+        let panel = div()
             .h(px(self.layout.terminal_height.clamp(120.0, 520.0)))
             .flex_none()
             .flex()
             .flex_col()
             .min_h_0()
-            .bg(rgb(theme::BG_CODE))
+            .bg(rgb(theme::bg_code()))
             .border_t_1()
             .border_color(rgb(if focused {
-                theme::PURPLE_BORDER
+                theme::purple_border()
             } else {
-                theme::BORDER_STRONG
+                theme::border_strong()
             }))
             .child(header)
-            .child(body)
+            .child(body);
+        with_focus_ring(panel, focused)
     }
 }
 
@@ -4325,33 +6353,56 @@ impl Shell {
 // Pure rendering helpers
 // ---------------------------------------------------------------------------
 
-/// Split one editor line into styled segments, honouring selection and the
-/// block cursor (cursor at EOL yields a trailing space block).
+/// One rendered chunk of an editor line together with its visual marks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditorSegment {
+    text: String,
+    kind: HighlightKind,
+    selected: bool,
+    cursor: bool,
+    find: bool,
+    find_active: bool,
+}
+
+/// Split one editor line into styled segments, honouring every selection,
+/// cursor (multi-cursor included), find match and the active find match. A
+/// cursor at or past EOL yields a trailing space block.
 fn build_editor_segments(
     line: &str,
     spans: &[Span],
-    selection: Option<(usize, usize)>,
-    cursor: Option<usize>,
-) -> Vec<(String, HighlightKind, bool, bool)> {
-    let mut out: Vec<(String, HighlightKind, bool, bool)> = Vec::new();
+    selections: &[(usize, usize)],
+    cursors: &[usize],
+    find_ranges: &[(usize, usize)],
+    active_find: Option<(usize, usize)>,
+) -> Vec<EditorSegment> {
+    let mut out: Vec<EditorSegment> = Vec::new();
     let mut pos = 0usize;
-    let push_char = |out: &mut Vec<(String, HighlightKind, bool, bool)>,
-                     ch: char,
-                     kind: HighlightKind,
-                     pos: usize| {
-        let selected = selection
-            .map(|(start, end)| pos >= start && pos < end)
-            .unwrap_or(false);
-        let is_cursor = cursor == Some(pos);
+    let push_char = |out: &mut Vec<EditorSegment>, ch: char, kind: HighlightKind, pos: usize| {
+        let selected = selections.iter().any(|(start, end)| pos >= *start && pos < *end);
+        let cursor = cursors.contains(&pos);
+        let find = find_ranges.iter().any(|(start, end)| pos >= *start && pos < *end);
+        let find_active = active_find.is_some_and(|(start, end)| pos >= start && pos < end);
         if let Some(last) = out.last_mut() {
-            if last.1 == kind && last.2 == selected && last.3 == is_cursor {
-                last.0.push(ch);
+            if last.kind == kind
+                && last.selected == selected
+                && last.cursor == cursor
+                && last.find == find
+                && last.find_active == find_active
+            {
+                last.text.push(ch);
                 return;
             }
         }
         let mut text = String::new();
         text.push(ch);
-        out.push((text, kind, selected, is_cursor));
+        out.push(EditorSegment {
+            text,
+            kind,
+            selected,
+            cursor,
+            find,
+            find_active,
+        });
     };
     for span in spans {
         for ch in span.text.chars() {
@@ -4365,10 +6416,17 @@ fn build_editor_segments(
             pos += 1;
         }
     }
-    if let Some(cursor_pos) = cursor {
-        if cursor_pos >= pos {
-            out.push((" ".to_string(), HighlightKind::Plain, false, true));
-        }
+    // Block cursors at (or past) end-of-line collapse into one trailing space.
+    let has_trailing_cursor = cursors.iter().any(|c| *c >= pos);
+    if has_trailing_cursor {
+        out.push(EditorSegment {
+            text: " ".to_string(),
+            kind: HighlightKind::Plain,
+            selected: false,
+            cursor: true,
+            find: false,
+            find_active: false,
+        });
     }
     out
 }
@@ -4388,12 +6446,12 @@ fn terminal_span_div(span: &AnsiSpan, text: &str, cursor: bool) -> Div {
     };
     if span.inverse {
         let old_fg = fg;
-        fg = bg.unwrap_or(theme::BG_CODE);
+        fg = bg.unwrap_or(theme::bg_code());
         bg = Some(old_fg);
     }
     if cursor {
-        fg = 0x0b0f12;
-        bg = Some(theme::PURPLE);
+        fg = theme::bg_deep();
+        bg = Some(theme::purple());
     }
     let mut el = div()
         .whitespace_nowrap()
@@ -4429,7 +6487,7 @@ fn terminal_line_row(line: &AnsiLine, cursor: Option<usize>) -> Div {
         .line_height(px(16.));
     if line.spans.is_empty() {
         if let Some(0) = cursor {
-            return row.child(div().w(px(7.)).h(px(15.)).bg(rgb(theme::PURPLE)));
+            return row.child(div().w(px(7.)).h(px(15.)).bg(rgb(theme::purple())));
         }
         return row.child(" ");
     }
@@ -4460,7 +6518,7 @@ fn terminal_line_row(line: &AnsiLine, cursor: Option<usize>) -> Div {
         pos += chars.len();
     }
     if cursor_col >= pos {
-        row = row.child(div().w(px(7.)).h(px(15.)).bg(rgb(theme::PURPLE)));
+        row = row.child(div().w(px(7.)).h(px(15.)).bg(rgb(theme::purple())));
     }
     row
 }
@@ -4504,6 +6562,46 @@ fn is_declaration_line(line: &str) -> bool {
         "contract ",
     ];
     PREFIXES.iter().any(|p| t.starts_with(p))
+}
+
+fn indent_width(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// Build the enclosing declaration trail for `cursor_row`: the stack of
+/// declaration lines with strictly increasing indentation that contains the
+/// cursor. A declaration on the cursor line itself becomes the last crumb.
+fn breadcrumb_symbols(
+    doc: &anuket_editor::Document,
+    cursor_row: usize,
+) -> Vec<(usize, String)> {
+    let count = doc.line_count();
+    if count == 0 {
+        return Vec::new();
+    }
+    let cursor_row = cursor_row.min(count - 1);
+    let mut stack: Vec<(usize, usize, String)> = Vec::new();
+    for row in 0..=cursor_row {
+        let line = doc.line(row);
+        if !is_declaration_line(line) {
+            continue;
+        }
+        let indent = indent_width(line);
+        while stack.last().is_some_and(|(i, _, _)| *i >= indent) {
+            stack.pop();
+        }
+        stack.push((indent, row, line.trim().to_string()));
+    }
+    if !is_declaration_line(doc.line(cursor_row)) {
+        let cursor_indent = indent_width(doc.line(cursor_row));
+        while stack.last().is_some_and(|(i, _, _)| *i > cursor_indent) {
+            stack.pop();
+        }
+    }
+    stack.into_iter().map(|(_, row, text)| (row, text)).collect()
 }
 
 fn find_enclosing_declaration(doc: &anuket_editor::Document, cursor_row: usize) -> Option<(usize, String)> {
@@ -4587,15 +6685,15 @@ fn markdown_code_card(lang: &str, lines: &[String]) -> Div {
         .flex_col()
         .p_2()
         .rounded_sm()
-        .bg(rgb(0x0c1117))
+        .bg(rgb(theme::bg_code()))
         .border_1()
-        .border_color(rgb(theme::BORDER));
+        .border_color(rgb(theme::border()));
     if !lang.is_empty() {
         card = card.child(
             div()
                 .text_size(px(9.))
                 .font_family(mono_font())
-                .text_color(rgb(theme::BLUE))
+                .text_color(rgb(theme::blue()))
                 .child(lang.to_string()),
         );
     }
@@ -4623,14 +6721,14 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .bg(rgb(theme::BG_CODE))
+        .bg(rgb(theme::bg_code()))
         .p_4()
         .gap_2();
     if text.trim().is_empty() {
         return body.child(
             div()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child("Nothing to preview yet. Switch to Source to start writing."),
         );
     }
@@ -4667,7 +6765,7 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                     .w_full()
                     .h(px(1.))
                     .my_1()
-                    .bg(rgb(theme::BORDER_SOFT)),
+                    .bg(rgb(theme::border_soft())),
             );
             continue;
         }
@@ -4676,23 +6774,23 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                 1 => div()
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .border_b_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .pb_1(),
                 2 => div()
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .pt_1(),
                 3 => div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SOFT)),
+                    .text_color(rgb(theme::text_soft())),
                 _ => div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_MUTED)),
+                    .text_color(rgb(theme::text_muted())),
             };
             body = body.child(heading_el.child(heading.to_string()));
             continue;
@@ -4703,9 +6801,9 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                 div()
                     .pl_3()
                     .border_l_2()
-                    .border_color(rgb(theme::PURPLE))
+                    .border_color(rgb(theme::purple()))
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(quote.to_string()),
             );
             continue;
@@ -4721,9 +6819,9 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                 .or_else(|| item.strip_prefix("[x] ").map(|rest| ("☑", rest)))
                 .or_else(|| item.strip_prefix("[X] ").map(|rest| ("☑", rest)));
             let (glyph, content, color) = if let Some((glyph, rest)) = task {
-                (glyph, rest, theme::GREEN)
+                (glyph, rest, theme::green())
             } else {
-                ("•", item, theme::PURPLE)
+                ("•", item, theme::purple())
             };
             body = body.child(
                 div()
@@ -4732,7 +6830,7 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                     .items_start()
                     .gap_2()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(div().flex_none().text_color(rgb(color)).child(glyph))
                     .child(div().flex_1().min_w_0().child(content.to_string())),
             );
@@ -4746,12 +6844,12 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                     .items_start()
                     .gap_2()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_SOFT))
+                    .text_color(rgb(theme::text_soft()))
                     .child(
                         div()
                             .flex_none()
                             .font_family(mono_font())
-                            .text_color(rgb(theme::CYAN))
+                            .text_color(rgb(theme::cyan()))
                             .child(marker.to_string()),
                     )
                     .child(div().flex_1().min_w_0().child(content.to_string())),
@@ -4762,7 +6860,7 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
             div()
                 .text_xs()
                 .line_height(px(18.))
-                .text_color(rgb(theme::TEXT_SOFT))
+                .text_color(rgb(theme::text_soft()))
                 .child(line.to_string()),
         );
     }
@@ -4775,11 +6873,11 @@ fn render_markdown_preview(text: &str) -> gpui::Stateful<Div> {
                 .px_2()
                 .py_1()
                 .rounded_sm()
-                .bg(rgb(theme::AMBER_SOFT))
+                .bg(rgb(theme::amber_soft()))
                 .border_1()
-                .border_color(rgb(theme::AMBER_BORDER))
+                .border_color(rgb(theme::amber_border()))
                 .text_size(px(10.))
-                .text_color(rgb(theme::AMBER))
+                .text_color(rgb(theme::amber()))
                 .child(format!(
                     "Preview truncated to the first {shown} of {total_lines} lines. Switch to Source to view the rest."
                 )),
@@ -4800,7 +6898,7 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
         .min_h_0()
         .w_full()
         .overflow_y_scroll()
-        .bg(rgb(theme::BG_CODE))
+        .bg(rgb(theme::bg_code()))
         .p_2();
     let rows = parse_delimited(text, delim);
     if rows.is_empty() {
@@ -4808,7 +6906,7 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
             div()
                 .p_3()
                 .text_xs()
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .child(if delim == '\t' {
                     "Empty TSV buffer — no rows to display."
                 } else {
@@ -4826,13 +6924,13 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
             .flex_row()
             .w_full()
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
+            .border_color(rgb(theme::border_soft()))
             .bg(rgb(if is_header {
-                theme::BG_PANEL
+                theme::bg_panel()
             } else if row_idx % 2 == 0 {
-                0x0f141c
+                theme::bg_panel_alt()
             } else {
-                theme::BG_CODE
+                theme::bg_code()
             }))
             .child(
                 div()
@@ -4842,7 +6940,7 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
                     .py(px(4.))
                     .font_family(mono_font())
                     .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::text_dim()))
                     .child(if is_header {
                         "#".to_string()
                     } else {
@@ -4861,7 +6959,7 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
                     .px_2()
                     .py(px(4.))
                     .border_l_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(rgb(theme::border_soft()))
                     .font_family(mono_font())
                     .text_size(px(11.))
                     .font_weight(if is_header {
@@ -4870,9 +6968,9 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
                         FontWeight::NORMAL
                     })
                     .text_color(rgb(if is_header {
-                        theme::CYAN
+                        theme::cyan()
                     } else {
-                        theme::TEXT_SOFT
+                        theme::text_soft()
                     }))
                     .child(truncate(display.trim(), 48)),
             );
@@ -4886,7 +6984,7 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
                 .px_2()
                 .py_1()
                 .text_size(px(10.))
-                .text_color(rgb(theme::AMBER))
+                .text_color(rgb(theme::amber()))
                 .child(format!(
                     "Showing the first {TABLE_ROW_LIMIT} of {total_rows} rows. Switch to Source to view the rest."
                 )),
@@ -4899,7 +6997,7 @@ fn render_delimited_table(text: &str, delim: char) -> gpui::Stateful<Div> {
                 .px_2()
                 .py_1()
                 .text_size(px(10.))
-                .text_color(rgb(theme::AMBER))
+                .text_color(rgb(theme::amber()))
                 .child(format!(
                     "Showing the first {shown_cols} of {total_cols} columns."
                 )),

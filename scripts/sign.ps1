@@ -45,7 +45,7 @@
     powershell -ExecutionPolicy Bypass -File scripts/sign.ps1 -Path target\release\anuket.exe
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts/sign.ps1 -Path dist\anuket-v1.5.1-windows-x64-portable\anuket.exe -TimestampUrl http://timestamp.digicert.com
+    powershell -ExecutionPolicy Bypass -File scripts/sign.ps1 -Path dist\anuket-v1.6.0-windows-x64-portable\anuket.exe -TimestampUrl http://timestamp.digicert.com
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]

@@ -79,6 +79,16 @@ pub struct DapVariable {
     pub variables_reference: i64,
 }
 
+/// Result of a DAP `evaluate` request (debug console input or watch).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DapEvaluation {
+    pub result: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub variables_reference: i64,
+}
+
 /// Normalized snapshot of debugger state exposed to the UI and agent bridge.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DapDebugState {
@@ -192,6 +202,36 @@ pub fn parse_variables(body: &Value) -> Vec<DapVariable> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Parse the `evaluate` response body into a normalized result.
+pub fn parse_evaluate(body: &Value) -> DapEvaluation {
+    DapEvaluation {
+        result: body
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        kind: body.get("type").and_then(Value::as_str).map(ToOwned::to_owned),
+        variables_reference: body
+            .get("variablesReference")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+    }
+}
+
+/// Build the `evaluate` request arguments. `context` defaults to `repl` so
+/// adapters permit side-effecting console input; watch evaluations pass
+/// `watch`. The `frameId` key is omitted when no frame is available.
+pub fn evaluate_arguments(expression: &str, frame_id: Option<i64>, context: Option<&str>) -> Value {
+    let mut args = json!({
+        "expression": expression,
+        "context": context.unwrap_or("repl"),
+    });
+    if let (Some(obj), Some(frame_id)) = (args.as_object_mut(), frame_id) {
+        obj.insert("frameId".into(), json!(frame_id));
+    }
+    args
 }
 
 /// Build the `launch` request arguments for `config`, shading in
@@ -651,6 +691,24 @@ impl DapClient {
         Ok(merged)
     }
 
+    /// Evaluate an expression against the paused frame (`frame_id`) or the
+    /// adapter's global context when no frame is paused. Used by the debug
+    /// console (`context = "repl"`) and watch expressions (`"watch"`).
+    pub fn evaluate(
+        &self,
+        expression: &str,
+        frame_id: Option<i64>,
+        context: Option<&str>,
+        timeout: Duration,
+    ) -> Result<DapEvaluation> {
+        let body = self.request(
+            "evaluate",
+            evaluate_arguments(expression, frame_id, context),
+            timeout,
+        )?;
+        Ok(parse_evaluate(&body))
+    }
+
     pub fn continue_exec(&self, thread_id: i64, timeout: Duration) -> Result<()> {
         self.request("continue", json!({ "threadId": thread_id }), timeout)?;
         if let Ok(mut st) = self.state.lock() {
@@ -788,5 +846,35 @@ mod tests {
         assert_eq!(vars.len(), 1);
         assert_eq!(vars[0].name, "count");
         assert_eq!(vars[0].value, "42");
+    }
+
+    #[test]
+    fn parses_evaluate_results() {
+        let eval = parse_evaluate(&json!({
+            "result": "42",
+            "type": "i32",
+            "variablesReference": 7
+        }));
+        assert_eq!(eval.result, "42");
+        assert_eq!(eval.kind.as_deref(), Some("i32"));
+        assert_eq!(eval.variables_reference, 7);
+
+        // Adapters may omit `type` and return an empty result (e.g. statements).
+        let bare = parse_evaluate(&json!({}));
+        assert_eq!(bare.result, "");
+        assert_eq!(bare.kind, None);
+        assert_eq!(bare.variables_reference, 0);
+    }
+
+    #[test]
+    fn evaluate_arguments_default_to_repl_and_optional_frame() {
+        let args = evaluate_arguments("count + 1", Some(9), None);
+        assert_eq!(args["expression"], "count + 1");
+        assert_eq!(args["context"], "repl");
+        assert_eq!(args["frameId"], 9);
+
+        let watch = evaluate_arguments("user.name", None, Some("watch"));
+        assert_eq!(watch["context"], "watch");
+        assert!(watch.get("frameId").is_none());
     }
 }

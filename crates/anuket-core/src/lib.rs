@@ -6,6 +6,7 @@ pub mod acp;
 pub mod intelligence;
 pub mod provider;
 pub mod scheduler;
+pub mod test_explorer;
 pub mod verification;
 
 use std::path::Path;
